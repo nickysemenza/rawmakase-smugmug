@@ -79,12 +79,20 @@ pub trait SmugMug: Send + Sync {
     -> Result<RemoteImage, SmugError>;
     /// Puts `file` in the place of image `image`, keeping its gallery, caption
     /// and order. Sends no title, caption or keywords.
-    fn replace(&self, image: &str, file: &Path, stop: &AtomicBool)
-    -> Result<RemoteImage, SmugError>;
+    fn replace(
+        &self,
+        image: &str,
+        file: &Path,
+        stop: &AtomicBool,
+    ) -> Result<RemoteImage, SmugError>;
     /// Saves the image's current original into `folder` and returns its path.
     /// Fails unless the whole original was written and matches SmugMug's MD5.
-    fn save_original(&self, image: &str, folder: &Path, stop: &AtomicBool)
-    -> Result<PathBuf, SmugError>;
+    fn save_original(
+        &self,
+        image: &str,
+        folder: &Path,
+        stop: &AtomicBool,
+    ) -> Result<PathBuf, SmugError>;
 }
 
 /// One published copy of a photo: a photo in two galleries has two.
@@ -130,6 +138,8 @@ pub type LedgerError = Box<dyn std::error::Error + Send + Sync>;
 /// The plugin's own record, which RAWmakase doesn't keep.
 pub trait Ledger: Send + Sync {
     fn copies_of(&self, photo_uuid: &str) -> Result<Vec<PublishedCopy>, LedgerError>;
+    /// How many photos have at least one published copy.
+    fn published_photos(&self) -> Result<usize, LedgerError>;
     /// Records a new copy. The same image again updates its url only.
     fn record(&self, copy: &PublishedCopy) -> Result<(), LedgerError>;
     /// Notes a replacement before it is sent.
@@ -139,6 +149,10 @@ pub trait Ledger: Send + Sync {
     fn replacements(&self) -> Result<Vec<Replacement>, LedgerError>;
     /// Matches a Lightroom catalog's SmugMug copies to a RAWmakase catalog's
     /// photos. Writes to neither. Records nothing unless `apply`.
-    fn import(&self, lightroom: &Path, rawmakase: &Path, apply: bool)
-    -> Result<MatchReport, LedgerError>;
+    fn import(
+        &self,
+        lightroom: &Path,
+        rawmakase: &Path,
+        apply: bool,
+    ) -> Result<MatchReport, LedgerError>;
 }

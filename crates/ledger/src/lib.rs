@@ -136,6 +136,16 @@ impl Ledger for Store {
         Ok(copies)
     }
 
+    fn published_photos(&self) -> Result<usize, LedgerError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT photo_uuid) FROM published_copies",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count)?)
+    }
+
     fn record(&self, copy: &PublishedCopy) -> Result<(), LedgerError> {
         let conn = self.lock_conn()?;
         conn.execute(

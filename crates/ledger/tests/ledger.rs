@@ -931,4 +931,5 @@ fn concurrent_threads_and_multiple_open_stores() {
         let copies = store_a.copies_of(&format!("u-{worker}")).unwrap();
         assert_eq!(copies.len(), 25);
     }
+    assert_eq!(store_b.published_photos().unwrap(), 4);
 }

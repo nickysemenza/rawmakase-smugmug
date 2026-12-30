@@ -1,0 +1,58 @@
+[extension]
+id = "dev.nickysemenza.smugmug"
+name = "SmugMug"
+version = "0.1.0"
+rawmakase = ">=0.15, <0.16"
+api = 6
+license = "MIT"
+description = "Publish exports to SmugMug galleries and update photos already published there."
+
+[access]
+network = true
+files = "any"
+
+[program]
+path = "rawmakase-smugmug"
+start = "on-demand"
+
+[[setting]]
+id = "api-key"
+name = "API key"
+control = "text"
+default = ""
+
+[[setting]]
+id = "api-secret"
+name = "API secret"
+control = "secret"
+default = ""
+
+[[export-destination]]
+id = "smugmug"
+name = "SmugMug"
+
+[[export-destination.option]]
+id = "action"
+name = "Action"
+control = { segmented = ["Update published", "Add to gallery"] }
+default = "Update published"
+
+[[export-destination.option]]
+id = "gallery"
+name = "Gallery"
+help = "Gallery name or SmugMug URL"
+control = "text"
+default = ""
+visible-when = { setting = "action", equals = "Add to gallery" }
+
+[[export-destination.option]]
+id = "create-gallery"
+name = "Create gallery if missing"
+control = "toggle"
+default = false
+visible-when = { setting = "action", equals = "Add to gallery" }
+
+[[panel]]
+id = "account"
+title = "SmugMug"
+place = "preferences"
