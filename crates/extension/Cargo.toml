@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 contract.workspace = true
+ledger.workspace = true
+smugmug-client.workspace = true
+tempfile.workspace = true
 rawmakase-extension.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

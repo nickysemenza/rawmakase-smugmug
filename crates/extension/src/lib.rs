@@ -1,5 +1,6 @@
 //! RAWmakase extension for publishing exports to SmugMug and updating
 //! photos already published there.
+pub mod account;
 mod delivery;
 mod panel;
 #[cfg(test)]

@@ -1,0 +1,149 @@
+//! The signed-in SmugMug account, kept in one private file in the plugin's
+//! data folder.
+use crate::{PendingSignIn, SignIn};
+use contract::{AccessToken, ApiKey, SmugError, SmugMug};
+use serde::{Deserialize, Serialize};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+const FILE: &str = "account.json";
+/// How long the browser page may stay open.
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Serialize, Deserialize)]
+struct Account {
+    name: String,
+    token: String,
+    secret: String,
+}
+
+fn path(data_dir: &Path) -> PathBuf {
+    data_dir.join(FILE)
+}
+
+fn load(data_dir: &Path) -> Result<Option<Account>, SmugError> {
+    let bytes = match std::fs::read(path(data_dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SmugError::Auth(format!(
+                "can't read the saved sign-in: {e}"
+            )));
+        }
+    };
+    // The parser's message could quote the token.
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| SmugError::Auth("the saved sign-in is damaged, sign in again".into()))
+}
+
+/// Replaces the file whole. A temporary file is only readable by its owner.
+fn save(data_dir: &Path, account: &Account) -> Result<(), SmugError> {
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+        file.write_all(&serde_json::to_vec(account)?)?;
+        file.as_file().sync_all()?;
+        file.persist(path(data_dir))?;
+        Ok(())
+    };
+    write().map_err(|e| SmugError::Auth(format!("can't save the sign-in: {e}")))
+}
+
+/// A client for the signed-in member.
+pub fn client(data_dir: &Path, api_key: &ApiKey) -> Result<Arc<dyn SmugMug>, SmugError> {
+    let Some(account) = load(data_dir)? else {
+        return Err(SmugError::Auth(String::new()));
+    };
+    let token = AccessToken {
+        token: account.token,
+        secret: account.secret,
+    };
+    Ok(Arc::new(smugmug_client::Client::new(
+        api_key.clone(),
+        token,
+    )?))
+}
+
+/// Signs in through the browser and keeps the token.
+pub struct BrowserSignIn;
+
+impl SignIn for BrowserSignIn {
+    fn signed_in(&self, data_dir: &Path) -> Result<Option<String>, SmugError> {
+        Ok(load(data_dir)?.map(|account| account.name))
+    }
+
+    fn start(&self, data_dir: &Path, api_key: &ApiKey) -> Result<PendingSignIn, SmugError> {
+        let session = smugmug_client::SignIn::start(api_key.clone())?;
+        if session.is_oob() {
+            return Err(SmugError::Auth(
+                "SmugMug didn't accept a sign-in that returns to this Mac".into(),
+            ));
+        }
+        let url = session.authorize_url().to_string();
+        let (data_dir, api_key) = (data_dir.to_path_buf(), api_key.clone());
+        Ok(PendingSignIn::new(url, move |stop| {
+            let token = session.wait(stop, PATIENCE)?;
+            let name = smugmug_client::Client::new(api_key, token.clone())?.whoami()?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(SmugError::Cancelled);
+            }
+            let account = Account {
+                name: name.clone(),
+                token: token.token,
+                secret: token.secret,
+            };
+            save(&data_dir, &account)?;
+            Ok(name)
+        }))
+    }
+
+    fn sign_out(&self, data_dir: &Path) -> Result<(), SmugError> {
+        match std::fs::remove_file(path(data_dir)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(SmugError::Auth(format!(
+                "can't remove the saved sign-in: {e}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn keeps_the_sign_in_private_and_forgets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        assert_eq!(BrowserSignIn.signed_in(&data).unwrap(), None);
+        let account = Account {
+            name: "nick".into(),
+            token: "tok".into(),
+            secret: "sec".into(),
+        };
+        save(&data, &account).unwrap();
+        save(&data, &account).unwrap();
+        assert_eq!(BrowserSignIn.signed_in(&data).unwrap(), Some("nick".into()));
+        let mode = std::fs::metadata(path(&data)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+
+        BrowserSignIn.sign_out(&data).unwrap();
+        BrowserSignIn.sign_out(&data).unwrap();
+        assert_eq!(BrowserSignIn.signed_in(&data).unwrap(), None);
+        let key = ApiKey {
+            key: "k".into(),
+            secret: "s".into(),
+        };
+        assert!(matches!(client(&data, &key), Err(SmugError::Auth(_))));
+
+        std::fs::write(path(&data), r#"{"token":"tok""#).unwrap();
+        let err = BrowserSignIn.signed_in(&data).unwrap_err().to_string();
+        assert!(!err.contains("tok\""), "{err}");
+    }
+}

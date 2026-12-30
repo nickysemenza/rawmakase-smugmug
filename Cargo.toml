@@ -11,7 +11,7 @@ publish = false
 
 [workspace.dependencies]
 contract = { path = "crates/contract" }
-smugmug = { path = "crates/smugmug" }
+smugmug-client = { path = "crates/smugmug" }
 ledger = { path = "crates/ledger" }
 rawmakase-extension = { git = "https://github.com/pch/rawmakase", tag = "v0.15.0" }
 serde = { version = "1", features = ["derive"] }
