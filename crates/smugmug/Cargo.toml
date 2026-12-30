@@ -13,7 +13,7 @@ workspace = true
 contract.workspace = true
 futures = "0.3"
 percent-encoding = "2.3.2"
-smugmug_api = { package = "smugmug", git = "https://github.com/nickysemenza/smugmug_rs", rev = "5dc81c4e265e095c8b3dcbdec5a21a69d4bcc3bd" }
+smugmug_api = { package = "smugmug", git = "https://github.com/nickysemenza/smugmug_rs", rev = "f309db8a487bc2065c7e210d86d1a90a41d76fc4" }
 tokio = { version = "1", features = ["rt", "time", "fs", "io-util"] }
 
 [dev-dependencies]

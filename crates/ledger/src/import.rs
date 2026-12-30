@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use contract::{LedgerError, MatchReport, PublishedCopy};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
+use crate::plan_hash::PlanHash;
+use crate::uri::{LrImageId, canonical_lightroom_album, classify_lightroom_image};
 use crate::{Store, err};
 
 const MAX_PROBLEMS: usize = 50;
@@ -55,22 +59,101 @@ struct LrRemoteRow {
     url: Option<String>,
     remote_collection_id: Option<String>,
     has_image_row: bool,
+    master_image: Option<i64>,
     idx_filename: Option<String>,
     base_name: Option<String>,
     extension: Option<String>,
+    path_from_root: Option<String>,
+    absolute_path: Option<String>,
 }
 
 struct RmkPhoto {
     filename: String,
+    original_path: String,
+    master_id: Option<i64>,
     uuid: Option<String>,
+}
+
+struct LedgerCopy {
+    photo_uuid: String,
+    album: String,
+}
+
+struct ImportPlan {
+    report: MatchReport,
+    remaps: BTreeMap<String, String>,
+    inserts: Vec<PublishedCopy>,
 }
 
 pub(crate) fn run(
     store: &Store,
     lightroom: &Path,
     rawmakase: &Path,
-    apply: bool,
+    approved: Option<&str>,
 ) -> Result<MatchReport, LedgerError> {
+    let mut conn = store.lock_conn()?;
+    if let Some(expected_plan) = approved {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let unsettled: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sends WHERE state = 'unsettled'",
+            [],
+            |r| r.get(0),
+        )?;
+        if unsettled > 0 {
+            return Err(err(format!(
+                "cannot apply import while {unsettled} send(s) are unsettled; settle or abandon them first"
+            )));
+        }
+
+        // Recompute everything inside the write transaction so neither the
+        // catalogs nor the ledger can drift between preview and apply.
+        let computed = compute_plan(&tx, lightroom, rawmakase)?;
+        if computed.report.plan != expected_plan {
+            return Err(err(format!(
+                "import plan changed since preview (expected {expected_plan}, got {}); run preview again before applying",
+                computed.report.plan
+            )));
+        }
+
+        apply_plan(&tx, &computed)?;
+        tx.commit()?;
+        Ok(computed.report)
+    } else {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let computed = compute_plan(&tx, lightroom, rawmakase)?;
+        Ok(computed.report)
+    }
+}
+
+fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError> {
+    if !plan.remaps.is_empty() {
+        let mut remap_stmt = tx.prepare(
+            "UPDATE published_copies
+             SET photo_uuid = ?1
+             WHERE photo_uuid = ?2",
+        )?;
+        for (old_uuid, new_uuid) in &plan.remaps {
+            remap_stmt.execute(params![new_uuid, old_uuid])?;
+        }
+    }
+
+    if !plan.inserts.is_empty() {
+        let mut insert_stmt = tx.prepare(
+            "INSERT INTO published_copies (image, photo_uuid, album, url)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for copy in &plan.inserts {
+            insert_stmt.execute(params![copy.image, copy.photo_uuid, copy.album, copy.url])?;
+        }
+    }
+    Ok(())
+}
+
+fn compute_plan(
+    ledger_tx: &Transaction<'_>,
+    lightroom: &Path,
+    rawmakase: &Path,
+) -> Result<ImportPlan, LedgerError> {
     let lr_conn = open_catalog_readonly(lightroom, "Lightroom")?;
     validate_lightroom_catalog(&lr_conn)?;
 
@@ -81,24 +164,10 @@ pub(crate) fn run(
 
     let mut report = MatchReport::default();
     let mut problems = ProblemList::new();
-    let mut candidates: Vec<PublishedCopy> = Vec::new();
-    let mut rmk_cache: HashMap<i64, Option<RmkPhoto>> = HashMap::new();
-    let rmk_tx = rmk_conn
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-    let mut rmk_stmt = rmk_tx
-        .prepare(
-            "SELECT p.filename, u.uuid
-             FROM photos p
-             LEFT JOIN photo_uuids u ON u.photo = p.id
-             WHERE p.id = ?1",
-        )
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
 
-    let mut id_found: usize = 0;
-    let mut missing_in_rmk: usize = 0;
-    let mut filename_mismatched: usize = 0;
-
+    // Group Lightroom SmugMug rows by canonical image URI before matching or
+    // applying anything so conflicting claims record none of them.
+    let mut by_image: BTreeMap<String, Vec<LrRemoteRow>> = BTreeMap::new();
     for row in lr_rows {
         let Some(remote_id) = row.remote_id.as_deref().map(str::trim) else {
             continue;
@@ -106,44 +175,101 @@ pub(crate) fn run(
         if remote_id.is_empty() {
             continue;
         }
+        match classify_lightroom_image(remote_id) {
+            LrImageId::SmugMug(image_uri) => {
+                report.published += 1;
+                by_image.entry(image_uri).or_default().push(row);
+            }
+            LrImageId::MalformedSmugMug => {
+                report.published += 1;
+                problems.push(format!(
+                    "photo {}: malformed SmugMug image URI {remote_id:?}",
+                    row.photo_id
+                ));
+            }
+            LrImageId::OtherService => {
+                report.other_services += 1;
+            }
+        }
+    }
 
-        let Some(image_uri) = normalize_image_uri(remote_id) else {
-            // Plain numeric IDs (Flickr) and other non-SmugMug services.
-            report.other_services += 1;
-            continue;
-        };
+    let rmk_tx = rmk_conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+    let mut rmk_stmt = rmk_tx
+        .prepare(
+            "SELECT p.filename, p.original_path, p.master_id, u.uuid
+             FROM photos p
+             LEFT JOIN photo_uuids u ON u.photo = p.id
+             WHERE p.id = ?1",
+        )
+        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
 
-        report.published += 1;
+    let mut rmk_cache: HashMap<i64, Option<RmkPhoto>> = HashMap::new();
+    let mut candidates: Vec<PublishedCopy> = Vec::new();
+    let mut id_found: usize = 0;
+    let mut missing_in_rmk: usize = 0;
+    let mut path_or_name_mismatched: usize = 0;
 
-        let Some(album_uri) = row
+    for (image_uri, group) in by_image {
+        let first_photo = group[0].photo_id;
+        let first_album = group[0]
             .remote_collection_id
             .as_deref()
             .map(str::trim)
-            .and_then(normalize_album_uri)
-        else {
+            .and_then(canonical_lightroom_album);
+
+        let conflicts = group.iter().skip(1).any(|r| {
+            let album = r
+                .remote_collection_id
+                .as_deref()
+                .map(str::trim)
+                .and_then(canonical_lightroom_album);
+            r.photo_id != first_photo || album != first_album
+        });
+        if conflicts {
             problems.push(format!(
-                "image {image_uri} (photo {}): missing or unrecognized SmugMug album",
-                row.photo_id
+                "image {image_uri}: claimed by multiple Lightroom rows for different photos or albums; skipped"
+            ));
+            continue;
+        }
+
+        let Some(album_uri) = first_album else {
+            problems.push(format!(
+                "image {image_uri} (photo {first_photo}): missing or malformed SmugMug album URI"
             ));
             continue;
         };
 
-        let Some(lr_filename) = lightroom_filename(&row) else {
+        let url = group
+            .iter()
+            .find_map(|r| r.url.as_deref().filter(|u| !u.is_empty()))
+            .map(str::to_owned);
+        let row = &group[0];
+
+        let Some(lr_filename) = lightroom_filename(row) else {
             problems.push(format!(
-                "image {image_uri} (photo {}): missing file name in Lightroom catalog",
-                row.photo_id
+                "image {image_uri} (photo {first_photo}): missing file name in Lightroom catalog"
+            ));
+            continue;
+        };
+        let Some(lr_original_path) = lightroom_original_path(row, &lr_filename) else {
+            problems.push(format!(
+                "image {image_uri} (photo {first_photo}, {lr_filename}): missing folder path in Lightroom catalog"
             ));
             continue;
         };
 
-        let rmk_entry = match rmk_cache.entry(row.photo_id) {
+        let rmk_entry = match rmk_cache.entry(first_photo) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let fetched = rmk_stmt
-                    .query_row([row.photo_id], |r| {
+                    .query_row([first_photo], |r| {
                         Ok(RmkPhoto {
                             filename: r.get(0)?,
-                            uuid: r.get(1)?,
+                            original_path: r.get(1)?,
+                            master_id: r.get(2)?,
+                            uuid: r.get(3)?,
                         })
                     })
                     .optional()
@@ -155,19 +281,35 @@ pub(crate) fn run(
         let Some(rmk_photo) = rmk_entry.as_ref() else {
             missing_in_rmk += 1;
             problems.push(format!(
-                "image {image_uri} (photo {}, {lr_filename}): photo not found in RAWmakase catalog",
-                row.photo_id
+                "image {image_uri} (photo {first_photo}, {lr_filename}): photo not found in RAWmakase catalog"
             ));
             continue;
         };
 
         id_found += 1;
 
-        if !lr_filename.eq_ignore_ascii_case(&rmk_photo.filename) {
-            filename_mismatched += 1;
+        if lr_filename != rmk_photo.filename {
+            path_or_name_mismatched += 1;
             problems.push(format!(
-                "image {image_uri} (photo {}): file name mismatch (Lightroom {:?}, RAWmakase {:?})",
-                row.photo_id, lr_filename, rmk_photo.filename
+                "image {image_uri} (photo {first_photo}): file name mismatch (Lightroom {:?}, RAWmakase {:?})",
+                lr_filename, rmk_photo.filename
+            ));
+            continue;
+        }
+
+        if lr_original_path != rmk_photo.original_path {
+            path_or_name_mismatched += 1;
+            problems.push(format!(
+                "image {image_uri} (photo {first_photo}): original path mismatch (Lightroom {:?}, RAWmakase {:?})",
+                lr_original_path, rmk_photo.original_path
+            ));
+            continue;
+        }
+
+        if row.master_image != rmk_photo.master_id {
+            problems.push(format!(
+                "image {image_uri} (photo {first_photo}, {lr_filename}): master/virtual-copy mismatch (Lightroom {:?}, RAWmakase {:?})",
+                row.master_image, rmk_photo.master_id
             ));
             continue;
         }
@@ -179,13 +321,11 @@ pub(crate) fn run(
             .filter(|s| !s.is_empty())
         else {
             problems.push(format!(
-                "image {image_uri} (photo {}, {lr_filename}): missing UUID in RAWmakase photo_uuids",
-                row.photo_id
+                "image {image_uri} (photo {first_photo}, {lr_filename}): missing UUID in RAWmakase photo_uuids"
             ));
             continue;
         };
 
-        let url = row.url.filter(|u| !u.is_empty());
         candidates.push(PublishedCopy {
             photo_uuid: photo_uuid.to_owned(),
             album: album_uri,
@@ -194,47 +334,26 @@ pub(crate) fn run(
         });
     }
 
-    drop(rmk_stmt);
-    drop(rmk_tx);
-    drop(rmk_conn);
-    drop(lr_conn);
-
-    // Reject catalogs that don't belong together before writing anything.
+    // Reject catalogs that don't belong together before planning or writing.
     let looked_up = id_found + missing_in_rmk;
-    let mismatch_majority = id_found > 0 && filename_mismatched * 2 > id_found;
+    let mismatch_majority = id_found > 0 && path_or_name_mismatched * 2 > id_found;
     let all_missing = looked_up >= 2 && id_found == 0;
     if mismatch_majority || all_missing {
         return Err(err(format!(
             "Lightroom and RAWmakase catalogs do not appear to belong together \
-             ({filename_mismatched} of {id_found} matched IDs had different file names; \
+             ({path_or_name_mismatched} of {id_found} matched IDs differed in file name or original path; \
              {} of {} SmugMug copies matched)",
             candidates.len(),
             report.published
         )));
     }
 
-    reconcile_with_ledger(store, candidates, &mut report, &mut problems, apply)?;
-    report.problems = problems.finish();
-    Ok(report)
-}
-
-fn reconcile_with_ledger(
-    store: &Store,
-    candidates: Vec<PublishedCopy>,
-    report: &mut MatchReport,
-    problems: &mut ProblemList,
-    apply: bool,
-) -> Result<(), LedgerError> {
-    let mut conn = store.lock_conn()?;
-    let tx = if apply {
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)?
-    } else {
-        conn.transaction_with_behavior(TransactionBehavior::Deferred)?
-    };
-
-    let mut existing: HashMap<String, (String, String)> = HashMap::new();
+    // Load current ledger state.
+    let mut existing: BTreeMap<String, LedgerCopy> = BTreeMap::new();
+    let mut existing_by_uuid: BTreeMap<String, Vec<String>> = BTreeMap::new();
     {
-        let mut stmt = tx.prepare("SELECT image, photo_uuid, album FROM published_copies")?;
+        let mut stmt =
+            ledger_tx.prepare("SELECT image, photo_uuid, album FROM published_copies")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -244,84 +363,264 @@ fn reconcile_with_ledger(
         })?;
         for row in rows {
             let (image, photo_uuid, album) = row?;
-            existing.insert(image, (photo_uuid, album));
+            existing_by_uuid
+                .entry(photo_uuid.clone())
+                .or_default()
+                .push(image.clone());
+            existing.insert(image, LedgerCopy { photo_uuid, album });
+        }
+    }
+    for images in existing_by_uuid.values_mut() {
+        images.sort();
+    }
+
+    // Cache lookup of whether a recorded photo_uuid exists in this RAWmakase catalog.
+    let mut uuid_exists_stmt = rmk_tx
+        .prepare("SELECT 1 FROM photo_uuids WHERE uuid = ?1")
+        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+    let mut uuid_in_rmk_cache: HashMap<String, bool> = HashMap::new();
+    let mut uuid_in_rmk = |uuid: &str| -> Result<bool, LedgerError> {
+        if let Some(&present) = uuid_in_rmk_cache.get(uuid) {
+            return Ok(present);
+        }
+        let present = uuid_exists_stmt
+            .query_row([uuid], |_| Ok(()))
+            .optional()
+            .map_err(|e| map_catalog_err(e, "RAWmakase"))?
+            .is_some();
+        uuid_in_rmk_cache.insert(uuid.to_owned(), present);
+        Ok(present)
+    };
+
+    // Pass 1: gather UUID remapping evidence from existing Lightroom copies
+    // whose album matches and whose old UUID is no longer in this RAWmakase catalog.
+    let mut old_to_new: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut new_to_old: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for copy in &candidates {
+        let Some(prev) = existing.get(&copy.image) else {
+            continue;
+        };
+        if prev.album != copy.album {
+            continue;
+        }
+        if prev.photo_uuid == copy.photo_uuid || !uuid_in_rmk(&prev.photo_uuid)? {
+            old_to_new
+                .entry(prev.photo_uuid.clone())
+                .or_default()
+                .insert(copy.photo_uuid.clone());
+            new_to_old
+                .entry(copy.photo_uuid.clone())
+                .or_default()
+                .insert(prev.photo_uuid.clone());
         }
     }
 
-    let mut insert_stmt = if apply {
-        Some(tx.prepare(
-            "INSERT INTO published_copies (image, photo_uuid, album, url)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?)
-    } else {
-        None
-    };
-    let mut repoint_stmt = if apply {
-        Some(tx.prepare(
-            "UPDATE published_copies
-             SET photo_uuid = ?1
-             WHERE image = ?2",
-        )?)
-    } else {
-        None
-    };
+    let mut remaps: BTreeMap<String, String> = BTreeMap::new();
+    for (old_uuid, targets) in &old_to_new {
+        if targets.len() == 1 {
+            let new_uuid = targets.iter().next().expect("non-empty set");
+            if old_uuid != new_uuid && new_to_old.get(new_uuid).is_some_and(|srcs| srcs.len() == 1)
+            {
+                remaps.insert(old_uuid.clone(), new_uuid.clone());
+            }
+        }
+    }
 
+    // Pass 2: reconcile each candidate against the ledger and remapping table.
+    let mut matched_copies: Vec<PublishedCopy> = Vec::new();
+    let mut inserts: Vec<PublishedCopy> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let mut matched_photos: HashSet<String> = HashSet::new();
     let mut matched_galleries: HashSet<String> = HashSet::new();
 
     for copy in candidates {
         match existing.get(&copy.image) {
-            Some((_, existing_album)) if existing_album != &copy.album => {
+            Some(prev) if prev.album != copy.album => {
                 report.already_known += 1;
+                skipped.push((copy.image.clone(), format!("album-conflict:{}", prev.album)));
                 problems.push(format!(
                     "image {}: already recorded in album {}, Lightroom has {}; left unchanged",
-                    copy.image, existing_album, copy.album
+                    copy.image, prev.album, copy.album
                 ));
             }
-            Some((existing_uuid, _)) if existing_uuid == &copy.photo_uuid => {
+            Some(prev) if prev.photo_uuid == copy.photo_uuid => {
                 report.already_known += 1;
                 report.matched += 1;
-                matched_photos.insert(copy.photo_uuid);
-                matched_galleries.insert(copy.album);
+                matched_photos.insert(copy.photo_uuid.clone());
+                matched_galleries.insert(copy.album.clone());
+                matched_copies.push(copy);
             }
-            Some(_) => {
-                // Same image and album, but RAWmakase UUID changed: repoint to new UUID.
-                if let Some(stmt) = repoint_stmt.as_mut() {
-                    stmt.execute(params![copy.photo_uuid, copy.image])?;
+            Some(prev) => {
+                if remaps.get(&prev.photo_uuid).map(String::as_str)
+                    == Some(copy.photo_uuid.as_str())
+                {
+                    report.matched += 1;
+                    matched_photos.insert(copy.photo_uuid.clone());
+                    matched_galleries.insert(copy.album.clone());
+                    matched_copies.push(copy);
+                } else if uuid_in_rmk(&prev.photo_uuid)? {
+                    report.already_known += 1;
+                    skipped.push((
+                        copy.image.clone(),
+                        format!("live-uuid-conflict:{}", prev.photo_uuid),
+                    ));
+                    problems.push(format!(
+                        "image {}: already recorded for another photo ({}) present in this RAWmakase catalog; left unchanged",
+                        copy.image, prev.photo_uuid
+                    ));
+                } else {
+                    report.already_known += 1;
+                    skipped.push((
+                        copy.image.clone(),
+                        format!("ambiguous-remap:{}=>{}", prev.photo_uuid, copy.photo_uuid),
+                    ));
+                    problems.push(format!(
+                        "image {}: ambiguous UUID remapping ({} -> {}); left unchanged",
+                        copy.image, prev.photo_uuid, copy.photo_uuid
+                    ));
                 }
-                existing.insert(
-                    copy.image.clone(),
-                    (copy.photo_uuid.clone(), copy.album.clone()),
-                );
-                report.matched += 1;
-                matched_photos.insert(copy.photo_uuid);
-                matched_galleries.insert(copy.album);
             }
             None => {
-                if let Some(stmt) = insert_stmt.as_mut() {
-                    stmt.execute(params![copy.image, copy.photo_uuid, copy.album, copy.url])?;
-                }
-                existing.insert(
-                    copy.image.clone(),
-                    (copy.photo_uuid.clone(), copy.album.clone()),
-                );
                 report.matched += 1;
-                matched_photos.insert(copy.photo_uuid);
-                matched_galleries.insert(copy.album);
+                matched_photos.insert(copy.photo_uuid.clone());
+                matched_galleries.insert(copy.album.clone());
+                matched_copies.push(copy.clone());
+                inserts.push(copy);
             }
         }
     }
 
-    drop(insert_stmt);
-    drop(repoint_stmt);
-
-    if apply {
-        tx.commit()?;
+    // Compute recorded photos after the import whose UUID is not in this RAWmakase catalog.
+    let mut post_import_uuids: BTreeSet<String> = BTreeSet::new();
+    for old_uuid in existing_by_uuid.keys() {
+        if let Some(new_uuid) = remaps.get(old_uuid) {
+            post_import_uuids.insert(new_uuid.clone());
+        } else {
+            post_import_uuids.insert(old_uuid.clone());
+        }
     }
+    for copy in &inserts {
+        post_import_uuids.insert(copy.photo_uuid.clone());
+    }
+
+    let mut missing_uuids: Vec<String> = Vec::new();
+    for uuid in &post_import_uuids {
+        if !uuid_in_rmk(uuid)? {
+            missing_uuids.push(uuid.clone());
+        }
+    }
+    report.missing = missing_uuids.len();
+
+    drop(uuid_exists_stmt);
+    drop(rmk_stmt);
+    drop(rmk_tx);
+    drop(rmk_conn);
+    drop(lr_conn);
 
     report.photos = matched_photos.len();
     report.galleries = matched_galleries.len();
-    Ok(())
+    report.problems = problems.finish();
+    report.plan = compute_plan_hash(
+        &matched_copies,
+        &inserts,
+        &remaps,
+        &existing_by_uuid,
+        &skipped,
+        &missing_uuids,
+    );
+
+    Ok(ImportPlan {
+        report,
+        remaps,
+        inserts,
+    })
+}
+
+fn compute_plan_hash(
+    matched_copies: &[PublishedCopy],
+    inserts: &[PublishedCopy],
+    remaps: &BTreeMap<String, String>,
+    existing_by_uuid: &BTreeMap<String, Vec<String>>,
+    skipped: &[(String, String)],
+    missing_uuids: &[String],
+) -> String {
+    let mut matched: Vec<&PublishedCopy> = matched_copies.iter().collect();
+    matched.sort_by(|a, b| {
+        (&a.image, &a.photo_uuid, &a.album, &a.url).cmp(&(
+            &b.image,
+            &b.photo_uuid,
+            &b.album,
+            &b.url,
+        ))
+    });
+
+    let mut sorted_inserts: Vec<&PublishedCopy> = inserts.iter().collect();
+    sorted_inserts.sort_by(|a, b| {
+        (&a.image, &a.photo_uuid, &a.album, &a.url).cmp(&(
+            &b.image,
+            &b.photo_uuid,
+            &b.album,
+            &b.url,
+        ))
+    });
+
+    let mut sorted_skipped: Vec<(&str, &str)> = skipped
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    sorted_skipped.sort();
+
+    let mut hasher = PlanHash::new();
+    hasher.update_str("rawmakase-smugmug-ledger-plan-v1");
+
+    hasher.update_str("mapping");
+    hasher.update(&(matched.len() as u64).to_be_bytes());
+    for c in matched {
+        hasher.update_str(&c.image);
+        hasher.update_str(&c.photo_uuid);
+        hasher.update_str(&c.album);
+        hasher.update_opt_str(c.url.as_deref());
+    }
+
+    hasher.update_str("inserts");
+    hasher.update(&(sorted_inserts.len() as u64).to_be_bytes());
+    for c in sorted_inserts {
+        hasher.update_str(&c.image);
+        hasher.update_str(&c.photo_uuid);
+        hasher.update_str(&c.album);
+        hasher.update_opt_str(c.url.as_deref());
+    }
+
+    hasher.update_str("remaps");
+    hasher.update(&(remaps.len() as u64).to_be_bytes());
+    for (old_uuid, new_uuid) in remaps {
+        hasher.update_str(old_uuid);
+        hasher.update_str(new_uuid);
+        if let Some(moved) = existing_by_uuid.get(old_uuid) {
+            hasher.update(&(moved.len() as u64).to_be_bytes());
+            for image in moved {
+                hasher.update_str(image);
+            }
+        } else {
+            hasher.update(&0u64.to_be_bytes());
+        }
+    }
+
+    hasher.update_str("skipped");
+    hasher.update(&(sorted_skipped.len() as u64).to_be_bytes());
+    for (image, reason) in sorted_skipped {
+        hasher.update_str(image);
+        hasher.update_str(reason);
+    }
+
+    hasher.update_str("missing");
+    hasher.update(&(missing_uuids.len() as u64).to_be_bytes());
+    for uuid in missing_uuids {
+        hasher.update_str(uuid);
+    }
+
+    hasher.finish_hex()
 }
 
 fn read_lightroom_rows(conn: &Connection) -> rusqlite::Result<Vec<LrRemoteRow>> {
@@ -332,13 +631,18 @@ fn read_lightroom_rows(conn: &Connection) -> rusqlite::Result<Vec<LrRemoteRow>> 
             CAST(rp.url AS TEXT),
             CAST(pc.remoteCollectionId AS TEXT),
             img.id_local IS NOT NULL,
+            img.masterImage,
             CAST(f.idx_filename AS TEXT),
             CAST(f.baseName AS TEXT),
-            CAST(f.extension AS TEXT)
+            CAST(f.extension AS TEXT),
+            CAST(d.pathFromRoot AS TEXT),
+            CAST(r.absolutePath AS TEXT)
          FROM AgRemotePhoto rp
          LEFT JOIN AgLibraryPublishedCollection pc ON pc.id_local = rp.collection
          LEFT JOIN Adobe_images img ON img.id_local = rp.photo
          LEFT JOIN AgLibraryFile f ON f.id_local = img.rootFile
+         LEFT JOIN AgLibraryFolder d ON d.id_local = f.folder
+         LEFT JOIN AgLibraryRootFolder r ON r.id_local = d.rootFolder
          ORDER BY rp.id_local",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -348,9 +652,12 @@ fn read_lightroom_rows(conn: &Connection) -> rusqlite::Result<Vec<LrRemoteRow>> 
             url: row.get(2)?,
             remote_collection_id: row.get(3)?,
             has_image_row: row.get(4)?,
-            idx_filename: row.get(5)?,
-            base_name: row.get(6)?,
-            extension: row.get(7)?,
+            master_image: row.get(5)?,
+            idx_filename: row.get(6)?,
+            base_name: row.get(7)?,
+            extension: row.get(8)?,
+            path_from_root: row.get(9)?,
+            absolute_path: row.get(10)?,
         })
     })?;
 
@@ -389,24 +696,11 @@ fn lightroom_filename(row: &LrRemoteRow) -> Option<String> {
     }
 }
 
-fn normalize_image_uri(raw: &str) -> Option<String> {
-    let key = raw
-        .strip_prefix("/api/v2/image/")
-        .or_else(|| raw.strip_prefix("/image/"))?;
-    if key.is_empty() || key.contains('/') {
-        return None;
-    }
-    Some(format!("/api/v2/image/{key}"))
-}
-
-fn normalize_album_uri(raw: &str) -> Option<String> {
-    let key = raw
-        .strip_prefix("/api/v2/album/")
-        .or_else(|| raw.strip_prefix("/album/"))?;
-    if key.is_empty() || key.contains('/') {
-        return None;
-    }
-    Some(format!("/api/v2/album/{key}"))
+fn lightroom_original_path(row: &LrRemoteRow, filename: &str) -> Option<String> {
+    let root = row.absolute_path.as_deref()?;
+    let rel = row.path_from_root.as_deref()?;
+    // Matches RAWmakase's `r.absolutePath || d.pathFromRoot || filename` verbatim.
+    Some(format!("{root}{rel}{filename}"))
 }
 
 fn open_catalog_readonly(path: &Path, app_name: &str) -> Result<Connection, LedgerError> {
@@ -464,11 +758,6 @@ fn open_catalog_readonly(path: &Path, app_name: &str) -> Result<Connection, Ledg
         )));
     }
 
-    // Use immutable=1 when the database header is WAL-mode and no pending WAL
-    // frames exist: otherwise SQLite in mode=ro would create -wal/-shm sidecars.
-    // When a non-empty WAL + existing -shm are present (app currently open), or
-    // for rollback-journal databases without a hot journal, mode=ro reads safely
-    // without creating any new sidecar files.
     let immutable = is_wal_header && !wal_nonempty;
     let uri = sqlite_readonly_uri(path, immutable)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -482,7 +771,6 @@ fn open_catalog_readonly(path: &Path, app_name: &str) -> Result<Connection, Ledg
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(|e| map_catalog_err(e, app_name))?;
 
-    // Verify the catalog is readable right away (catches exclusive locks / unreadable WAL).
     let _: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
         .map_err(|e| map_catalog_err(e, app_name))?;
@@ -567,6 +855,8 @@ fn validate_lightroom_catalog(conn: &Connection) -> Result<(), LedgerError> {
         "AgLibraryPublishedCollection",
         "Adobe_images",
         "AgLibraryFile",
+        "AgLibraryFolder",
+        "AgLibraryRootFolder",
     ];
     let missing: Vec<&str> = required
         .into_iter()

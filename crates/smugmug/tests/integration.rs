@@ -276,7 +276,7 @@ fn test_client(endpoints: Endpoints) -> Client {
         .with_retry_base_delay(Duration::from_millis(10))
 }
 
-fn album_json(key: &str, name: &str) -> serde_json::Value {
+fn album_json_with_privacy(key: &str, name: &str, privacy: &str) -> serde_json::Value {
     json!({
         "Uri": format!("/api/v2/album/{key}"),
         "AlbumKey": key,
@@ -284,11 +284,16 @@ fn album_json(key: &str, name: &str) -> serde_json::Value {
         "Name": name,
         "UrlName": name,
         "WebUri": format!("https://member.smugmug.com/{key}"),
+        "Privacy": privacy,
         "ImageCount": 0,
         "ImagesLastUpdated": "2026-01-01T00:00:00Z",
         "LastUpdated": "2026-01-01T00:00:00Z",
         "Uris": {}
     })
+}
+
+fn album_json(key: &str, name: &str) -> serde_json::Value {
+    album_json_with_privacy(key, name, "Unlisted")
 }
 
 fn image_json(archived_uri: &str, size: u64, md5_hex: &str, file_name: &str) -> serde_json::Value {
@@ -564,14 +569,15 @@ fn whoami_pagination_and_create_unlisted_album() {
     });
 
     let client = test_client(server.endpoints());
+    let stop = AtomicBool::new(false);
     assert_eq!(client.whoami().unwrap(), "nick");
 
-    let albums = client.albums().unwrap();
+    let albums = client.albums(&stop).unwrap();
     assert_eq!(albums.len(), 2);
     assert_eq!(albums[0].uri, "/api/v2/album/A1");
     assert_eq!(albums[1].name, "Two");
 
-    let created = client.create_album("Trips").unwrap();
+    let created = client.create_album("Trips", &stop).unwrap();
     assert_eq!(created.uri, "/api/v2/album/NewAlb");
     assert_eq!(created.name, "Trips");
 }
@@ -802,13 +808,14 @@ fn save_original_wrong_md5_leaves_no_file_and_good_download_sanitizes_name() {
         FakeServer::start(move |_| Reply::bytes("200 OK", vec![], payload_ext.clone()));
     let ext_url = format!("{}/original.jpg", ext_server.origin);
     let payload_len = payload.len() as u64;
+    let good_md5_bg = good_md5.clone();
     let good_server = FakeServer::start(move |req| {
         if req.target.starts_with("/api/v2/image/Img1") {
             Reply::json(json!({
                 "Code": 200,
                 "Message": "Ok",
                 "Response": {
-                    "Image": image_json(&ext_url, payload_len, &good_md5, "../../evil/name.jpg")
+                    "Image": image_json(&ext_url, payload_len, &good_md5_bg, "../../evil/name.jpg")
                 }
             }))
         } else {
@@ -820,16 +827,18 @@ fn save_original_wrong_md5_leaves_no_file_and_good_download_sanitizes_name() {
     let first = client
         .save_original("/api/v2/image/Img1", folder.path(), &stop)
         .unwrap();
-    assert_eq!(first.parent().unwrap(), folder.path());
-    assert_eq!(first.file_name().unwrap(), "name.jpg");
-    assert_eq!(std::fs::read(&first).unwrap(), payload);
+    assert_eq!(first.path.parent().unwrap(), folder.path());
+    assert_eq!(first.path.file_name().unwrap(), "name.jpg");
+    assert_eq!(first.md5, good_md5);
+    assert_eq!(std::fs::read(&first.path).unwrap(), payload);
 
     // Second save produces a unique filename without clobbering the first.
     let second = client
         .save_original("/api/v2/image/Img1", folder.path(), &stop)
         .unwrap();
-    assert_ne!(first, second);
-    assert_eq!(second.file_name().unwrap(), "name-1.jpg");
+    assert_ne!(first.path, second.path);
+    assert_eq!(second.path.file_name().unwrap(), "name-1.jpg");
+    assert_eq!(second.md5, good_md5);
 
     // External archive host must not receive OAuth credentials.
     let ext_reqs = ext_server.requests();
@@ -842,25 +851,18 @@ fn save_original_wrong_md5_leaves_no_file_and_good_download_sanitizes_name() {
 }
 
 #[test]
-fn a_replace_that_went_unconfirmed_stays_uncertain_whatever_the_retry_says() {
-    let calls = Arc::new(AtomicBool::new(false));
-    let server = FakeServer::start(move |_| {
-        if calls.swap(true, Ordering::SeqCst) {
-            Reply::json(json!({ "stat": "fail", "code": 64, "message": "unknown file type" }))
-        } else {
-            Reply::DropAfterBody
-        }
-    });
+fn replace_never_retries_after_uncertain_drop() {
+    let server = FakeServer::start(|_| Reply::DropAfterBody);
     let tmp = tempfile::tempdir().unwrap();
     let file_path = tmp.path().join("photo.jpg");
     std::fs::write(&file_path, vec![0xAB; 128 * 1024]).unwrap();
 
     let err = test_client(server.endpoints())
-        .replace("/api/v2/image/K", &file_path, &AtomicBool::new(false))
+        .replace("/api/v2/image/K1", &file_path, &AtomicBool::new(false))
         .unwrap_err();
 
     assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
-    assert_eq!(server.requests().len(), 2);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]
@@ -879,4 +881,498 @@ fn a_silent_server_is_given_up_on() {
 
     assert!(matches!(upload, Err(SmugError::Uncertain(_))), "{upload:?}");
     assert!(matches!(read, Err(SmugError::Uncertain(_))), "{read:?}");
+}
+
+#[test]
+fn save_original_validates_identity_photo_processing_size_and_md5() {
+    let payload = b"valid-photo-bytes".to_vec();
+    let good_md5: String = Md5::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let upper_md5 = good_md5.to_ascii_uppercase();
+    let stop = AtomicBool::new(false);
+
+    // Helper: serve one customized Image JSON + payload.
+    let run_case = |mutate: Box<dyn Fn(&mut serde_json::Value) + Send + Sync>| {
+        let p = payload.clone();
+        let md5 = upper_md5.clone();
+        let server = FakeServer::start(move |req| {
+            if req.target.starts_with("/api/v2/image/Img1") {
+                let host = req.headers.get("host").unwrap();
+                let mut img = image_json(
+                    &format!("http://{host}/orig.jpg"),
+                    p.len() as u64,
+                    &md5,
+                    "photo.jpg",
+                );
+                mutate(&mut img);
+                Reply::json(json!({
+                    "Code": 200,
+                    "Message": "Ok",
+                    "Response": { "Image": img }
+                }))
+            } else {
+                Reply::bytes("200 OK", vec![], p.clone())
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let res = test_client(server.endpoints()).save_original(
+            "/api/v2/image/Img1",
+            folder.path(),
+            &stop,
+        );
+        let remaining = std::fs::read_dir(folder.path()).unwrap().count();
+        (res, remaining)
+    };
+
+    // Uppercase ArchivedMD5 succeeds and returns lowercase Saved.md5.
+    let (ok, count) = run_case(Box::new(|_| {}));
+    let saved = ok.unwrap();
+    assert_eq!(saved.md5, good_md5);
+    assert_eq!(count, 1);
+
+    // Wrong ImageKey -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["ImageKey"] = json!("OtherKey");
+    }));
+    assert!(res.is_err(), "wrong ImageKey must fail");
+    assert_eq!(count, 0);
+
+    // Wrong canonical Uri -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["Uri"] = json!("/api/v2/image/OtherKey-0");
+    }));
+    assert!(res.is_err(), "wrong Uri must fail");
+    assert_eq!(count, 0);
+
+    // Video -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["IsVideo"] = json!(true);
+    }));
+    assert!(res.is_err(), "video must fail");
+    assert_eq!(count, 0);
+
+    // Processing -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["Processing"] = json!(true);
+    }));
+    assert!(res.is_err(), "processing image must fail");
+    assert_eq!(count, 0);
+
+    // Missing ArchivedSize -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img.as_object_mut().unwrap().remove("ArchivedSize");
+    }));
+    assert!(res.is_err(), "missing ArchivedSize must fail");
+    assert_eq!(count, 0);
+
+    // Zero ArchivedSize -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["ArchivedSize"] = json!(0);
+    }));
+    assert!(res.is_err(), "zero ArchivedSize must fail");
+    assert_eq!(count, 0);
+
+    // Invalid ArchivedMD5 (not 32 hex) -> fails, no file left behind.
+    let (res, count) = run_case(Box::new(|img| {
+        img["ArchivedMD5"] = json!("not-a-32-char-md5");
+    }));
+    assert!(res.is_err(), "invalid ArchivedMD5 must fail");
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
+    let stop_before_post = Arc::new(AtomicBool::new(false));
+    let stop_trigger = stop_before_post.clone();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let post_count_bg = post_count.clone();
+
+    let server_stop = FakeServer::start(move |req| {
+        if req.target.starts_with("/api/v2!authuser") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "User": {
+                        "Uri": "/api/v2/user/nick",
+                        "Name": "Nicky",
+                        "NickName": "nick",
+                        "WebUri": "https://nick.smugmug.com",
+                        "Uris": { "Node": "/api/v2/node/root1" }
+                    }
+                }
+            }))
+        } else if req.target.starts_with("/api/v2/node/root1!children") && req.method == "POST" {
+            post_count_bg.fetch_add(1, Ordering::SeqCst);
+            Reply::text("500 Internal Server Error", "should not POST")
+        } else {
+            // Flip stop while returning root node so check right before POST catches it.
+            stop_trigger.store(true, Ordering::Relaxed);
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": {
+                        "Uri": "/api/v2/node/root1",
+                        "Name": "Root",
+                        "UrlName": "root",
+                        "WebUri": "https://nick.smugmug.com",
+                        "Privacy": "Public",
+                        "HasChildren": true,
+                        "IsRoot": true,
+                        "NodeID": "root1",
+                        "Type": "Folder",
+                        "DateAdded": "2026-01-01T00:00:00Z",
+                        "DateModified": "2026-01-01T00:00:00Z",
+                        "Uris": { "ChildNodes": "/api/v2/node/root1!children" }
+                    }
+                }
+            }))
+        }
+    });
+
+    let err = test_client(server_stop.endpoints())
+        .create_album("Trips", &stop_before_post)
+        .unwrap_err();
+    assert_eq!(err, SmugError::Cancelled);
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // Helper for post-creation read-back scenarios.
+    let run_readback = |readback_reply: Box<dyn Fn() -> Reply + Send + Sync>| {
+        let server = FakeServer::start(move |req| {
+            if req.target.starts_with("/api/v2!authuser") {
+                Reply::json(json!({
+                    "Code": 200,
+                    "Message": "Ok",
+                    "Response": {
+                        "User": {
+                            "Uri": "/api/v2/user/nick",
+                            "Name": "Nicky",
+                            "NickName": "nick",
+                            "WebUri": "https://nick.smugmug.com",
+                            "Uris": { "Node": "/api/v2/node/root1" }
+                        }
+                    }
+                }))
+            } else if req.target.starts_with("/api/v2/node/root1!children") && req.method == "POST"
+            {
+                Reply::json(json!({
+                    "Code": 201,
+                    "Message": "Created",
+                    "Response": {
+                        "Node": {
+                            "Uri": "/api/v2/node/n2",
+                            "Name": "Trips",
+                            "UrlName": "Trips",
+                            "WebUri": "https://nick.smugmug.com/Trips",
+                            "Privacy": "Unlisted",
+                            "HasChildren": false,
+                            "IsRoot": false,
+                            "NodeID": "n2",
+                            "Type": "Album",
+                            "DateAdded": "2026-01-01T00:00:00Z",
+                            "DateModified": "2026-01-01T00:00:00Z",
+                            "Uris": { "Album": "/api/v2/album/NewAlb" }
+                        }
+                    }
+                }))
+            } else if req.target.starts_with("/api/v2/node/root1") {
+                Reply::json(json!({
+                    "Code": 200,
+                    "Message": "Ok",
+                    "Response": {
+                        "Node": {
+                            "Uri": "/api/v2/node/root1",
+                            "Name": "Root",
+                            "UrlName": "root",
+                            "WebUri": "https://nick.smugmug.com",
+                            "Privacy": "Public",
+                            "HasChildren": true,
+                            "IsRoot": true,
+                            "NodeID": "root1",
+                            "Type": "Folder",
+                            "DateAdded": "2026-01-01T00:00:00Z",
+                            "DateModified": "2026-01-01T00:00:00Z",
+                            "Uris": { "ChildNodes": "/api/v2/node/root1!children" }
+                        }
+                    }
+                }))
+            } else {
+                readback_reply()
+            }
+        });
+        test_client(server.endpoints()).create_album("Trips", &AtomicBool::new(false))
+    };
+
+    // Read-back returns 404 after POST succeeded -> Uncertain (not NotFound), naming URL.
+    let err = run_readback(Box::new(|| Reply::text("404 Not Found", "gone"))).unwrap_err();
+    match err {
+        SmugError::Uncertain(msg) => {
+            assert!(msg.contains("https://nick.smugmug.com/Trips"), "{msg}")
+        }
+        other => panic!("expected Uncertain, got {other:?}"),
+    }
+
+    // Read-back shows Public instead of Unlisted -> Uncertain naming its URL.
+    let err = run_readback(Box::new(|| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "Album": album_json_with_privacy("NewAlb", "Trips", "Public") }
+        }))
+    }))
+    .unwrap_err();
+    match err {
+        SmugError::Uncertain(msg) => {
+            assert!(msg.contains("https://member.smugmug.com/NewAlb"), "{msg}")
+        }
+        other => panic!("expected Uncertain, got {other:?}"),
+    }
+
+    // Read-back returns a different album -> Uncertain naming URL.
+    let err = run_readback(Box::new(|| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "Album": album_json_with_privacy("OtherAlb", "Trips", "Unlisted") }
+        }))
+    }))
+    .unwrap_err();
+    match err {
+        SmugError::Uncertain(msg) => assert!(
+            msg.contains("https://nick.smugmug.com/Trips")
+                || msg.contains("https://member.smugmug.com/OtherAlb"),
+            "{msg}"
+        ),
+        other => panic!("expected Uncertain, got {other:?}"),
+    }
+
+    // `albums()` respects `stop`.
+    let stop_now = AtomicBool::new(true);
+    let err = test_client(server_stop.endpoints())
+        .albums(&stop_now)
+        .unwrap_err();
+    assert_eq!(err, SmugError::Cancelled);
+}
+
+#[test]
+fn upload_and_replace_validate_returned_image_and_album_uris() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("photo.jpg");
+    std::fs::write(&file_path, b"jpeg-bytes").unwrap();
+    let stop = AtomicBool::new(false);
+
+    // Malformed ImageUri -> Uncertain on upload and replace.
+    let bad_uri_server = FakeServer::start(|_| {
+        Reply::json(json!({
+            "stat": "ok",
+            "Image": { "ImageUri": "/api/v2/image/not_valid!" }
+        }))
+    });
+    let err = test_client(bad_uri_server.endpoints())
+        .upload("/api/v2/album/Alb1", &file_path, &stop)
+        .unwrap_err();
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+
+    let err = test_client(bad_uri_server.endpoints())
+        .replace("/api/v2/image/Img1", &file_path, &stop)
+        .unwrap_err();
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+
+    // Upload where AlbumImageUri names a different album -> Uncertain.
+    let wrong_album_server = FakeServer::start(|_| {
+        Reply::json(json!({
+            "stat": "ok",
+            "Image": {
+                "ImageUri": "/api/v2/image/Img1-0",
+                "AlbumImageUri": "/api/v2/album/OtherAlb/image/Img1-0"
+            }
+        }))
+    });
+    let err = test_client(wrong_album_server.endpoints())
+        .upload("/api/v2/album/Alb1", &file_path, &stop)
+        .unwrap_err();
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+}
+
+#[test]
+fn held_and_find_work_as_documented() {
+    let target_md5 = "0123456789abcdef0123456789abcdef";
+    let other_md5 = "fedcba9876543210fedcba9876543210";
+
+    let server = FakeServer::start(move |req| {
+        if req.target.starts_with("/api/v2/image/Img1") {
+            let mut img = image_json(
+                "https://photos.smugmug.com/o.jpg",
+                12,
+                &target_md5.to_ascii_uppercase(),
+                "a.jpg",
+            );
+            img["Processing"] = json!(true);
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Image": img }
+            }))
+        } else if req.target.starts_with("/api/v2/album/Alb1!images")
+            && !req.target.contains("start=2")
+        {
+            let mut img1 = image_json("https://photos.smugmug.com/1.jpg", 12, other_md5, "1.jpg");
+            img1["Uri"] = json!("/api/v2/album/Alb1/image/KeyA-0");
+            img1["ImageKey"] = json!("KeyA");
+            let mut img2 = image_json(
+                "https://photos.smugmug.com/2.jpg",
+                12,
+                &target_md5.to_ascii_uppercase(),
+                "2.jpg",
+            );
+            img2["Uri"] = json!("/api/v2/album/Alb1/image/KeyB-3");
+            img2["ImageKey"] = json!("KeyB");
+            img2["WebUri"] = json!("https://nick.smugmug.com/Alb1/i-KeyB");
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [img1, img2],
+                    "Pages": { "NextPage": "/api/v2/album/Alb1!images?start=2&count=2" }
+                }
+            }))
+        } else if req.target.starts_with("/api/v2/album/Alb1!images") {
+            let mut img3 = image_json("https://photos.smugmug.com/3.jpg", 12, target_md5, "3.jpg");
+            img3["Uri"] = json!("/api/v2/album/Alb1/image/KeyC-0");
+            img3["ImageKey"] = json!("KeyC");
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [img3],
+                    "Pages": {}
+                }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+
+    let client = test_client(server.endpoints());
+    let stop = AtomicBool::new(false);
+
+    let held = client.held("/api/v2/image/Img1", &stop).unwrap();
+    assert_eq!(held.md5, target_md5);
+    assert!(held.processing);
+
+    let found = client
+        .find(
+            "/api/v2/album/Alb1",
+            &target_md5.to_ascii_uppercase(),
+            &stop,
+        )
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].uri, "/api/v2/image/KeyB");
+    assert_eq!(
+        found[0].url.as_deref(),
+        Some("https://nick.smugmug.com/Alb1/i-KeyB")
+    );
+    assert_eq!(found[1].uri, "/api/v2/image/KeyC");
+    assert_eq!(found[1].url, None);
+}
+
+#[test]
+fn signin_token_exchange_respects_read_limit_and_stop() {
+    // 1) Token exchange stalls -> fails at read_limit.
+    let release1 = Arc::new(AtomicBool::new(false));
+    let release1_bg = release1.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_bg = stop_srv.clone();
+    let exchanged_hit = Arc::new(AtomicBool::new(false));
+    let exchanged_hit_bg = exchanged_hit.clone();
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let release = release1_bg.clone();
+                    let hit = exchanged_hit_bg.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                        if head.contains("getRequestToken") {
+                            let body = "oauth_token=rtok&oauth_token_secret=rsec&oauth_callback_confirmed=true";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            hit.store(true, Ordering::SeqCst);
+                            while !release.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let origin = format!("http://{addr}");
+    let endpoints = Endpoints {
+        api: origin.clone(),
+        upload: origin.clone(),
+        oauth: origin,
+    };
+    let (api_key, _) = test_keys();
+
+    // Case A: read_limit bounds the stalled token exchange.
+    let sign_in = SignIn::start_with_endpoints(api_key.clone(), endpoints.clone())
+        .unwrap()
+        .with_read_limit(Duration::from_millis(100));
+    let cb = sign_in.callback_url().unwrap().to_string();
+    let b1 =
+        thread::spawn(move || send_raw_http_get(&cb, "/?oauth_token=rtok&oauth_verifier=123456"));
+    let started = Instant::now();
+    let err = sign_in
+        .wait(&AtomicBool::new(false), Duration::from_secs(5))
+        .err()
+        .unwrap();
+    let _ = b1.join();
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // Case B: `stop` cancels an in-flight stalled token exchange.
+    exchanged_hit.store(false, Ordering::SeqCst);
+    let sign_in2 = SignIn::start_with_endpoints(api_key, endpoints)
+        .unwrap()
+        .with_read_limit(Duration::from_secs(30));
+    let cb2 = sign_in2.callback_url().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let hit_check = exchanged_hit.clone();
+    let b2 = thread::spawn(move || {
+        let _ = send_raw_http_get(&cb2, "/?oauth_token=rtok&oauth_verifier=123456");
+        while !hit_check.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop_bg.store(true, Ordering::Relaxed);
+    });
+    let started2 = Instant::now();
+    let err2 = sign_in2.wait(&stop, Duration::from_secs(5)).err().unwrap();
+    let _ = b2.join();
+    assert_eq!(err2, SmugError::Cancelled);
+    assert!(started2.elapsed() < Duration::from_secs(2));
+
+    release1.store(true, Ordering::Relaxed);
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
 }

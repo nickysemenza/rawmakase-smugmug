@@ -1,4 +1,5 @@
-use crate::{Endpoints, USER_AGENT, build_runtime, map_error};
+use crate::client::{READ_LIMIT, limited};
+use crate::{Endpoints, USER_AGENT, build_runtime, map_error, run_cancellable};
 use contract::{AccessToken, ApiKey, SmugError};
 use percent_encoding::percent_decode_str;
 use smugmug_api::v2::{
@@ -33,6 +34,7 @@ pub struct SignIn {
     authorize_url: String,
     callback_url: Option<String>,
     listener: Option<TcpListener>,
+    read_limit: Duration,
 }
 
 impl SignIn {
@@ -57,12 +59,15 @@ impl SignIn {
         let runtime = build_runtime()?;
         let req_url = oauth_endpoint(&endpoints.oauth, REQUEST_TOKEN_PATH);
 
-        let token_res = runtime.block_on(oauth1_request_token_with_url(
-            &req_url,
-            &api_key.key,
-            &api_key.secret,
-            &callback,
-            Some(USER_AGENT),
+        let token_res = runtime.block_on(limited(
+            READ_LIMIT,
+            oauth1_request_token_with_url(
+                &req_url,
+                &api_key.key,
+                &api_key.secret,
+                &callback,
+                Some(USER_AGENT),
+            ),
         ));
 
         match token_res {
@@ -75,18 +80,22 @@ impl SignIn {
                     authorize_url,
                     callback_url: Some(callback),
                     listener: Some(listener),
+                    read_limit: READ_LIMIT,
                 })
             }
             Err(SmugMugError::Auth(_)) => {
                 // Loopback callback may have been refused; fall back to out-of-band PIN flow.
                 drop(listener);
                 let request_token = runtime
-                    .block_on(oauth1_request_token_with_url(
-                        &req_url,
-                        &api_key.key,
-                        &api_key.secret,
-                        "oob",
-                        Some(USER_AGENT),
+                    .block_on(limited(
+                        READ_LIMIT,
+                        oauth1_request_token_with_url(
+                            &req_url,
+                            &api_key.key,
+                            &api_key.secret,
+                            "oob",
+                            Some(USER_AGENT),
+                        ),
                     ))
                     .map_err(|err| map_error(&err))?;
                 let authorize_url = build_authorize_url(&endpoints.oauth, &request_token)?;
@@ -97,6 +106,7 @@ impl SignIn {
                     authorize_url,
                     callback_url: None,
                     listener: None,
+                    read_limit: READ_LIMIT,
                 })
             }
             Err(err) => Err(map_error(&err)),
@@ -116,12 +126,15 @@ impl SignIn {
         let runtime = build_runtime()?;
         let req_url = oauth_endpoint(&endpoints.oauth, REQUEST_TOKEN_PATH);
         let request_token = runtime
-            .block_on(oauth1_request_token_with_url(
-                &req_url,
-                &api_key.key,
-                &api_key.secret,
-                "oob",
-                Some(USER_AGENT),
+            .block_on(limited(
+                READ_LIMIT,
+                oauth1_request_token_with_url(
+                    &req_url,
+                    &api_key.key,
+                    &api_key.secret,
+                    "oob",
+                    Some(USER_AGENT),
+                ),
             ))
             .map_err(|err| map_error(&err))?;
         let authorize_url = build_authorize_url(&endpoints.oauth, &request_token)?;
@@ -132,7 +145,14 @@ impl SignIn {
             authorize_url,
             callback_url: None,
             listener: None,
+            read_limit: READ_LIMIT,
         })
+    }
+
+    /// Overrides the read limit applied to the OAuth token exchange (useful in tests).
+    pub fn with_read_limit(mut self, limit: Duration) -> Self {
+        self.read_limit = limit;
+        self
     }
 
     /// URL for the caller to open in the member's browser.
@@ -197,7 +217,7 @@ impl SignIn {
         if stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled);
         }
-        self.exchange_verifier(&verifier)
+        self.exchange_verifier(&verifier, stop)
     }
 
     /// Completes sign-in using a typed verification code (the `oob` 6-digit PIN).
@@ -207,22 +227,35 @@ impl SignIn {
         if trimmed.is_empty() {
             return Err(SmugError::Auth("verification code is empty".to_string()));
         }
-        self.exchange_verifier(trimmed)
+        let never_stop = AtomicBool::new(false);
+        self.exchange_verifier(trimmed, &never_stop)
     }
 
-    fn exchange_verifier(&self, verifier: &str) -> Result<AccessToken, SmugError> {
+    fn exchange_verifier(
+        &self,
+        verifier: &str,
+        stop: &AtomicBool,
+    ) -> Result<AccessToken, SmugError> {
         let runtime = build_runtime()?;
         let access_url = oauth_endpoint(&self.endpoints.oauth, ACCESS_TOKEN_PATH);
-        let token = runtime
-            .block_on(oauth1_access_token_with_url(
-                &access_url,
-                &self.api_key.key,
-                &self.api_key.secret,
-                &self.request_token,
-                verifier,
-                Some(USER_AGENT),
-            ))
-            .map_err(|err| map_error(&err))?;
+        let token = runtime.block_on(async {
+            let result = run_cancellable(stop, async {
+                Ok(limited(
+                    self.read_limit,
+                    oauth1_access_token_with_url(
+                        &access_url,
+                        &self.api_key.key,
+                        &self.api_key.secret,
+                        &self.request_token,
+                        verifier,
+                        Some(USER_AGENT),
+                    ),
+                )
+                .await)
+            })
+            .await?;
+            result.map_err(|err| map_error(&err))
+        })?;
         Ok(AccessToken {
             token: token.token,
             secret: token.secret,

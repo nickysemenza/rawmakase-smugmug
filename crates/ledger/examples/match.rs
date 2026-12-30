@@ -32,7 +32,7 @@ fn main() {
     };
 
     let started = Instant::now();
-    let report = match store.import(&lrcat, &rawmakase, false) {
+    let report = match store.import(&lrcat, &rawmakase, None) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");
@@ -41,13 +41,15 @@ fn main() {
     };
     let elapsed = started.elapsed();
 
-    println!("Dry-run import report ({:.2?}):", elapsed);
+    println!("Dry-run import report ({elapsed:.2?}):");
     println!("  published:      {}", report.published);
     println!("  matched:        {}", report.matched);
     println!("  photos:         {}", report.photos);
     println!("  galleries:      {}", report.galleries);
     println!("  other_services: {}", report.other_services);
     println!("  already_known:  {}", report.already_known);
+    println!("  missing:        {}", report.missing);
+    println!("  plan:           {}", report.plan);
     println!("  problems:       {}", report.problems.len());
     for line in &report.problems {
         println!("    - {line}");

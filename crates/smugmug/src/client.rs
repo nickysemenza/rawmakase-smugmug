@@ -1,9 +1,10 @@
 use crate::{USER_AGENT, build_runtime, map_error, run_cancellable};
-use contract::{AccessToken, Album, ApiKey, RemoteImage, SmugError, SmugMug};
+use contract::{AccessToken, Album, ApiKey, Held, RemoteImage, Saved, SmugError, SmugMug};
 use futures::{StreamExt, pin_mut};
 use smugmug_api::v2::{
-    API_ORIGIN, Client as ApiClient, ClientOrigins, CreateAlbumProps, Creds, Image, PrivacyLevel,
-    RequestOutcome, SmugMugError, UPLOAD_ORIGIN, UploadRequest, User,
+    API_ORIGIN, Album as ApiAlbum, Client as ApiClient, ClientOrigins, CreateAlbumProps, Creds,
+    Image, PrivacyLevel, RequestOutcome, SmugMugError, UPLOAD_ORIGIN, UploadRequest, UploadTarget,
+    User,
 };
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -18,7 +19,7 @@ const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// How long to wait for an answer to a read, or for a whole file to move.
-const READ_LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const READ_LIMIT: Duration = Duration::from_secs(120);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -143,8 +144,8 @@ impl Client {
         .await
     }
 
-    /// Sends `file` once. Stopping or giving up part-way is `Uncertain`, since
-    /// SmugMug may already have the whole file.
+    /// Sends `file` once and validates the returned image (and album, for uploads) URIs.
+    /// Stopping or giving up part-way is `Uncertain`, since SmugMug may already have the whole file.
     async fn send(
         &self,
         request: &UploadRequest,
@@ -156,14 +157,35 @@ impl Client {
         })
         .await
         .unwrap_or_else(|_| Err(SmugMugError::Uncertain("stopped while sending".into())))?;
+
+        let (image_key, canonical_uri) = parse_image_uri(&sent.image_uri).ok_or_else(|| {
+            SmugMugError::Uncertain(format!(
+                "SmugMug returned malformed ImageUri: {}",
+                sent.image_uri
+            ))
+        })?;
+
+        if let UploadTarget::Album(ref album_uri) = request.target
+            && let Some(ref album_image_uri) = sent.album_image_uri
+        {
+            let expected_album_key = parse_album_uri(album_uri).ok_or_else(|| {
+                SmugMugError::InvalidInput(format!("invalid album URI: {album_uri}"))
+            })?;
+            if !album_image_uri_matches(album_image_uri, expected_album_key, image_key) {
+                return Err(SmugMugError::Uncertain(format!(
+                    "SmugMug returned AlbumImageUri for a different album: {album_image_uri}"
+                )));
+            }
+        }
+
         Ok(RemoteImage {
-            uri: sent.canonical_image_uri(),
+            uri: canonical_uri,
             url: sent.url,
         })
     }
 }
 
-async fn limited<T>(
+pub(crate) async fn limited<T>(
     limit: Duration,
     work: impl Future<Output = Result<T, SmugMugError>>,
 ) -> Result<T, SmugMugError> {
@@ -202,6 +224,91 @@ fn file_name_from_path(path: &Path) -> Result<String, SmugError> {
         .ok_or_else(|| SmugError::Refused(format!("invalid file path: {}", path.display())))
 }
 
+fn is_valid_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_md5_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses `/api/v2/image/<alphanumeric key>[-<digits>]` into `(key, canonical_uri)`.
+fn parse_image_uri(uri: &str) -> Option<(&str, String)> {
+    let tail = uri.strip_prefix("/api/v2/image/")?;
+    if tail.contains(['/', '?', '#']) {
+        return None;
+    }
+    let key = match tail.split_once('-') {
+        Some((key, serial)) => {
+            if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            key
+        }
+        None => tail,
+    };
+    if !is_valid_key(key) {
+        return None;
+    }
+    Some((key, format!("/api/v2/image/{key}")))
+}
+
+/// Parses `/api/v2/album/<alphanumeric key>` into `<key>`.
+fn parse_album_uri(uri: &str) -> Option<&str> {
+    let key = uri.strip_prefix("/api/v2/album/")?;
+    is_valid_key(key).then_some(key)
+}
+
+/// Checks that `album_image_uri` is `/api/v2/album/<expected_album_key>/image/<expected_image_key>[-<digits>]`.
+fn album_image_uri_matches(
+    album_image_uri: &str,
+    expected_album_key: &str,
+    expected_image_key: &str,
+) -> bool {
+    let Some(rest) = album_image_uri.strip_prefix("/api/v2/album/") else {
+        return false;
+    };
+    let Some((album_key, image_tail)) = rest.split_once("/image/") else {
+        return false;
+    };
+    if album_key != expected_album_key || image_tail.contains(['/', '?', '#']) {
+        return false;
+    }
+    let image_key = match image_tail.split_once('-') {
+        Some((key, serial)) => {
+            if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            key
+        }
+        None => image_tail,
+    };
+    image_key == expected_image_key
+}
+
+fn verify_image_identity(
+    img: &Image,
+    expected_key: &str,
+    expected_canonical: &str,
+) -> Result<(), SmugError> {
+    let Some((uri_key, uri_canonical)) = parse_image_uri(&img.uri) else {
+        return Err(SmugError::Uncertain(format!(
+            "SmugMug returned malformed image URI: {}",
+            img.uri
+        )));
+    };
+    if uri_key != expected_key
+        || uri_canonical != expected_canonical
+        || img.image_key != expected_key
+    {
+        return Err(SmugError::Uncertain(format!(
+            "SmugMug answered for {} ({}) instead of {}",
+            img.uri, img.image_key, expected_canonical
+        )));
+    }
+    Ok(())
+}
+
 impl SmugMug for Client {
     fn whoami(&self) -> Result<String, SmugError> {
         let never_stop = AtomicBool::new(false);
@@ -220,10 +327,12 @@ impl SmugMug for Client {
         })
     }
 
-    fn albums(&self) -> Result<Vec<Album>, SmugError> {
-        let never_stop = AtomicBool::new(false);
+    fn albums(&self, stop: &AtomicBool) -> Result<Vec<Album>, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
         self.runtime.block_on(async {
-            self.read(&never_stop, || async {
+            self.read(stop, || async {
                 let user = User::authenticated_user_info(self.api.clone()).await?;
                 let stream = user.albums()?;
                 pin_mut!(stream);
@@ -242,32 +351,114 @@ impl SmugMug for Client {
         })
     }
 
-    fn create_album(&self, name: &str) -> Result<Album, SmugError> {
+    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(SmugError::Refused("album name cannot be empty".to_string()));
         }
-        let never_stop = AtomicBool::new(false);
         self.runtime.block_on(async {
             let root = self
-                .read(&never_stop, || async {
+                .read(stop, || async {
                     let user = User::authenticated_user_info(self.api.clone()).await?;
                     user.node().await
                 })
                 .await?;
-            // Album creation is non-idempotent: do not retry if the outcome is uncertain.
+
+            // Last safe point to cancel before the non-idempotent POST goes out.
+            if stop.load(Ordering::Relaxed) {
+                return Err(SmugError::Cancelled);
+            }
+
             let props = CreateAlbumProps {
                 name: trimmed.to_string(),
                 privacy: Some(PrivacyLevel::Unlisted),
                 ..Default::default()
             };
-            let created = limited(self.read_limit, root.create_album(props))
-                .await
-                .map_err(|err| map_error(&err))?;
+
+            let post_res = run_cancellable(stop, async {
+                Ok(limited(self.read_limit, root.create_album_node(props)).await)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(SmugMugError::Uncertain(
+                    "stopped while creating album".into(),
+                ))
+            });
+
+            let node = match post_res {
+                Ok(node) => node,
+                Err(err) if err.outcome() == RequestOutcome::Declined => {
+                    return Err(map_error(&err));
+                }
+                Err(err) => {
+                    return Err(SmugError::Uncertain(format!(
+                        "album creation was not confirmed: {err}"
+                    )));
+                }
+            };
+
+            let node_url = node.web_uri.clone();
+            let Some(expected_uri) = node.album_uri().map(ToOwned::to_owned) else {
+                return Err(SmugError::Uncertain(format!(
+                    "created album at {node_url} without an album URI"
+                )));
+            };
+            let Some(expected_key) = parse_album_uri(&expected_uri).map(ToOwned::to_owned) else {
+                return Err(SmugError::Uncertain(format!(
+                    "created album at {node_url} with invalid album URI {expected_uri}"
+                )));
+            };
+
+            // Read back the album to confirm it is the one just created and is unlisted.
+            let readback = run_cancellable(stop, async {
+                Ok(limited(
+                    self.read_limit,
+                    ApiAlbum::from_uri(self.api.clone(), &expected_uri),
+                )
+                .await)
+            })
+            .await;
+
+            let album = match readback {
+                Ok(Ok(album)) => album,
+                Ok(Err(err)) => {
+                    return Err(SmugError::Uncertain(format!(
+                        "created album at {node_url} but could not confirm it is unlisted: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(SmugError::Uncertain(format!(
+                        "created album at {node_url} but stopped before confirming it is unlisted"
+                    )));
+                }
+            };
+
+            let report_url = if !album.web_uri.is_empty() {
+                album.web_uri.as_str()
+            } else {
+                node_url.as_str()
+            };
+
+            if album.uri != expected_uri || album.album_key != expected_key {
+                return Err(SmugError::Uncertain(format!(
+                    "read-back album {} at {report_url} did not match created album {expected_uri}",
+                    album.uri
+                )));
+            }
+            if !matches!(album.privacy, Some(PrivacyLevel::Unlisted)) {
+                return Err(SmugError::Uncertain(format!(
+                    "album at {report_url} was not confirmed unlisted (privacy: {:?})",
+                    album.privacy
+                )));
+            }
+
             Ok(Album {
-                uri: created.uri,
-                name: created.name,
-                url: created.web_uri,
+                uri: album.uri,
+                name: album.name,
+                url: album.web_uri,
             })
         })
     }
@@ -280,6 +471,9 @@ impl SmugMug for Client {
     ) -> Result<RemoteImage, SmugError> {
         if stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled);
+        }
+        if parse_album_uri(album).is_none() {
+            return Err(SmugError::Refused(format!("invalid album URI: {album}")));
         }
         let file_name = file_name_from_path(file)?;
         let req = UploadRequest::to_album(album, file_name);
@@ -300,30 +494,25 @@ impl SmugMug for Client {
         if stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled);
         }
+        if parse_image_uri(image).is_none() {
+            return Err(SmugError::Refused(format!("invalid image URI: {image}")));
+        }
         let file_name = file_name_from_path(file)?;
         // Default UploadMetadata is all None, so no title, caption, or keywords headers are sent.
         let req = UploadRequest::replace_image(image, file_name);
         self.runtime.block_on(async {
-            // Sending the same file again is safe, but once one try went
-            // unconfirmed no later failure can claim nothing changed.
-            let mut unconfirmed = None;
             let mut attempt = 0;
             loop {
                 let err = match self.send(&req, file, stop).await {
                     Ok(image) => return Ok(image),
                     Err(err) => err,
                 };
-                if err.outcome() == RequestOutcome::Uncertain {
-                    unconfirmed = Some(map_error(&err));
+                // Only resend when we know the request never took effect; never after Uncertain.
+                let retryable = err.outcome() == RequestOutcome::NeverSent && !is_local(&err);
+                if !retryable || attempt == MAX_RETRIES || stop.load(Ordering::Relaxed) {
+                    return Err(map_error(&err));
                 }
-                let retryable = err.outcome() != RequestOutcome::Declined && !is_local(&err);
-                let last = !retryable || attempt == MAX_RETRIES || stop.load(Ordering::Relaxed);
-                if last {
-                    return Err(unconfirmed.unwrap_or_else(|| map_error(&err)));
-                }
-                if let Err(stopped) = self.back_off(stop, attempt, &err).await {
-                    return Err(unconfirmed.unwrap_or(stopped));
-                }
+                self.back_off(stop, attempt, &err).await?;
                 attempt += 1;
             }
         })
@@ -334,29 +523,49 @@ impl SmugMug for Client {
         image: &str,
         folder: &Path,
         stop: &AtomicBool,
-    ) -> Result<PathBuf, SmugError> {
+    ) -> Result<Saved, SmugError> {
         if stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled);
         }
-        fs::create_dir_all(folder)
-            .map_err(|err| SmugError::Refused(format!("cannot create backup folder: {err}")))?;
+        let Some((expected_key, expected_canonical)) = parse_image_uri(image) else {
+            return Err(SmugError::Refused(format!("invalid image URI: {image}")));
+        };
 
         self.runtime.block_on(async {
             let img = self
                 .read(stop, || Image::from_uri(self.api.clone(), image))
                 .await?;
 
+            verify_image_identity(&img, expected_key, &expected_canonical)?;
+
+            if img.is_video {
+                return Err(SmugError::Refused(format!(
+                    "image {image} is a video, not a photo"
+                )));
+            }
+            if img.is_processing {
+                return Err(SmugError::Refused(format!(
+                    "image {image} is still processing on SmugMug"
+                )));
+            }
             if img.archived_uri.as_deref().is_none_or(str::is_empty) {
                 return Err(SmugError::NotFound(format!(
                     "image {image} has no ArchivedUri"
                 )));
             }
-            if img.archived_md5.as_deref().is_none_or(str::is_empty) {
+            let Some(expected_size) = img.archived_size.filter(|&s| s > 0) else {
                 return Err(SmugError::Uncertain(format!(
-                    "image {image} is missing ArchivedMD5"
+                    "image {image} is missing a positive ArchivedSize"
                 )));
-            }
+            };
+            let Some(raw_md5) = img.archived_md5.as_deref().filter(|m| is_valid_md5_hex(m)) else {
+                return Err(SmugError::Uncertain(format!(
+                    "image {image} is missing a valid 32-hex ArchivedMD5"
+                )));
+            };
+            let expected_md5 = raw_md5.to_ascii_lowercase();
 
+            ensure_dir_durable(folder)?;
             let safe_name = sanitize_remote_filename(&img.file_name, &img.image_key, &img.format);
 
             for attempt in 0..=MAX_RETRIES {
@@ -374,14 +583,22 @@ impl SmugMug for Client {
                 .await?;
 
                 match dl {
-                    Ok(_) => {
+                    Ok(downloaded) => {
+                        if downloaded.bytes != expected_size || downloaded.md5 != expected_md5 {
+                            return Err(SmugError::Uncertain(format!(
+                                "downloaded original did not match SmugMug size/MD5 for {image}"
+                            )));
+                        }
                         async_file.sync_all().await.map_err(|err| {
                             SmugError::Refused(format!("syncing downloaded original: {err}"))
                         })?;
                         drop(async_file);
                         let final_path = place_unique_file(&tmp_path, folder, &safe_name)?;
                         guard.disarm();
-                        return Ok(final_path);
+                        return Ok(Saved {
+                            path: final_path,
+                            md5: expected_md5,
+                        });
                     }
                     Err(err) => {
                         drop(async_file);
@@ -396,20 +613,90 @@ impl SmugMug for Client {
                         if !retryable || attempt == MAX_RETRIES {
                             return Err(mapped);
                         }
-                        let delay = compute_backoff(
-                            self.retry_base_delay,
-                            attempt,
-                            err.retry_after_seconds(),
-                        );
-                        run_cancellable(stop, async {
-                            tokio::time::sleep(delay).await;
-                            Ok(())
-                        })
-                        .await?;
+                        self.back_off(stop, attempt, &err).await?;
                     }
                 }
             }
             unreachable!("loop returns on final attempt")
+        })
+    }
+
+    fn held(&self, image: &str, stop: &AtomicBool) -> Result<Held, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        let Some((expected_key, expected_canonical)) = parse_image_uri(image) else {
+            return Err(SmugError::Refused(format!("invalid image URI: {image}")));
+        };
+
+        self.runtime.block_on(async {
+            let img = self
+                .read(stop, || Image::from_uri(self.api.clone(), image))
+                .await?;
+            verify_image_identity(&img, expected_key, &expected_canonical)?;
+
+            let md5 = match img.archived_md5.as_deref() {
+                Some(m) if is_valid_md5_hex(m) => m.to_ascii_lowercase(),
+                None | Some("") if img.is_processing => String::new(),
+                _ => {
+                    return Err(SmugError::Uncertain(format!(
+                        "image {image} is missing a valid 32-hex ArchivedMD5"
+                    )));
+                }
+            };
+
+            Ok(Held {
+                md5,
+                processing: img.is_processing,
+            })
+        })
+    }
+
+    fn find(
+        &self,
+        album: &str,
+        md5: &str,
+        stop: &AtomicBool,
+    ) -> Result<Vec<RemoteImage>, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        if parse_album_uri(album).is_none() {
+            return Err(SmugError::Refused(format!("invalid album URI: {album}")));
+        }
+        if !is_valid_md5_hex(md5) {
+            return Err(SmugError::Refused(format!(
+                "invalid 32-hex MD5 for find: {md5}"
+            )));
+        }
+
+        self.runtime.block_on(async {
+            self.read(stop, || async {
+                let stream = ApiAlbum::images_from_uri(self.api.clone(), album)?;
+                pin_mut!(stream);
+                let mut found = Vec::new();
+                while let Some(item) = stream.next().await {
+                    let img = item?;
+                    if img
+                        .archived_md5
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(md5))
+                    {
+                        if !is_valid_key(&img.image_key) {
+                            return Err(SmugMugError::Uncertain(format!(
+                                "album image returned invalid ImageKey: {}",
+                                img.image_key
+                            )));
+                        }
+                        found.push(RemoteImage {
+                            uri: img.canonical_image_uri(),
+                            url: img.web_uri,
+                        });
+                    }
+                }
+                Ok(found)
+            })
+            .await
         })
     }
 }
@@ -436,6 +723,43 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn fsync_dir(dir: &Path) -> Result<(), SmugError> {
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|err| SmugError::Refused(format!("syncing folder {}: {err}", dir.display())))
+}
+
+/// Ensures `folder` exists and fsyncs any newly created directory entries up to the first
+/// pre-existing ancestor so the directory path itself is durable on disk.
+fn ensure_dir_durable(folder: &Path) -> Result<(), SmugError> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(folder);
+    while let Some(p) = cur {
+        if p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    let existing_ancestor = cur.map(Path::to_path_buf);
+
+    fs::create_dir_all(folder)
+        .map_err(|err| SmugError::Refused(format!("cannot create backup folder: {err}")))?;
+
+    if !missing.is_empty() {
+        if let Some(ancestor) = existing_ancestor.filter(|p| !p.as_os_str().is_empty()) {
+            fsync_dir(&ancestor)?;
+        }
+        for dir in missing.iter().rev() {
+            fsync_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
 fn create_temp_file_in(folder: &Path) -> Result<(PathBuf, fs::File), SmugError> {
     let pid = std::process::id();
     for _ in 0..1024 {
@@ -457,6 +781,18 @@ fn create_temp_file_in(folder: &Path) -> Result<(PathBuf, fs::File), SmugError> 
 }
 
 fn place_unique_file(tmp: &Path, folder: &Path, file_name: &str) -> Result<PathBuf, SmugError> {
+    place_unique_file_with(tmp, folder, file_name, |src, dst| fs::hard_link(src, dst))
+}
+
+fn place_unique_file_with<F>(
+    tmp: &Path,
+    folder: &Path,
+    file_name: &str,
+    mut link_fn: F,
+) -> Result<PathBuf, SmugError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
     let (stem, ext) = split_stem_ext(file_name);
     for idx in 0..10_000u32 {
         let candidate_name = if idx == 0 {
@@ -468,20 +804,19 @@ fn place_unique_file(tmp: &Path, folder: &Path, file_name: &str) -> Result<PathB
         };
         let candidate = folder.join(&candidate_name);
         // `hard_link` fails atomically with AlreadyExists instead of overwriting an existing file.
-        match fs::hard_link(tmp, &candidate) {
+        match link_fn(tmp, &candidate) {
             Ok(()) => {
+                fsync_dir(folder)?;
                 let _ = fs::remove_file(tmp);
+                fsync_dir(folder)?;
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                if candidate.exists() {
-                    continue;
-                }
-                fs::rename(tmp, &candidate).map_err(|e| {
-                    SmugError::Refused(format!("moving downloaded original into place: {e}"))
-                })?;
-                return Ok(candidate);
+                return Err(SmugError::Refused(format!(
+                    "backup folder {} is on a filesystem without hard links; cannot place backup atomically without risking overwrite",
+                    folder.display()
+                )));
             }
             Err(err) => {
                 return Err(SmugError::Refused(format!(
@@ -559,5 +894,33 @@ mod tests {
         assert_eq!(sanitize_remote_filename("/../../", "K1", "PNG"), "K1.png");
         assert_eq!(sanitize_remote_filename(".hidden", "K1", "JPG"), "hidden");
         assert_eq!(sanitize_remote_filename("", "K1", ""), "K1.bin");
+    }
+
+    #[test]
+    fn backup_placement_refuses_when_hard_links_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("photo.jpg");
+        fs::write(&existing, b"keep-me").unwrap();
+        let tmp = dir.path().join(".tmp-file");
+        fs::write(&tmp, b"new-data").unwrap();
+
+        let err = place_unique_file_with(&tmp, dir.path(), "photo.jpg", |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no hard links on this fs",
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SmugError::Refused(_)), "{err:?}");
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+        assert!(!dir.path().join("photo-1.jpg").exists());
+    }
+
+    #[test]
+    fn ensure_dir_durable_creates_and_syncs_nested_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a").join("b").join("c");
+        ensure_dir_durable(&nested).unwrap();
+        assert!(nested.is_dir());
     }
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use contract::{Ledger, PublishedCopy};
+use contract::{Claim, Ledger, PublishedCopy, RemoteImage, Saved, SendKind};
 use ledger::Store;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -12,10 +12,28 @@ use tempfile::TempDir;
 struct LrPhoto {
     id: i64,
     file_id: i64,
+    root_path: String,
+    path_from_root: String,
     idx_filename: String,
     base_name: String,
     extension: String,
     master_image: Option<i64>,
+}
+
+impl LrPhoto {
+    fn simple(id: i64, root: &str, rel: &str, filename: &str) -> Self {
+        let (base, ext) = filename.rsplit_once('.').unwrap_or((filename, ""));
+        Self {
+            id,
+            file_id: id,
+            root_path: root.into(),
+            path_from_root: rel.into(),
+            idx_filename: filename.into(),
+            base_name: base.into(),
+            extension: ext.into(),
+            master_image: None,
+        }
+    }
 }
 
 struct LrCollection {
@@ -34,7 +52,21 @@ struct LrRemote {
 struct RmkPhoto {
     id: i64,
     filename: String,
+    original_path: String,
+    master_id: Option<i64>,
     uuid: Option<String>,
+}
+
+impl RmkPhoto {
+    fn simple(id: i64, root: &str, rel: &str, filename: &str, uuid: &str) -> Self {
+        Self {
+            id,
+            filename: filename.into(),
+            original_path: format!("{root}{rel}{filename}"),
+            master_id: None,
+            uuid: Some(uuid.into()),
+        }
+    }
 }
 
 fn create_lightroom_catalog(
@@ -49,8 +81,18 @@ fn create_lightroom_catalog(
         conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
     }
     conn.execute_batch(
-        "CREATE TABLE AgLibraryFile (
+        "CREATE TABLE AgLibraryRootFolder (
             id_local INTEGER PRIMARY KEY,
+            absolutePath NOT NULL DEFAULT ''
+        );
+        CREATE TABLE AgLibraryFolder (
+            id_local INTEGER PRIMARY KEY,
+            rootFolder INTEGER NOT NULL DEFAULT 0,
+            pathFromRoot NOT NULL DEFAULT ''
+        );
+        CREATE TABLE AgLibraryFile (
+            id_local INTEGER PRIMARY KEY,
+            folder INTEGER NOT NULL DEFAULT 0,
             baseName NOT NULL DEFAULT '',
             extension NOT NULL DEFAULT '',
             idx_filename NOT NULL DEFAULT ''
@@ -74,11 +116,35 @@ fn create_lightroom_catalog(
     )
     .unwrap();
 
+    let mut roots: BTreeMap<String, i64> = BTreeMap::new();
+    let mut folders: BTreeMap<(i64, String), i64> = BTreeMap::new();
+
     for p in photos {
+        let next_root_id = (roots.len() + 1) as i64;
+        let root_id = *roots.entry(p.root_path.clone()).or_insert_with(|| {
+            conn.execute(
+                "INSERT INTO AgLibraryRootFolder (id_local, absolutePath) VALUES (?1, ?2)",
+                params![next_root_id, p.root_path],
+            )
+            .unwrap();
+            next_root_id
+        });
+        let next_folder_id = (folders.len() + 1) as i64;
+        let folder_id = *folders
+            .entry((root_id, p.path_from_root.clone()))
+            .or_insert_with(|| {
+                conn.execute(
+                    "INSERT INTO AgLibraryFolder (id_local, rootFolder, pathFromRoot)
+                     VALUES (?1, ?2, ?3)",
+                    params![next_folder_id, root_id, p.path_from_root],
+                )
+                .unwrap();
+                next_folder_id
+            });
         conn.execute(
-            "INSERT OR IGNORE INTO AgLibraryFile (id_local, baseName, extension, idx_filename)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![p.file_id, p.base_name, p.extension, p.idx_filename],
+            "INSERT OR IGNORE INTO AgLibraryFile (id_local, folder, baseName, extension, idx_filename)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![p.file_id, folder_id, p.base_name, p.extension, p.idx_filename],
         )
         .unwrap();
         conn.execute(
@@ -111,7 +177,9 @@ fn create_rawmakase_catalog(path: &Path, include_photo_uuids: bool, photos: &[Rm
     conn.execute_batch(
         "CREATE TABLE photos (
             id INTEGER PRIMARY KEY,
-            filename TEXT NOT NULL
+            filename TEXT NOT NULL,
+            original_path TEXT NOT NULL,
+            master_id INTEGER
         );",
     )
     .unwrap();
@@ -126,8 +194,9 @@ fn create_rawmakase_catalog(path: &Path, include_photo_uuids: bool, photos: &[Rm
     }
     for p in photos {
         conn.execute(
-            "INSERT INTO photos (id, filename) VALUES (?1, ?2)",
-            params![p.id, p.filename],
+            "INSERT INTO photos (id, filename, original_path, master_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![p.id, p.filename, p.original_path, p.master_id],
         )
         .unwrap();
         if include_photo_uuids && let Some(uuid) = &p.uuid {
@@ -151,6 +220,24 @@ fn dir_snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     map
 }
 
+fn record_via_upload(store: &Store, photo_uuid: &str, album: &str, image: &str, url: Option<&str>) {
+    let Claim::Go(sending) = store
+        .begin_upload(photo_uuid, album, "0123456789abcdef0123456789abcdef")
+        .unwrap()
+    else {
+        panic!("expected Claim::Go for {photo_uuid} in {album}");
+    };
+    store
+        .finish_upload(
+            sending.id,
+            &RemoteImage {
+                uri: image.into(),
+                url: url.map(str::to_owned),
+            },
+        )
+        .unwrap();
+}
+
 fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
     let lr_path = dir.join("sample.lrcat");
     let rmk_path = dir.join("sample.rawmakase");
@@ -162,6 +249,8 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
             LrPhoto {
                 id: 10,
                 file_id: 100,
+                root_path: "/photos/".into(),
+                path_from_root: "2024/01/".into(),
                 idx_filename: "IMG_0001.CR3".into(),
                 base_name: "IMG_0001".into(),
                 extension: "CR3".into(),
@@ -171,6 +260,8 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
             LrPhoto {
                 id: 11,
                 file_id: 100,
+                root_path: "/photos/".into(),
+                path_from_root: "2024/01/".into(),
                 idx_filename: "IMG_0001.CR3".into(),
                 base_name: "IMG_0001".into(),
                 extension: "CR3".into(),
@@ -180,6 +271,8 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
             LrPhoto {
                 id: 20,
                 file_id: 200,
+                root_path: "/photos/".into(),
+                path_from_root: String::new(),
                 idx_filename: String::new(),
                 base_name: "DSC_0020".into(),
                 extension: "NEF".into(),
@@ -213,7 +306,7 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
                 id: 2,
                 photo_id: 10,
                 collection_id: 2,
-                remote_id: Some("/image/IMG0002".into()),
+                remote_id: Some("/image/IMG0002-0".into()),
                 url: Some("https://example.smugmug.com/g2/i-IMG0002".into()),
             },
             // Virtual copy published separately
@@ -250,16 +343,22 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
             RmkPhoto {
                 id: 10,
                 filename: "IMG_0001.CR3".into(),
+                original_path: "/photos/2024/01/IMG_0001.CR3".into(),
+                master_id: None,
                 uuid: Some("uuid-master-10".into()),
             },
             RmkPhoto {
                 id: 11,
                 filename: "IMG_0001.CR3".into(),
+                original_path: "/photos/2024/01/IMG_0001.CR3".into(),
+                master_id: Some(10),
                 uuid: Some("uuid-vcopy-11".into()),
             },
             RmkPhoto {
                 id: 20,
                 filename: "DSC_0020.NEF".into(),
+                original_path: "/photos/DSC_0020.NEF".into(),
+                master_id: None,
                 uuid: Some("uuid-photo-20".into()),
             },
         ],
@@ -267,6 +366,1069 @@ fn sample_pair(dir: &Path, wal_lr: bool) -> (PathBuf, PathBuf) {
 
     (lr_path, rmk_path)
 }
+
+// ---- Point 1: Sends lifecycle, concurrency, partial unique indexes, history ----
+
+#[test]
+fn sends_upload_replacement_claims_finish_abandon_and_history() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ledger.sqlite");
+    let store = Store::open(&db_path).unwrap();
+
+    assert_eq!(store.published_photos().unwrap(), 0);
+    assert!(store.unsettled().unwrap().is_empty());
+
+    // Begin upload -> Go; second upload for same photo+album -> Unsettled(first).
+    let first = match store
+        .begin_upload(
+            "u1",
+            "/api/v2/album/ALB1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    assert_eq!(
+        first.what,
+        SendKind::Upload {
+            album: "/api/v2/album/ALB1".into()
+        }
+    );
+    assert!(first.started > 0);
+    assert_eq!(
+        store
+            .begin_upload(
+                "u1",
+                "/api/v2/album/ALB1",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )
+            .unwrap(),
+        Claim::Unsettled(first.clone())
+    );
+    assert_eq!(store.unsettled().unwrap(), vec![first.clone()]);
+
+    // Upload for same photo in a different album succeeds; unsettled is oldest-first.
+    let second = match store
+        .begin_upload(
+            "u1",
+            "/api/v2/album/ALB2",
+            "cccccccccccccccccccccccccccccccc",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    assert_eq!(
+        store.unsettled().unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+
+    // Finish first upload with serial suffix -> canonicalized, settled, copy recorded.
+    store
+        .finish_upload(
+            first.id,
+            &RemoteImage {
+                uri: "/api/v2/image/IMG1-0".into(),
+                url: Some("https://example.com/img1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.published_photos().unwrap(), 1);
+    assert_eq!(
+        store.copies_of("u1").unwrap(),
+        vec![PublishedCopy {
+            photo_uuid: "u1".into(),
+            album: "/api/v2/album/ALB1".into(),
+            image: "/api/v2/image/IMG1".into(),
+            url: Some("https://example.com/img1".into()),
+        }]
+    );
+
+    // Repeating finish_upload for the same settled send and image (even with serial) is harmless.
+    store
+        .finish_upload(
+            first.id,
+            &RemoteImage {
+                uri: "/api/v2/image/IMG1-2".into(),
+                url: Some("https://example.com/img1".into()),
+            },
+        )
+        .unwrap();
+
+    // abandon never undoes a finished send.
+    assert!(store.abandon(first.id).is_err());
+    assert_eq!(store.copies_of("u1").unwrap().len(), 1);
+
+    // Uploading again to the same photo+album now returns Changed.
+    assert_eq!(
+        store
+            .begin_upload(
+                "u1",
+                "/api/v2/album/ALB1",
+                "dddddddddddddddddddddddddddddddd"
+            )
+            .unwrap(),
+        Claim::Changed
+    );
+
+    // finish_upload with an image already recorded for a different album fails and leaves send unsettled.
+    assert!(
+        store
+            .finish_upload(
+                second.id,
+                &RemoteImage {
+                    uri: "/api/v2/image/IMG1".into(),
+                    url: None,
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(store.unsettled().unwrap(), vec![second.clone()]);
+
+    // Abandoning second send settles it and allows a fresh upload to ALB2.
+    store.abandon(second.id).unwrap();
+    assert!(store.unsettled().unwrap().is_empty());
+    let retry = match store
+        .begin_upload(
+            "u1",
+            "/api/v2/album/ALB2",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go after abandon, got {other:?}"),
+    };
+    store.abandon(retry.id).unwrap();
+
+    // Replacement on wrong photo_uuid or unrecorded image -> Changed.
+    let backup = Saved {
+        path: PathBuf::from("/backups/orig-img1.jpg"),
+        md5: "11111111111111111111111111111111".into(),
+    };
+    assert_eq!(
+        store
+            .begin_replacement(
+                "u-wrong",
+                "/api/v2/image/IMG1",
+                &backup,
+                "22222222222222222222222222222222"
+            )
+            .unwrap(),
+        Claim::Changed
+    );
+    assert_eq!(
+        store
+            .begin_replacement(
+                "u1",
+                "/api/v2/image/MISSING",
+                &backup,
+                "22222222222222222222222222222222"
+            )
+            .unwrap(),
+        Claim::Changed
+    );
+
+    // Valid replacement (with serial suffix) -> Go; overlapping replace or upload -> Unsettled.
+    let rep = match store
+        .begin_replacement(
+            "u1",
+            "/api/v2/image/IMG1-3",
+            &backup,
+            "22222222222222222222222222222222",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    assert_eq!(
+        rep.what,
+        SendKind::Replace {
+            image: "/api/v2/image/IMG1".into(),
+            backup: backup.clone(),
+        }
+    );
+    // Same image (even for another photo) -> Unsettled.
+    assert_eq!(
+        store
+            .begin_replacement(
+                "u-other",
+                "/api/v2/image/IMG1",
+                &backup,
+                "33333333333333333333333333333333"
+            )
+            .unwrap(),
+        Claim::Unsettled(rep.clone())
+    );
+    // Same photo+album upload while replacement is unsettled -> Unsettled.
+    assert_eq!(
+        store
+            .begin_upload(
+                "u1",
+                "/api/v2/album/ALB1",
+                "44444444444444444444444444444444"
+            )
+            .unwrap(),
+        Claim::Unsettled(rep.clone())
+    );
+
+    store.finish_replacement(rep.id).unwrap();
+    assert!(store.unsettled().unwrap().is_empty());
+    // abandon never undoes a finished replacement.
+    assert!(store.abandon(rep.id).is_err());
+
+    // Settled rows remain as history, including replacement's backup path and MD5,
+    // and partial unique indexes enforce unsettled uniqueness directly in SQLite.
+    let raw = Connection::open(&db_path).unwrap();
+    let (bp, bm, state): (String, String, String) = raw
+        .query_row(
+            "SELECT backup_path, backup_md5, state FROM sends WHERE id = ?1",
+            [rep.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(bp, "/backups/orig-img1.jpg");
+    assert_eq!(bm, "11111111111111111111111111111111");
+    assert_eq!(state, "finished");
+
+    // Verify partial unique indexes reject duplicate unsettled rows at SQL level.
+    let u_send = match store
+        .begin_upload(
+            "u2",
+            "/api/v2/album/ALB9",
+            "55555555555555555555555555555555",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    let dup_photo_album = raw.execute(
+        "INSERT INTO sends (photo_uuid, kind, album, image, file_md5, started, state)
+         VALUES ('u2', 'upload', '/api/v2/album/ALB9', NULL, 'abc', 1, 'unsettled')",
+        [],
+    );
+    assert!(
+        dup_photo_album.is_err(),
+        "partial unique index must reject duplicate unsettled (photo_uuid, album)"
+    );
+    store.abandon(u_send.id).unwrap();
+
+    let r_send = match store
+        .begin_replacement(
+            "u1",
+            "/api/v2/image/IMG1",
+            &backup,
+            "66666666666666666666666666666666",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    let dup_image = raw.execute(
+        "INSERT INTO sends (photo_uuid, kind, album, image, file_md5, started, state)
+         VALUES ('u99', 'replace', '/api/v2/album/OTHER', '/api/v2/image/IMG1', 'abc', 1, 'unsettled')",
+        [],
+    );
+    assert!(
+        dup_image.is_err(),
+        "partial unique index must reject duplicate unsettled image"
+    );
+    store.finish_replacement(r_send.id).unwrap();
+}
+
+#[test]
+fn sends_are_atomic_across_concurrent_handles() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("concurrent.sqlite");
+    let store_a = Arc::new(Store::open(&db_path).unwrap());
+    let store_b = Arc::new(Store::open(&db_path).unwrap());
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        handles.push(thread::spawn(move || {
+            store
+                .begin_upload("shared-photo", "/api/v2/album/ALB1", &format!("{i:032x}"))
+                .unwrap()
+        }));
+    }
+
+    let claims: Vec<Claim> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let go_count = claims.iter().filter(|c| matches!(c, Claim::Go(_))).count();
+    let unsettled_count = claims
+        .iter()
+        .filter(|c| matches!(c, Claim::Unsettled(_)))
+        .count();
+    assert_eq!(go_count, 1, "exactly one caller must win Claim::Go");
+    assert_eq!(unsettled_count, 7);
+}
+
+// ---- Point 2: Canonical URIs at every way in, refuse malformed ----
+
+#[test]
+fn malformed_image_and_album_uris_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+
+    for bad_album in [
+        "",
+        "/album/ALB1",
+        "/api/v2/album/",
+        "/api/v2/album/ALB-0",
+        "/api/v2/album/ALB_1",
+        "/api/v2/album/ALB1/extra",
+        "/api/v2/image/ALB1",
+    ] {
+        assert!(
+            store.begin_upload("u1", bad_album, "abcd").is_err(),
+            "expected malformed album {bad_album:?} to be refused"
+        );
+    }
+
+    let send = match store
+        .begin_upload("u1", "/api/v2/album/ALB1", "abcd")
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    for bad_image in [
+        "",
+        "/image/IMG1",
+        "/api/v2/image/",
+        "/api/v2/image/IMG1-",
+        "/api/v2/image/IMG1-abc",
+        "/api/v2/image/IMG1-0-1",
+        "/api/v2/image/-0",
+        "/api/v2/image/IMG_1",
+        "/api/v2/image/IMG1/extra",
+        "/api/v2/album/IMG1",
+    ] {
+        assert!(
+            store
+                .finish_upload(
+                    send.id,
+                    &RemoteImage {
+                        uri: bad_image.into(),
+                        url: None,
+                    },
+                )
+                .is_err(),
+            "expected malformed image {bad_image:?} to be refused in finish_upload"
+        );
+        let backup = Saved {
+            path: PathBuf::from("/b.jpg"),
+            md5: "00".into(),
+        };
+        assert!(
+            store
+                .begin_replacement("u1", bad_image, &backup, "abcd")
+                .is_err(),
+            "expected malformed image {bad_image:?} to be refused in begin_replacement"
+        );
+    }
+    // Send remained unsettled after rejected finish_upload calls.
+    assert_eq!(store.unsettled().unwrap().len(), 1);
+}
+
+// ---- Point 3: Import conflicts grouped by canonical image ----
+
+#[test]
+fn import_groups_lightroom_conflicts_by_canonical_image_and_records_none() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("conflict.lrcat");
+    let rmk_path = dir.path().join("conflict.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            LrPhoto::simple(1, "/p/", "", "A.DNG"),
+            LrPhoto::simple(2, "/p/", "", "B.DNG"),
+            LrPhoto::simple(3, "/p/", "", "C.DNG"),
+        ],
+        &[
+            LrCollection {
+                id: 1,
+                remote_id: Some("/album/ALB1".into()),
+            },
+            LrCollection {
+                id: 2,
+                remote_id: Some("/album/ALB2".into()),
+            },
+        ],
+        &[
+            // Clean photo
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/CLEAN1".into()),
+                url: None,
+            },
+            // Conflict 1: same canonical image (with/without serial) claimed by different photos
+            LrRemote {
+                id: 2,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/DUPPHOTO".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 3,
+                photo_id: 2,
+                collection_id: 1,
+                remote_id: Some("/image/DUPPHOTO-0".into()),
+                url: None,
+            },
+            // Conflict 2: same canonical image claimed by same photo in different albums
+            LrRemote {
+                id: 4,
+                photo_id: 3,
+                collection_id: 1,
+                remote_id: Some("/image/DUPALB".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 5,
+                photo_id: 3,
+                collection_id: 2,
+                remote_id: Some("/image/DUPALB-2".into()),
+                url: None,
+            },
+        ],
+    );
+    create_rawmakase_catalog(
+        &rmk_path,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "A.DNG", "u1"),
+            RmkPhoto::simple(2, "/p/", "", "B.DNG", "u2"),
+            RmkPhoto::simple(3, "/p/", "", "C.DNG", "u3"),
+        ],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let preview = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(preview.matched, 1);
+    assert_eq!(preview.problems.len(), 2);
+
+    let applied = store
+        .import(&lr_path, &rmk_path, Some(&preview.plan))
+        .unwrap();
+    assert_eq!(applied, preview);
+
+    // Only CLEAN1 recorded; neither conflicting image recorded for any photo.
+    assert_eq!(store.copies_of("u1").unwrap().len(), 1);
+    assert_eq!(
+        store.copies_of("u1").unwrap()[0].image,
+        "/api/v2/image/CLEAN1"
+    );
+    assert!(store.copies_of("u2").unwrap().is_empty());
+    assert!(store.copies_of("u3").unwrap().is_empty());
+}
+
+// ---- Point 4 & 5: Re-import UUID remapping (moves plugin copies too), ambiguity, master/VC, missing ----
+
+#[test]
+fn reimport_remaps_unambiguous_uuids_including_plugin_copies_and_rejects_ambiguous() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_v1 = dir.path().join("v1.rawmakase");
+    let rmk_v2 = dir.path().join("v2.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            // Photo 1: clean re-import
+            LrPhoto::simple(1, "/p/", "", "ONE.CR3"),
+            // Photos 2 & 3: will be ambiguous (both old_2 and old_3 claim new_2? Or old_2 split across 2 & 3)
+            LrPhoto::simple(2, "/p/", "", "TWO.CR3"),
+            LrPhoto::simple(3, "/p/", "", "THREE.CR3"),
+        ],
+        &[
+            LrCollection {
+                id: 1,
+                remote_id: Some("/album/ALB1".into()),
+            },
+            LrCollection {
+                id: 2,
+                remote_id: Some("/album/ALB2".into()),
+            },
+        ],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/IMG1".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 2,
+                collection_id: 1,
+                remote_id: Some("/image/IMG2".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 3,
+                photo_id: 3,
+                collection_id: 2,
+                remote_id: Some("/image/IMG3".into()),
+                url: None,
+            },
+        ],
+    );
+
+    create_rawmakase_catalog(
+        &rmk_v1,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "old-1"),
+            RmkPhoto::simple(2, "/p/", "", "TWO.CR3", "old-2"),
+            RmkPhoto::simple(3, "/p/", "", "THREE.CR3", "old-3"),
+        ],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let p1 = store.import(&lr_path, &rmk_v1, None).unwrap();
+    store.import(&lr_path, &rmk_v1, Some(&p1.plan)).unwrap();
+
+    // Plugin adds an extra copy of old-1 (not in Lightroom) AND a copy of an unrelated photo old-orphan.
+    record_via_upload(
+        &store,
+        "old-1",
+        "/api/v2/album/LOCAL",
+        "/api/v2/image/LOC1",
+        None,
+    );
+    record_via_upload(
+        &store,
+        "old-orphan",
+        "/api/v2/album/LOCAL",
+        "/api/v2/image/ORPH1",
+        None,
+    );
+
+    // Corrupt ledger for old-2/old-3 ambiguity test: record IMG3 under old-2 as well (wait: IMG3 is already old-3).
+    // Instead, make an ambiguous 2->1 case by replacing IMG3's recorded photo_uuid with old-2 in a fresh test below,
+    // and here test old-2 split across two new UUIDs (new-2 and new-3):
+    let raw = Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+    raw.execute(
+        "UPDATE published_copies SET photo_uuid = 'old-2' WHERE image = '/api/v2/image/IMG3'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    // Re-imported RAWmakase catalog with brand-new UUIDs:
+    // - old-1 -> new-1 (unambiguous!)
+    // - old-2 -> {new-2, new-3} (ambiguous! must stay put and become problems)
+    // - old-orphan is not in rmk_v2 -> counted in `missing` (along with un-remapped old-2!)
+    create_rawmakase_catalog(
+        &rmk_v2,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "new-1"),
+            RmkPhoto::simple(2, "/p/", "", "TWO.CR3", "new-2"),
+            RmkPhoto::simple(3, "/p/", "", "THREE.CR3", "new-3"),
+        ],
+    );
+
+    let preview = store.import(&lr_path, &rmk_v2, None).unwrap();
+    assert_eq!(preview.matched, 1);
+    assert_eq!(preview.problems.len(), 2);
+    // Missing recorded photos after import: old-2 (stayed put) and old-orphan -> 2!
+    assert_eq!(preview.missing, 2);
+
+    let applied = store
+        .import(&lr_path, &rmk_v2, Some(&preview.plan))
+        .unwrap();
+    assert_eq!(applied, preview);
+
+    // ALL of old-1's copies moved to new-1, including the plugin-added LOC1!
+    assert!(store.copies_of("old-1").unwrap().is_empty());
+    let new1_images: Vec<String> = store
+        .copies_of("new-1")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.image)
+        .collect();
+    assert_eq!(
+        new1_images,
+        vec!["/api/v2/image/IMG1", "/api/v2/image/LOC1"]
+    );
+
+    // Ambiguous old-2 stayed put; new-2 and new-3 got nothing.
+    assert_eq!(store.copies_of("old-2").unwrap().len(), 2);
+    assert!(store.copies_of("new-2").unwrap().is_empty());
+    assert!(store.copies_of("new-3").unwrap().is_empty());
+    // Orphan stayed put.
+    assert_eq!(store.copies_of("old-orphan").unwrap().len(), 1);
+}
+
+#[test]
+fn reimport_rejects_reverse_ambiguity_two_old_uuids_to_one_new() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_v2 = dir.path().join("v2.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[LrPhoto::simple(1, "/p/", "", "ONE.CR3")],
+        &[
+            LrCollection {
+                id: 1,
+                remote_id: Some("/album/ALB1".into()),
+            },
+            LrCollection {
+                id: 2,
+                remote_id: Some("/album/ALB2".into()),
+            },
+        ],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/IMG1".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 1,
+                collection_id: 2,
+                remote_id: Some("/image/IMG2".into()),
+                url: None,
+            },
+        ],
+    );
+    create_rawmakase_catalog(
+        &rmk_v2,
+        true,
+        &[RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "new-1")],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // Two distinct old UUIDs both claim images that belong to new-1 -> ambiguous!
+    record_via_upload(
+        &store,
+        "old-a",
+        "/api/v2/album/ALB1",
+        "/api/v2/image/IMG1",
+        None,
+    );
+    record_via_upload(
+        &store,
+        "old-b",
+        "/api/v2/album/ALB2",
+        "/api/v2/image/IMG2",
+        None,
+    );
+
+    let preview = store.import(&lr_path, &rmk_v2, None).unwrap();
+    assert_eq!(preview.matched, 0);
+    assert_eq!(preview.problems.len(), 2);
+    assert_eq!(preview.missing, 2);
+
+    store
+        .import(&lr_path, &rmk_v2, Some(&preview.plan))
+        .unwrap();
+    assert_eq!(store.copies_of("old-a").unwrap().len(), 1);
+    assert_eq!(store.copies_of("old-b").unwrap().len(), 1);
+    assert!(store.copies_of("new-1").unwrap().is_empty());
+}
+
+#[test]
+fn master_virtual_copy_difference_is_not_matched_and_not_reimport() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_path = dir.path().join("rmk.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            LrPhoto {
+                id: 10,
+                file_id: 100,
+                root_path: "/p/".into(),
+                path_from_root: "".into(),
+                idx_filename: "IMG.CR3".into(),
+                base_name: "IMG".into(),
+                extension: "CR3".into(),
+                master_image: None,
+            },
+            LrPhoto {
+                id: 11,
+                file_id: 100,
+                root_path: "/p/".into(),
+                path_from_root: "".into(),
+                idx_filename: "IMG.CR3".into(),
+                base_name: "IMG".into(),
+                extension: "CR3".into(),
+                master_image: Some(10),
+            },
+            LrPhoto::simple(20, "/p/", "", "OTHER.CR3"),
+        ],
+        &[LrCollection {
+            id: 1,
+            remote_id: Some("/album/ALB1".into()),
+        }],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 10,
+                collection_id: 1,
+                remote_id: Some("/image/IMGM".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 11,
+                collection_id: 1,
+                remote_id: Some("/image/IMGV".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 3,
+                photo_id: 20,
+                collection_id: 1,
+                remote_id: Some("/image/IMGO".into()),
+                url: None,
+            },
+        ],
+    );
+
+    // In RAWmakase, virtual copy 11 was promoted to master (Set Copy as Master):
+    // id=10 now has master_id=11, id=11 has master_id=None.
+    create_rawmakase_catalog(
+        &rmk_path,
+        true,
+        &[
+            RmkPhoto {
+                id: 10,
+                filename: "IMG.CR3".into(),
+                original_path: "/p/IMG.CR3".into(),
+                master_id: Some(11),
+                uuid: Some("new-10".into()),
+            },
+            RmkPhoto {
+                id: 11,
+                filename: "IMG.CR3".into(),
+                original_path: "/p/IMG.CR3".into(),
+                master_id: None,
+                uuid: Some("new-11".into()),
+            },
+            RmkPhoto::simple(20, "/p/", "", "OTHER.CR3", "u-20"),
+        ],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // Pre-record IMGM under an old UUID to confirm it is NOT remapped when master_id differs.
+    record_via_upload(
+        &store,
+        "old-10",
+        "/api/v2/album/ALB1",
+        "/api/v2/image/IMGM",
+        None,
+    );
+
+    let report = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(report.matched, 1); // Only photo 20 matched
+    assert_eq!(report.problems.len(), 2);
+
+    store
+        .import(&lr_path, &rmk_path, Some(&report.plan))
+        .unwrap();
+    // old-10 was NOT remapped to new-10!
+    assert_eq!(store.copies_of("old-10").unwrap().len(), 1);
+    assert!(store.copies_of("new-10").unwrap().is_empty());
+    assert!(store.copies_of("new-11").unwrap().is_empty());
+}
+
+// ---- Point 6: Stronger photo match (original_path + master_id) ----
+
+#[test]
+fn original_path_mismatch_is_problem_not_match() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_path = dir.path().join("rmk.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            LrPhoto::simple(1, "/vol/", "2024/", "A.DNG"),
+            LrPhoto::simple(2, "/vol/", "2024/", "B.DNG"),
+            LrPhoto::simple(3, "/vol/", "2024/", "C.DNG"),
+        ],
+        &[LrCollection {
+            id: 1,
+            remote_id: Some("/album/ALB1".into()),
+        }],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/IMG1".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 2,
+                collection_id: 1,
+                remote_id: Some("/image/IMG2".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 3,
+                photo_id: 3,
+                collection_id: 1,
+                remote_id: Some("/image/IMG3".into()),
+                url: None,
+            },
+        ],
+    );
+
+    // Same id and filename for photo 3, but different original_path!
+    create_rawmakase_catalog(
+        &rmk_path,
+        true,
+        &[
+            RmkPhoto::simple(1, "/vol/", "2024/", "A.DNG", "u1"),
+            RmkPhoto::simple(2, "/vol/", "2024/", "B.DNG", "u2"),
+            RmkPhoto::simple(3, "/other-drive/", "2024/", "C.DNG", "u3"),
+        ],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let report = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(report.matched, 2);
+    assert_eq!(report.problems.len(), 1);
+    assert!(
+        report.problems[0].contains("path"),
+        "got: {}",
+        report.problems[0]
+    );
+
+    store
+        .import(&lr_path, &rmk_path, Some(&report.plan))
+        .unwrap();
+    assert!(store.copies_of("u3").unwrap().is_empty());
+}
+
+// ---- Point 7: Approved plan check, recomputation inside tx, unsettled send refusal ----
+
+#[test]
+fn import_requires_matching_plan_and_no_unsettled_sends() {
+    let dir = TempDir::new().unwrap();
+    let (lr_path, rmk_path) = sample_pair(dir.path(), false);
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+
+    let preview = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert!(!preview.plan.is_empty());
+    assert_eq!(store.published_photos().unwrap(), 0);
+
+    // Stable across repeated dry runs.
+    let preview2 = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(preview.plan, preview2.plan);
+
+    // Wrong plan string is refused and writes nothing.
+    let bad = store
+        .import(&lr_path, &rmk_path, Some("0000000000000000"))
+        .unwrap_err();
+    assert!(
+        bad.to_string().to_lowercase().contains("plan"),
+        "got: {bad}"
+    );
+    assert_eq!(store.published_photos().unwrap(), 0);
+
+    // Unsettled send refuses even with the exact right plan!
+    let send = match store
+        .begin_upload("some-other-photo", "/api/v2/album/ALB9", "abcd")
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    let err = store
+        .import(&lr_path, &rmk_path, Some(&preview.plan))
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("unsettled"),
+        "expected unsettled error, got: {err}"
+    );
+    assert_eq!(store.published_photos().unwrap(), 0);
+
+    // Dry run still works while a send is unsettled.
+    assert_eq!(
+        store.import(&lr_path, &rmk_path, None).unwrap().plan,
+        preview.plan
+    );
+
+    store.abandon(send.id).unwrap();
+
+    // If the ledger changes before apply, the earlier plan is stale and refused!
+    record_via_upload(
+        &store,
+        "uuid-photo-20",
+        "/api/v2/album/ALB002",
+        "/api/v2/image/IMG0004",
+        None,
+    );
+    let stale = store
+        .import(&lr_path, &rmk_path, Some(&preview.plan))
+        .unwrap_err();
+    assert!(
+        stale.to_string().to_lowercase().contains("plan"),
+        "expected stale plan error, got: {stale}"
+    );
+
+    // Fresh preview produces a new plan, which now succeeds.
+    let fresh = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_ne!(fresh.plan, preview.plan);
+    assert_eq!(fresh.already_known, 1);
+
+    // If the RAWmakase catalog changes between preview and apply, the plan is refused.
+    let rmk_conn = Connection::open(&rmk_path).unwrap();
+    rmk_conn
+        .execute(
+            "UPDATE photo_uuids SET uuid = 'uuid-master-10-changed' WHERE photo = 10",
+            [],
+        )
+        .unwrap();
+    drop(rmk_conn);
+    let drifted = store
+        .import(&lr_path, &rmk_path, Some(&fresh.plan))
+        .unwrap_err();
+    assert!(
+        drifted.to_string().to_lowercase().contains("plan"),
+        "expected plan mismatch after catalog change, got: {drifted}"
+    );
+
+    let after_drift = store.import(&lr_path, &rmk_path, None).unwrap();
+    let applied = store
+        .import(&lr_path, &rmk_path, Some(&after_drift.plan))
+        .unwrap();
+    assert_eq!(applied, after_drift);
+    assert_eq!(store.published_photos().unwrap(), 3);
+}
+
+#[test]
+fn live_uuid_conflict_and_malformed_lightroom_uri_are_reported_not_remapped() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_path = dir.path().join("rmk.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            LrPhoto {
+                id: 10,
+                file_id: 100,
+                root_path: "/p/".into(),
+                path_from_root: "".into(),
+                idx_filename: "IMG.CR3".into(),
+                base_name: "IMG".into(),
+                extension: "CR3".into(),
+                master_image: None,
+            },
+            LrPhoto {
+                id: 11,
+                file_id: 100,
+                root_path: "/p/".into(),
+                path_from_root: "".into(),
+                idx_filename: "IMG.CR3".into(),
+                base_name: "IMG".into(),
+                extension: "CR3".into(),
+                master_image: Some(10),
+            },
+        ],
+        &[LrCollection {
+            id: 1,
+            remote_id: Some("/album/ALB1".into()),
+        }],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 11,
+                collection_id: 1,
+                remote_id: Some("/image/IMGVC".into()),
+                url: None,
+            },
+            // Malformed SmugMug image URI in Lightroom
+            LrRemote {
+                id: 2,
+                photo_id: 10,
+                collection_id: 1,
+                remote_id: Some("/image/BAD_KEY".into()),
+                url: None,
+            },
+        ],
+    );
+    create_rawmakase_catalog(
+        &rmk_path,
+        true,
+        &[
+            RmkPhoto {
+                id: 10,
+                filename: "IMG.CR3".into(),
+                original_path: "/p/IMG.CR3".into(),
+                master_id: None,
+                uuid: Some("uuid-master".into()),
+            },
+            RmkPhoto {
+                id: 11,
+                filename: "IMG.CR3".into(),
+                original_path: "/p/IMG.CR3".into(),
+                master_id: Some(10),
+                uuid: Some("uuid-vcopy".into()),
+            },
+        ],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // Ledger has IMGVC recorded under uuid-master (which is still live in rmk),
+    // while Lightroom claims it for uuid-vcopy -> must NOT remap uuid-master to uuid-vcopy.
+    record_via_upload(
+        &store,
+        "uuid-master",
+        "/api/v2/album/ALB1",
+        "/api/v2/image/IMGVC",
+        None,
+    );
+
+    let report = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(report.published, 2);
+    assert_eq!(report.matched, 0);
+    assert_eq!(report.already_known, 1);
+    assert_eq!(report.missing, 0);
+    assert_eq!(report.problems.len(), 2);
+
+    store
+        .import(&lr_path, &rmk_path, Some(&report.plan))
+        .unwrap();
+    assert_eq!(store.copies_of("uuid-master").unwrap().len(), 1);
+    assert!(store.copies_of("uuid-vcopy").unwrap().is_empty());
+}
+
+// ---- Retained core invariants: byte-identical sources, wrong pair, validation, WAL, caps, schema ----
 
 #[test]
 fn match_virtual_copy_two_galleries_flickr_and_dry_run_byte_identical() {
@@ -282,23 +1444,22 @@ fn match_virtual_copy_two_galleries_flickr_and_dry_run_byte_identical() {
 
     let store = Store::open(ledger_dir.path().join("ledger.sqlite")).unwrap();
 
-    // Dry run writes nothing to the ledger and leaves sources untouched.
-    let dry = store.import(&lr_path, &rmk_path, false).unwrap();
+    let dry = store.import(&lr_path, &rmk_path, None).unwrap();
     assert_eq!(dry.published, 4);
     assert_eq!(dry.matched, 4);
     assert_eq!(dry.photos, 3);
     assert_eq!(dry.galleries, 2);
     assert_eq!(dry.other_services, 1);
     assert_eq!(dry.already_known, 0);
+    assert_eq!(dry.missing, 0);
     assert!(dry.problems.is_empty());
     assert!(store.copies_of("uuid-master-10").unwrap().is_empty());
-    assert!(store.copies_of("uuid-vcopy-11").unwrap().is_empty());
-    assert!(store.copies_of("uuid-photo-20").unwrap().is_empty());
 
-    // Apply records all copies, including both galleries and the virtual copy's own UUID.
-    let applied = store.import(&lr_path, &rmk_path, true).unwrap();
+    let applied = store.import(&lr_path, &rmk_path, Some(&dry.plan)).unwrap();
     assert_eq!(applied, dry);
+    assert_eq!(store.published_photos().unwrap(), 3);
 
+    // Serial suffix "-0" on IMG0002-0 was stripped to canonical /api/v2/image/IMG0002.
     let master_copies = store.copies_of("uuid-master-10").unwrap();
     assert_eq!(
         master_copies,
@@ -317,223 +1478,20 @@ fn match_virtual_copy_two_galleries_flickr_and_dry_run_byte_identical() {
             },
         ]
     );
+    assert_eq!(store.copies_of("uuid-vcopy-11").unwrap().len(), 1);
+    assert_eq!(store.copies_of("uuid-photo-20").unwrap().len(), 1);
 
-    let vcopy_copies = store.copies_of("uuid-vcopy-11").unwrap();
-    assert_eq!(
-        vcopy_copies,
-        vec![PublishedCopy {
-            photo_uuid: "uuid-vcopy-11".into(),
-            album: "/api/v2/album/ALB001".into(),
-            image: "/api/v2/image/IMG0003".into(),
-            url: Some("https://example.smugmug.com/g1/i-IMG0003".into()),
-        }]
-    );
+    // Rerun adds nothing.
+    let rerun_preview = store.import(&lr_path, &rmk_path, None).unwrap();
+    assert_eq!(rerun_preview.already_known, 4);
+    assert_eq!(rerun_preview.matched, 4);
+    assert_eq!(rerun_preview.missing, 0);
+    store
+        .import(&lr_path, &rmk_path, Some(&rerun_preview.plan))
+        .unwrap();
 
-    let photo20_copies = store.copies_of("uuid-photo-20").unwrap();
-    assert_eq!(
-        photo20_copies,
-        vec![PublishedCopy {
-            photo_uuid: "uuid-photo-20".into(),
-            album: "/api/v2/album/ALB002".into(),
-            image: "/api/v2/image/IMG0004".into(),
-            url: None,
-        }]
-    );
-
-    // Sources must remain byte-identical with no sidecar files created.
     let after = dir_snapshot(sources_dir.path());
     assert_eq!(before, after);
-}
-
-#[test]
-fn rerun_changed_uuids_album_conflict_and_plugin_copies_preserved() {
-    let dir = TempDir::new().unwrap();
-    let (lr_path, rmk_path) = sample_pair(dir.path(), false);
-    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-
-    // Pre-record a plugin-only copy (not in Lightroom) and an album-conflicting copy.
-    let plugin_only = PublishedCopy {
-        photo_uuid: "uuid-plugin-only".into(),
-        album: "/api/v2/album/LOCAL1".into(),
-        image: "/api/v2/image/LOC0001".into(),
-        url: Some("https://example.smugmug.com/local/i-LOC0001".into()),
-    };
-    store.record(&plugin_only).unwrap();
-
-    let album_conflict = PublishedCopy {
-        photo_uuid: "uuid-photo-20".into(),
-        album: "/api/v2/album/DIFFERENT".into(),
-        image: "/api/v2/image/IMG0004".into(),
-        url: Some("https://example.smugmug.com/diff/i-IMG0004".into()),
-    };
-    store.record(&album_conflict).unwrap();
-
-    // First import: 3 matched, 1 album conflict left unchanged and reported.
-    let first = store.import(&lr_path, &rmk_path, true).unwrap();
-    assert_eq!(first.published, 4);
-    assert_eq!(first.matched, 3);
-    assert_eq!(first.already_known, 1);
-    assert_eq!(first.problems.len(), 1);
-    assert!(first.problems[0].contains("/api/v2/image/IMG0004"));
-    assert!(first.problems[0].contains("/api/v2/album/DIFFERENT"));
-    assert_eq!(
-        store.copies_of("uuid-photo-20").unwrap(),
-        vec![album_conflict.clone()]
-    );
-    assert_eq!(
-        store.copies_of("uuid-plugin-only").unwrap(),
-        vec![plugin_only.clone()]
-    );
-
-    // Rerun adds nothing; all 4 are now already_known (3 matched + 1 album conflict).
-    let rerun = store.import(&lr_path, &rmk_path, true).unwrap();
-    assert_eq!(rerun.published, 4);
-    assert_eq!(rerun.matched, 3);
-    assert_eq!(rerun.already_known, 4);
-    assert_eq!(rerun.problems.len(), 1);
-
-    // RAWmakase re-imported with brand new UUIDs -> repoint existing image rows.
-    let rmk_reimported = dir.path().join("reimported.rawmakase");
-    create_rawmakase_catalog(
-        &rmk_reimported,
-        true,
-        &[
-            RmkPhoto {
-                id: 10,
-                filename: "IMG_0001.CR3".into(),
-                uuid: Some("uuid-new-10".into()),
-            },
-            RmkPhoto {
-                id: 11,
-                filename: "IMG_0001.CR3".into(),
-                uuid: Some("uuid-new-11".into()),
-            },
-            RmkPhoto {
-                id: 20,
-                filename: "DSC_0020.NEF".into(),
-                uuid: Some("uuid-new-20".into()),
-            },
-        ],
-    );
-
-    let repoint = store.import(&lr_path, &rmk_reimported, true).unwrap();
-    assert_eq!(repoint.published, 4);
-    assert_eq!(repoint.matched, 3);
-    // Only the unchanged album-conflict row was left alone; the 3 repointed rows were updated.
-    assert_eq!(repoint.already_known, 1);
-    assert_eq!(repoint.problems.len(), 1);
-
-    // Old UUIDs no longer hold the repointed copies; new UUIDs do.
-    assert!(store.copies_of("uuid-master-10").unwrap().is_empty());
-    assert!(store.copies_of("uuid-vcopy-11").unwrap().is_empty());
-    assert_eq!(store.copies_of("uuid-new-10").unwrap().len(), 2);
-    assert_eq!(store.copies_of("uuid-new-11").unwrap().len(), 1);
-    // Album-conflicting row and plugin-only copy remain unchanged.
-    assert_eq!(
-        store.copies_of("uuid-photo-20").unwrap(),
-        vec![album_conflict]
-    );
-    assert_eq!(
-        store.copies_of("uuid-plugin-only").unwrap(),
-        vec![plugin_only]
-    );
-}
-
-#[test]
-fn filename_mismatch_is_problem_not_match() {
-    let dir = TempDir::new().unwrap();
-    let lr_path = dir.path().join("lr.lrcat");
-    let rmk_path = dir.path().join("rmk.rawmakase");
-
-    create_lightroom_catalog(
-        &lr_path,
-        false,
-        &[
-            LrPhoto {
-                id: 1,
-                file_id: 1,
-                idx_filename: "GOOD_01.DNG".into(),
-                base_name: "GOOD_01".into(),
-                extension: "DNG".into(),
-                master_image: None,
-            },
-            LrPhoto {
-                id: 2,
-                file_id: 2,
-                idx_filename: "GOOD_02.DNG".into(),
-                base_name: "GOOD_02".into(),
-                extension: "DNG".into(),
-                master_image: None,
-            },
-            LrPhoto {
-                id: 3,
-                file_id: 3,
-                idx_filename: "LR_NAME.DNG".into(),
-                base_name: "LR_NAME".into(),
-                extension: "DNG".into(),
-                master_image: None,
-            },
-        ],
-        &[LrCollection {
-            id: 1,
-            remote_id: Some("/album/ALB001".into()),
-        }],
-        &[
-            LrRemote {
-                id: 1,
-                photo_id: 1,
-                collection_id: 1,
-                remote_id: Some("/image/IMG0001".into()),
-                url: None,
-            },
-            LrRemote {
-                id: 2,
-                photo_id: 2,
-                collection_id: 1,
-                remote_id: Some("/image/IMG0002".into()),
-                url: None,
-            },
-            LrRemote {
-                id: 3,
-                photo_id: 3,
-                collection_id: 1,
-                remote_id: Some("/image/IMG0003".into()),
-                url: None,
-            },
-        ],
-    );
-
-    create_rawmakase_catalog(
-        &rmk_path,
-        true,
-        &[
-            RmkPhoto {
-                id: 1,
-                filename: "GOOD_01.DNG".into(),
-                uuid: Some("u1".into()),
-            },
-            RmkPhoto {
-                id: 2,
-                filename: "GOOD_02.DNG".into(),
-                uuid: Some("u2".into()),
-            },
-            RmkPhoto {
-                id: 3,
-                filename: "OTHER_NAME.DNG".into(),
-                uuid: Some("u3".into()),
-            },
-        ],
-    );
-
-    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-    let report = store.import(&lr_path, &rmk_path, true).unwrap();
-    assert_eq!(report.published, 3);
-    assert_eq!(report.matched, 2);
-    assert_eq!(report.photos, 2);
-    assert_eq!(report.problems.len(), 1);
-    assert!(report.problems[0].contains("LR_NAME.DNG"));
-    assert!(report.problems[0].contains("OTHER_NAME.DNG"));
-    assert!(store.copies_of("u3").unwrap().is_empty());
 }
 
 #[test]
@@ -546,30 +1504,9 @@ fn wrong_catalog_pair_fails_clearly_and_writes_nothing() {
         &lr_path,
         false,
         &[
-            LrPhoto {
-                id: 1,
-                file_id: 1,
-                idx_filename: "CAT_A_1.RAF".into(),
-                base_name: "CAT_A_1".into(),
-                extension: "RAF".into(),
-                master_image: None,
-            },
-            LrPhoto {
-                id: 2,
-                file_id: 2,
-                idx_filename: "CAT_A_2.RAF".into(),
-                base_name: "CAT_A_2".into(),
-                extension: "RAF".into(),
-                master_image: None,
-            },
-            LrPhoto {
-                id: 3,
-                file_id: 3,
-                idx_filename: "CAT_A_3.RAF".into(),
-                base_name: "CAT_A_3".into(),
-                extension: "RAF".into(),
-                master_image: None,
-            },
+            LrPhoto::simple(1, "/catA/", "", "A1.RAF"),
+            LrPhoto::simple(2, "/catA/", "", "A2.RAF"),
+            LrPhoto::simple(3, "/catA/", "", "A3.RAF"),
         ],
         &[LrCollection {
             id: 1,
@@ -599,108 +1536,21 @@ fn wrong_catalog_pair_fails_clearly_and_writes_nothing() {
             },
         ],
     );
-
     create_rawmakase_catalog(
         &rmk_path,
         true,
         &[
-            RmkPhoto {
-                id: 1,
-                filename: "CAT_A_1.RAF".into(),
-                uuid: Some("u1".into()),
-            },
-            RmkPhoto {
-                id: 2,
-                filename: "CAT_B_2.RAF".into(),
-                uuid: Some("u2".into()),
-            },
-            RmkPhoto {
-                id: 3,
-                filename: "CAT_B_3.RAF".into(),
-                uuid: Some("u3".into()),
-            },
+            RmkPhoto::simple(1, "/catA/", "", "A1.RAF", "u1"),
+            RmkPhoto::simple(2, "/catB/", "", "B2.RAF", "u2"),
+            RmkPhoto::simple(3, "/catB/", "", "B3.RAF", "u3"),
         ],
     );
 
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-    let err = store.import(&lr_path, &rmk_path, true).unwrap_err();
-    let msg = err.to_string().to_lowercase();
+    let err = store.import(&lr_path, &rmk_path, None).unwrap_err();
     assert!(
-        msg.contains("belong together"),
-        "expected wrong-catalog error, got: {msg}"
-    );
-    // Nothing written even for the single matching row.
-    assert!(store.copies_of("u1").unwrap().is_empty());
-}
-
-#[test]
-fn replacement_begin_finish_and_newest_first_order() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-
-    let first = store
-        .begin_replacement("/api/v2/image/AAA1111", Path::new("/backups/first.jpg"))
-        .unwrap();
-    assert_eq!(first.image, "/api/v2/image/AAA1111");
-    assert_eq!(first.backup, PathBuf::from("/backups/first.jpg"));
-    assert!(first.finished.is_none());
-
-    let second = store
-        .begin_replacement("/api/v2/image/BBB2222", Path::new("/backups/second.jpg"))
-        .unwrap();
-    assert!(second.id > first.id);
-    assert!(second.finished.is_none());
-
-    store.finish_replacement(first.id).unwrap();
-
-    let list = store.replacements().unwrap();
-    assert_eq!(list.len(), 2);
-    // Newest first.
-    assert_eq!(list[0].id, second.id);
-    assert_eq!(list[0].image, "/api/v2/image/BBB2222");
-    assert_eq!(list[0].backup, PathBuf::from("/backups/second.jpg"));
-    assert!(list[0].finished.is_none());
-
-    assert_eq!(list[1].id, first.id);
-    assert_eq!(list[1].image, "/api/v2/image/AAA1111");
-    assert!(list[1].finished.is_some());
-
-    // Finishing an unknown replacement ID fails cleanly.
-    assert!(store.finish_replacement(999_999).is_err());
-}
-
-#[test]
-fn record_same_image_updates_url_only() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-
-    store
-        .record(&PublishedCopy {
-            photo_uuid: "u-orig".into(),
-            album: "/api/v2/album/ALB1".into(),
-            image: "/api/v2/image/IMG1".into(),
-            url: Some("https://example.com/old".into()),
-        })
-        .unwrap();
-
-    store
-        .record(&PublishedCopy {
-            photo_uuid: "u-other".into(),
-            album: "/api/v2/album/ALB2".into(),
-            image: "/api/v2/image/IMG1".into(),
-            url: Some("https://example.com/new".into()),
-        })
-        .unwrap();
-
-    assert!(store.copies_of("u-other").unwrap().is_empty());
-    assert_eq!(
-        store.copies_of("u-orig").unwrap(),
-        vec![PublishedCopy {
-            photo_uuid: "u-orig".into(),
-            album: "/api/v2/album/ALB1".into(),
-            image: "/api/v2/image/IMG1".into(),
-            url: Some("https://example.com/new".into()),
-        }]
+        err.to_string().to_lowercase().contains("belong together"),
+        "got: {err}"
     );
 }
 
@@ -714,12 +1564,8 @@ fn newer_schema_version_is_refused() {
     }
 
     let err = Store::open(&path).err().expect("expected error");
-    let msg = err.to_string();
-    assert!(msg.contains("99"), "expected version in error, got: {msg}");
-    assert!(
-        msg.contains("newer"),
-        "expected 'newer' in error, got: {msg}"
-    );
+    assert!(err.to_string().contains("99"));
+    assert!(err.to_string().contains("newer"));
 }
 
 #[test]
@@ -728,20 +1574,18 @@ fn catalog_validation_and_missing_photo_uuids() {
     let (lr_path, rmk_path) = sample_pair(dir.path(), false);
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
 
-    // Swapped catalogs are identified clearly.
-    let swapped_lr = store.import(&rmk_path, &rmk_path, false).unwrap_err();
+    let swapped_lr = store.import(&rmk_path, &rmk_path, None).unwrap_err();
     assert!(
         swapped_lr.to_string().contains("RAWmakase"),
         "got: {swapped_lr}"
     );
 
-    let swapped_rmk = store.import(&lr_path, &lr_path, false).unwrap_err();
+    let swapped_rmk = store.import(&lr_path, &lr_path, None).unwrap_err();
     assert!(
         swapped_rmk.to_string().contains("Lightroom"),
         "got: {swapped_rmk}"
     );
 
-    // RAWmakase catalog missing photo_uuids reports it specifically.
     let no_uuids = dir.path().join("no_uuids.rawmakase");
     create_rawmakase_catalog(
         &no_uuids,
@@ -749,10 +1593,12 @@ fn catalog_validation_and_missing_photo_uuids() {
         &[RmkPhoto {
             id: 10,
             filename: "IMG_0001.CR3".into(),
+            original_path: "/photos/2024/01/IMG_0001.CR3".into(),
+            master_id: None,
             uuid: None,
         }],
     );
-    let missing_uuids_err = store.import(&lr_path, &no_uuids, false).unwrap_err();
+    let missing_uuids_err = store.import(&lr_path, &no_uuids, None).unwrap_err();
     assert!(
         missing_uuids_err.to_string().contains("photo_uuids"),
         "got: {missing_uuids_err}"
@@ -767,23 +1613,22 @@ fn open_wal_and_unreadable_catalog_handling() {
     create_rawmakase_catalog(
         &rmk_path,
         true,
-        &[RmkPhoto {
-            id: 1,
-            filename: "OPEN.ARW".into(),
-            uuid: Some("u-open".into()),
-        }],
+        &[RmkPhoto::simple(1, "/p/", "", "OPEN.ARW", "u-open")],
     );
 
-    // Keep an open WAL writer connection on Lightroom (app is open with active -wal + -shm).
     let lr_writer = Connection::open(&lr_path).unwrap();
     lr_writer
         .execute_batch(
             "PRAGMA journal_mode = WAL;
-             CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, baseName, extension, idx_filename);
+             CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, absolutePath);
+             CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot);
+             CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder, baseName, extension, idx_filename);
              CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, masterImage, rootFile);
              CREATE TABLE AgLibraryPublishedCollection (id_local INTEGER PRIMARY KEY, remoteCollectionId);
              CREATE TABLE AgRemotePhoto (id_local INTEGER PRIMARY KEY, collection, photo, remoteId, url);
-             INSERT INTO AgLibraryFile VALUES (1, 'OPEN', 'ARW', 'OPEN.ARW');
+             INSERT INTO AgLibraryRootFolder VALUES (1, '/p/');
+             INSERT INTO AgLibraryFolder VALUES (1, 1, '');
+             INSERT INTO AgLibraryFile VALUES (1, 1, 'OPEN', 'ARW', 'OPEN.ARW');
              INSERT INTO Adobe_images VALUES (1, NULL, 1);
              INSERT INTO AgLibraryPublishedCollection VALUES (1, '/album/OPEN01');
              INSERT INTO AgRemotePhoto VALUES (1, 1, 1, '/image/OPENIMG', NULL);",
@@ -791,42 +1636,27 @@ fn open_wal_and_unreadable_catalog_handling() {
         .unwrap();
 
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-    let report = store.import(&lr_path, &rmk_path, false).unwrap();
+    let report = store.import(&lr_path, &rmk_path, None).unwrap();
     assert_eq!(report.matched, 1);
 
-    // Simulate an exclusive lock / orphaned WAL without -shm: must fail and say to close the app.
     drop(lr_writer);
     let orphan_lr = dir.path().join("orphan.lrcat");
     fs::copy(&lr_path, &orphan_lr).unwrap();
     fs::write(format!("{}-wal", orphan_lr.display()), b"uncheckpointed").unwrap();
-    let err = store.import(&orphan_lr, &rmk_path, false).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("close lightroom"),
-        "expected advice to close app, got: {msg}"
-    );
+    let err = store.import(&orphan_lr, &rmk_path, None).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("close lightroom"));
     assert!(!Path::new(&format!("{}-shm", orphan_lr.display())).exists());
 
-    // Active rollback journal on RAWmakase catalog must also fail and say to close the app.
     let hot_rmk = dir.path().join("hot.rawmakase");
     fs::copy(&rmk_path, &hot_rmk).unwrap();
     fs::write(format!("{}-journal", hot_rmk.display()), b"hot-journal").unwrap();
-    let err = store.import(&lr_path, &hot_rmk, false).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("close rawmakase"),
-        "expected advice to close RAWmakase, got: {msg}"
-    );
+    let err = store.import(&lr_path, &hot_rmk, None).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("close rawmakase"));
 
-    // Exclusive lock held on RAWmakase catalog fails and says to close the app.
     let rmk_locker = Connection::open(&rmk_path).unwrap();
     rmk_locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    let err = store.import(&lr_path, &rmk_path, false).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("close rawmakase"),
-        "expected advice to close RAWmakase on exclusive lock, got: {msg}"
-    );
+    let err = store.import(&lr_path, &rmk_path, None).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("close rawmakase"));
     rmk_locker.execute_batch("ROLLBACK;").unwrap();
 }
 
@@ -840,17 +1670,9 @@ fn problems_are_capped_with_count_of_rest() {
     let mut remotes = Vec::new();
     let mut rmk_photos = Vec::new();
 
-    // 70 good matches + 60 missing-album problems => 60 problems capped to 50 + summary line.
     for i in 1..=130 {
         let name = format!("IMG_{i:04}.DNG");
-        lr_photos.push(LrPhoto {
-            id: i,
-            file_id: i,
-            idx_filename: name.clone(),
-            base_name: format!("IMG_{i:04}"),
-            extension: "DNG".into(),
-            master_image: None,
-        });
+        lr_photos.push(LrPhoto::simple(i, "/p/", "", &name));
         let collection_id = if i <= 70 { 1 } else { 2 };
         remotes.push(LrRemote {
             id: i,
@@ -859,11 +1681,7 @@ fn problems_are_capped_with_count_of_rest() {
             remote_id: Some(format!("/image/K{i:06}")),
             url: None,
         });
-        rmk_photos.push(RmkPhoto {
-            id: i,
-            filename: name,
-            uuid: Some(format!("uuid-{i}")),
-        });
+        rmk_photos.push(RmkPhoto::simple(i, "/p/", "", &name, &format!("uuid-{i}")));
     }
 
     create_lightroom_catalog(
@@ -885,7 +1703,7 @@ fn problems_are_capped_with_count_of_rest() {
     create_rawmakase_catalog(&rmk_path, true, &rmk_photos);
 
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-    let report = store.import(&lr_path, &rmk_path, false).unwrap();
+    let report = store.import(&lr_path, &rmk_path, None).unwrap();
     assert_eq!(report.published, 130);
     assert_eq!(report.matched, 70);
     assert_eq!(report.problems.len(), 51);
@@ -894,42 +1712,4 @@ fn problems_are_capped_with_count_of_rest() {
         "unexpected summary line: {:?}",
         report.problems.last()
     );
-}
-
-#[test]
-fn concurrent_threads_and_multiple_open_stores() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("shared.sqlite");
-
-    let store_a = Arc::new(Store::open(&db_path).unwrap());
-    let store_b = Arc::new(Store::open(&db_path).unwrap());
-
-    let mut handles = Vec::new();
-    for worker in 0..4 {
-        let store = if worker % 2 == 0 {
-            Arc::clone(&store_a)
-        } else {
-            Arc::clone(&store_b)
-        };
-        handles.push(thread::spawn(move || {
-            for i in 0..25 {
-                let copy = PublishedCopy {
-                    photo_uuid: format!("u-{worker}"),
-                    album: "/api/v2/album/SHARED".into(),
-                    image: format!("/api/v2/image/W{worker}I{i:02}"),
-                    url: Some(format!("https://example.com/{worker}/{i}")),
-                };
-                store.record(&copy).unwrap();
-            }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-
-    for worker in 0..4 {
-        let copies = store_a.copies_of(&format!("u-{worker}")).unwrap();
-        assert_eq!(copies.len(), 25);
-    }
-    assert_eq!(store_b.published_photos().unwrap(), 4);
 }

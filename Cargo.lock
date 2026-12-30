@@ -847,6 +847,7 @@ version = "0.1.0"
 dependencies = [
  "contract",
  "rusqlite",
+ "sha2",
  "tempfile",
 ]
 
@@ -1514,6 +1515,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1549,7 +1561,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "smugmug"
 version = "0.11.0"
-source = "git+https://github.com/nickysemenza/smugmug_rs?rev=5dc81c4e265e095c8b3dcbdec5a21a69d4bcc3bd#5dc81c4e265e095c8b3dcbdec5a21a69d4bcc3bd"
+source = "git+https://github.com/nickysemenza/smugmug_rs?rev=f309db8a487bc2065c7e210d86d1a90a41d76fc4#f309db8a487bc2065c7e210d86d1a90a41d76fc4"
 dependencies = [
  "async-stream",
  "base64",
