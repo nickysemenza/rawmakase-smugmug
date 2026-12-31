@@ -4,18 +4,17 @@ pub mod account;
 mod delivery;
 mod locks;
 mod panel;
-mod settle;
+mod redact;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use crate::locks::{KeyedLocks, ProcessLock};
-use crate::settle::{Clock, system_clock};
+use crate::locks::{PhotoLocks, ProcessLock};
+use crate::redact::Redactor;
 use contract::{ApiKey, Ledger, LedgerError, SmugError, SmugMug};
-use md5::{Digest, Md5};
 use rawmakase_extension::protocol::method::AppEvent;
 use rawmakase_extension::{ErrorCode, Extension, RemoteError};
 use serde_json::{Map, Value};
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,7 +131,6 @@ pub fn extension(
         Arc::new(ledger),
         Arc::new(sign_in),
         Arc::new(open_in_browser),
-        Arc::new(system_clock),
     )
 }
 
@@ -141,75 +139,51 @@ pub(crate) fn extension_with_hooks(
     ledger: LedgerFactory,
     sign_in: Arc<dyn SignIn>,
     opener: BrowserOpener,
-    clock: Clock,
 ) -> Extension {
     let quitting = Arc::new(AtomicBool::new(false));
     let process_lock = Arc::new(ProcessLock::default());
-    let keyed_locks = Arc::new(KeyedLocks::default());
-    let destination = delivery::Destination::new(
-        smugmug.clone(),
-        ledger.clone(),
-        process_lock.clone(),
-        keyed_locks.clone(),
-        clock.clone(),
-    );
-    let account_panel = panel::AccountPanel::new(
+    let photo_locks = Arc::new(PhotoLocks::default());
+    let redactor = Arc::new(Redactor::default());
+    let destination = delivery::Destination {
+        smugmug: smugmug.clone(),
+        ledger: ledger.clone(),
+        process_lock: process_lock.clone(),
+        photo_locks: photo_locks.clone(),
+        redactor: redactor.clone(),
+        open: Default::default(),
+    };
+    let panel = Arc::new(panel::Inner {
         smugmug,
         ledger,
         sign_in,
         opener,
         process_lock,
-        keyed_locks,
-        clock,
-        quitting.clone(),
-    );
-    let panel_handle = account_panel.shutdown_handle();
+        photo_locks,
+        redactor,
+        quitting: quitting.clone(),
+        state: Default::default(),
+    });
     Extension::new()
         .export_destination(DESTINATION_ID, destination)
-        .panel(PANEL_ID, account_panel)
+        .panel(PANEL_ID, panel::AccountPanel(panel.clone()))
         .on_event(move |event, _host| {
             if matches!(event, AppEvent::Quitting(_)) {
                 quitting.store(true, Ordering::Relaxed);
-                panel_handle.cancel_sign_in();
+                panel.stop_sign_in();
             }
         })
 }
 
-/// Streams a file from disk and returns its lowercase hexadecimal MD5 digest.
-pub(crate) fn file_md5(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Md5::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
+/// A text setting without the spaces around it; empty when it isn't set.
+pub(crate) fn setting(settings: &Map<String, Value>, id: &str) -> String {
+    let value = settings.get(id).and_then(Value::as_str);
+    value.unwrap_or("").trim().to_string()
 }
 
 /// Reads and validates the SmugMug API key and secret from extension settings.
 pub(crate) fn read_api_key(settings: &Map<String, Value>) -> Result<ApiKey, RemoteError> {
-    let key = settings
-        .get(SETTING_API_KEY)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let secret = settings
-        .get(SETTING_API_SECRET)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let key = setting(settings, SETTING_API_KEY);
+    let secret = setting(settings, SETTING_API_SECRET);
     match (key.is_empty(), secret.is_empty()) {
         (false, false) => Ok(ApiKey { key, secret }),
         (true, true) => Err(RemoteError::new(
@@ -225,43 +199,6 @@ pub(crate) fn read_api_key(settings: &Map<String, Value>) -> Result<ApiKey, Remo
             "set the SmugMug API secret in Preferences > Extensions > SmugMug",
         )),
     }
-}
-
-/// Collects the API secret plus any saved OAuth access token and token secret
-/// so none of them can appear in shown or returned text.
-pub(crate) fn collect_secrets(data_dir: &Path, api_secret: &str) -> Vec<String> {
-    let mut secrets = account::secrets_in(data_dir);
-    let trimmed = api_secret.trim();
-    if !trimmed.is_empty() {
-        secrets.push(trimmed.to_string());
-    }
-    secrets
-}
-
-/// Strips every secret in `secrets` from `text`.
-pub(crate) fn redact_all(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret.as_str(), "[redacted]");
-        }
-    }
-    out
-}
-
-/// Collapses `text` to one control-free line of at most `max` UTF-8 bytes.
-pub(crate) fn one_line(text: &str, max: usize) -> String {
-    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    line.retain(|c| !c.is_control());
-    if line.len() > max {
-        let end = (0..=max.saturating_sub('…'.len_utf8()))
-            .rev()
-            .find(|&i| line.is_char_boundary(i))
-            .unwrap_or(0);
-        line.truncate(end);
-        line.push('…');
-    }
-    line
 }
 
 /// Opens `url` in the system browser using `/usr/bin/open`.

@@ -1,6 +1,7 @@
 //! The signed-in SmugMug account, kept in one private file in the plugin's
 //! data folder.
-use crate::{CompletedSignIn, PendingSignIn, SignIn, redact_all};
+use crate::redact::redact;
+use crate::{CompletedSignIn, PendingSignIn, SignIn};
 use contract::{
     AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
 };
@@ -64,7 +65,7 @@ fn save(data_dir: &Path, account: &Account) -> Result<(), SmugError> {
         Ok(())
     };
     write().map_err(|e| {
-        let msg = redact_all(
+        let msg = redact(
             &format!("can't save the sign-in: {e}"),
             &[account.token.clone(), account.secret.clone()],
         );
@@ -74,11 +75,11 @@ fn save(data_dir: &Path, account: &Account) -> Result<(), SmugError> {
 
 fn redact_smug_error(err: SmugError, secrets: &[String]) -> SmugError {
     match err {
-        SmugError::Auth(s) => SmugError::Auth(redact_all(&s, secrets)),
-        SmugError::NotFound(s) => SmugError::NotFound(redact_all(&s, secrets)),
-        SmugError::Refused(s) => SmugError::Refused(redact_all(&s, secrets)),
-        SmugError::Unreachable(s) => SmugError::Unreachable(redact_all(&s, secrets)),
-        SmugError::Uncertain(s) => SmugError::Uncertain(redact_all(&s, secrets)),
+        SmugError::Auth(s) => SmugError::Auth(redact(&s, secrets)),
+        SmugError::NotFound(s) => SmugError::NotFound(redact(&s, secrets)),
+        SmugError::Refused(s) => SmugError::Refused(redact(&s, secrets)),
+        SmugError::Unreachable(s) => SmugError::Unreachable(redact(&s, secrets)),
+        SmugError::Uncertain(s) => SmugError::Uncertain(redact(&s, secrets)),
         SmugError::Cancelled => SmugError::Cancelled,
     }
 }

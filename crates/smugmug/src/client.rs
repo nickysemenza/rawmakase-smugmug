@@ -632,7 +632,8 @@ impl SmugMug for Client {
             };
             let expected_md5 = raw_md5.to_ascii_lowercase();
 
-            ensure_dir_durable(folder)?;
+            ensure_dir_durable(folder, &mut sync_dir)
+                .map_err(|err| SmugError::Refused(format!("preparing the backup folder: {err}")))?;
             let safe_name = sanitize_remote_filename(&img.file_name, &img.image_key, &img.format);
 
             for attempt in 0..=MAX_RETRIES {
@@ -755,41 +756,34 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
 fn fsync_dir(dir: &Path) -> Result<(), SmugError> {
-    fs::File::open(dir)
-        .and_then(|f| f.sync_all())
+    sync_dir(dir)
         .map_err(|err| SmugError::Refused(format!("syncing folder {}: {err}", dir.display())))
 }
 
-/// Ensures `folder` exists and fsyncs any newly created directory entries up to the first
-/// pre-existing ancestor so the directory path itself is durable on disk.
-fn ensure_dir_durable(folder: &Path) -> Result<(), SmugError> {
-    if folder.is_dir() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut cur = Some(folder);
-    while let Some(p) = cur {
-        if p.exists() {
-            break;
+/// Makes sure `folder` exists and its name is on disk. It syncs the parent on
+/// every use, since an earlier try may have made the folder and then failed to
+/// sync. A folder is only made once its parent's own name is synced, so one
+/// that exists needs no look further up.
+fn ensure_dir_durable(
+    folder: &Path,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = folder.parent().filter(|p| !p.as_os_str().is_empty());
+    if !folder.is_dir() {
+        if let Some(parent) = parent {
+            ensure_dir_durable(parent, sync)?;
         }
-        missing.push(p.to_path_buf());
-        cur = p.parent();
-    }
-    let existing_ancestor = cur.map(Path::to_path_buf);
-
-    fs::create_dir_all(folder)
-        .map_err(|err| SmugError::Refused(format!("cannot create backup folder: {err}")))?;
-
-    if !missing.is_empty() {
-        if let Some(ancestor) = existing_ancestor.filter(|p| !p.as_os_str().is_empty()) {
-            fsync_dir(&ancestor)?;
-        }
-        for dir in missing.iter().rev() {
-            fsync_dir(dir)?;
+        match fs::create_dir(folder) {
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
         }
     }
-    Ok(())
+    parent.map_or(Ok(()), sync)
 }
 
 fn create_temp_file_in(folder: &Path) -> Result<(PathBuf, fs::File), SmugError> {
@@ -949,10 +943,31 @@ mod tests {
     }
 
     #[test]
-    fn ensure_dir_durable_creates_and_syncs_nested_parents() {
+    fn a_failed_folder_sync_is_tried_again() {
         let root = tempfile::tempdir().unwrap();
-        let nested = root.path().join("a").join("b").join("c");
-        ensure_dir_durable(&nested).unwrap();
-        assert!(nested.is_dir());
+        let data = root.path().join("data");
+        let originals = data.join("originals");
+        let run = |fail_at: Option<&Path>| {
+            let mut synced = Vec::new();
+            let done = ensure_dir_durable(&originals, &mut |dir| {
+                if fail_at == Some(dir) {
+                    return Err(io::Error::other("sync failed"));
+                }
+                synced.push(dir.to_path_buf());
+                Ok(())
+            });
+            (done.is_ok(), synced)
+        };
+
+        // Whichever sync fails, the next try does it before saying yes.
+        for parent in [root.path(), &data] {
+            assert!(!run(Some(parent)).0);
+            let (ok, synced) = run(None);
+            assert!(ok && synced.contains(&parent.to_path_buf()), "{synced:?}");
+            fs::remove_dir(&originals).unwrap();
+        }
+        assert!(run(None).0);
+        // And every later use syncs the parent once more.
+        assert_eq!(run(None), (true, vec![data.clone()]));
     }
 }

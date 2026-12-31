@@ -1,11 +1,14 @@
-use crate::delivery::{check_format, pack_results, test_recorded};
-use crate::settle::{SettleOutcome, WAIT_SECS, format_hhmm, settle_one};
+mod cases;
+
+use crate::delivery::{FileOutcome, check_format, pack_results};
+use crate::panel::format_time;
+use crate::redact::Redactor;
 use crate::{
     CompletedSignIn, DESTINATION_ID, PANEL_ID, PendingSignIn, SignIn, extension_with_hooks,
 };
 use contract::{
     Album, ApiKey, Claim, FoundImage, Held, Ledger, LedgerError, MatchReport, PublishedCopy,
-    RemoteImage, Saved, SendKind, Sending, SmugError, SmugMug,
+    RemoteImage, Saved, Sending, SmugError, SmugMug,
 };
 use md5::{Digest, Md5};
 use rawmakase_extension::mock::{MockHost, Recorded};
@@ -20,9 +23,9 @@ use rawmakase_extension::protocol::method::{
 };
 use rawmakase_extension::{ErrorCode, RemoteError, ServeOptions};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -367,63 +370,109 @@ impl SmugMug for FakeSmug {
     }
 }
 
+/// The real ledger, with failures to order and a log of the calls that write.
 struct FakeLedger {
     log: Arc<CallLog>,
-    copies: Mutex<Vec<PublishedCopy>>,
-    next_send: AtomicI64,
-    unsettled: Mutex<Vec<Sending>>,
+    store: ledger::Store,
+    _dir: tempfile::TempDir,
     finished_ids: Mutex<Vec<i64>>,
     abandoned_ids: Mutex<Vec<i64>>,
     seen_md5s: Mutex<Vec<String>>,
-    clock: Arc<AtomicI64>,
     force_claim_changed: AtomicBool,
     begin_repl_err: Mutex<Option<String>>,
     finish_upload_err: Mutex<Option<String>>,
     finish_upload_fail_times: AtomicUsize,
     finish_upload_attempts: AtomicUsize,
     finish_repl_err: Mutex<Option<String>>,
+    abandon_err: Mutex<Option<String>>,
     unsettled_err: Mutex<Option<String>>,
+    copies_err: Mutex<Option<String>>,
     import_fn: Mutex<Option<ImportFn>>,
     import_calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
 }
 
+fn failure(ordered: &Mutex<Option<String>>) -> Result<(), LedgerError> {
+    let ordered = ordered.lock().unwrap().clone();
+    ordered.map_or(Ok(()), |err| Err(err.into()))
+}
+
+fn album_at(uri: &str) -> Album {
+    Album {
+        uri: uri.into(),
+        name: "Trip".into(),
+        url: "https://nicky.smugmug.com/Trip".into(),
+    }
+}
+
+fn went(claim: Result<Claim, LedgerError>) -> Sending {
+    match claim.unwrap() {
+        Claim::Go(sending) => sending,
+        other => panic!("expected Go, got {other:?}"),
+    }
+}
+
 impl FakeLedger {
-    fn new(log: Arc<CallLog>, clock: Arc<AtomicI64>) -> Arc<Self> {
+    fn new(log: Arc<CallLog>) -> Arc<Self> {
+        let dir = tempfile::tempdir().unwrap();
         Arc::new(Self {
             log,
-            copies: Mutex::new(Vec::new()),
-            next_send: AtomicI64::new(1),
-            unsettled: Mutex::new(Vec::new()),
-            finished_ids: Mutex::new(Vec::new()),
-            abandoned_ids: Mutex::new(Vec::new()),
-            seen_md5s: Mutex::new(Vec::new()),
-            clock,
-            force_claim_changed: AtomicBool::new(false),
-            begin_repl_err: Mutex::new(None),
-            finish_upload_err: Mutex::new(None),
-            finish_upload_fail_times: AtomicUsize::new(0),
-            finish_upload_attempts: AtomicUsize::new(0),
-            finish_repl_err: Mutex::new(None),
-            unsettled_err: Mutex::new(None),
-            import_fn: Mutex::new(None),
-            import_calls: Mutex::new(Vec::new()),
+            store: ledger::Store::open(dir.path().join("published.sqlite")).unwrap(),
+            _dir: dir,
+            finished_ids: Mutex::default(),
+            abandoned_ids: Mutex::default(),
+            seen_md5s: Mutex::default(),
+            force_claim_changed: AtomicBool::default(),
+            begin_repl_err: Mutex::default(),
+            finish_upload_err: Mutex::default(),
+            finish_upload_fail_times: AtomicUsize::default(),
+            finish_upload_attempts: AtomicUsize::default(),
+            finish_repl_err: Mutex::default(),
+            abandon_err: Mutex::default(),
+            unsettled_err: Mutex::default(),
+            copies_err: Mutex::default(),
+            import_fn: Mutex::default(),
+            import_calls: Mutex::default(),
         })
     }
 
     fn add_copy(&self, copy: PublishedCopy) {
-        self.copies.lock().unwrap().push(copy);
+        let seed = md5_bytes(copy.image.as_bytes());
+        let sending = self.pending_upload(&copy.photo_uuid, &copy.album, "seed.jpg", &seed);
+        let image = RemoteImage {
+            uri: copy.image,
+            url: copy.url,
+        };
+        self.store.finish_upload(sending.id, &image).unwrap();
     }
 
-    fn add_unsettled(&self, sending: Sending) {
-        self.unsettled.lock().unwrap().push(sending);
+    fn pending_upload(&self, photo_uuid: &str, album: &str, name: &str, md5: &str) -> Sending {
+        let mark = self.store.mark().unwrap();
+        went(
+            self.store
+                .begin_upload(photo_uuid, &album_at(album), name, md5, mark),
+        )
     }
 
-    fn all_copies(&self) -> Vec<PublishedCopy> {
-        self.copies.lock().unwrap().clone()
+    /// A pending replacement of a recorded image, whose backup is `backup`.
+    fn pending_replacement(
+        &self,
+        photo_uuid: &str,
+        image: &str,
+        backup: &[u8],
+        md5: &str,
+    ) -> Sending {
+        let backup = Saved {
+            path: PathBuf::from("/tmp/originals/sunset.jpg"),
+            md5: md5_bytes(backup),
+        };
+        went(
+            self.store
+                .begin_replacement(photo_uuid, image, None, &backup, "edit.jpg", md5),
+        )
     }
 
     fn unsettled_list(&self) -> Vec<Sending> {
-        self.unsettled.lock().unwrap().clone()
+        self.store.unsettled().unwrap()
     }
 
     fn on_import(
@@ -439,175 +488,88 @@ impl FakeLedger {
 
 impl Ledger for FakeLedger {
     fn copies_of(&self, photo_uuid: &str) -> Result<Vec<PublishedCopy>, LedgerError> {
-        Ok(self
-            .copies
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| c.photo_uuid == photo_uuid)
-            .cloned()
-            .collect())
+        failure(&self.copies_err)?;
+        self.store.copies_of(photo_uuid)
     }
 
     fn copy_of_image(&self, image: &str) -> Result<Option<PublishedCopy>, LedgerError> {
-        Ok(self
-            .copies
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|c| c.image == image)
-            .cloned())
+        self.store.copy_of_image(image)
     }
 
     fn published_photos(&self) -> Result<usize, LedgerError> {
-        let copies = self.copies.lock().unwrap();
-        let unique: BTreeSet<&str> = copies.iter().map(|c| c.photo_uuid.as_str()).collect();
-        Ok(unique.len())
+        self.store.published_photos()
+    }
+
+    fn mark(&self) -> Result<i64, LedgerError> {
+        self.store.mark()
     }
 
     fn begin_upload(
         &self,
         photo_uuid: &str,
-        album: &str,
+        album: &Album,
+        file_name: &str,
         file_md5: &str,
+        listed: i64,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
-        self.log.push(format!("ledger.begin_upload:{album}"));
+        self.log.push(format!("ledger.begin_upload:{}", album.uri));
         if self.force_claim_changed.load(Ordering::SeqCst) {
             return Ok(Claim::Changed);
         }
-        let mut unsettled = self.unsettled.lock().unwrap();
-        if let Some(existing) = unsettled.iter().find(|s| {
-            (s.photo_uuid == photo_uuid
-                && matches!(&s.what, SendKind::Upload { album: a } if a == album))
-                || (matches!(&s.what, SendKind::Upload { album: a } if a == album)
-                    && s.file_md5 == file_md5)
-        }) {
-            return Ok(Claim::Unsettled(existing.clone()));
-        }
-        if self
-            .copies
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.photo_uuid == photo_uuid && c.album == album)
-        {
-            return Ok(Claim::Changed);
-        }
-        let id = self.next_send.fetch_add(1, Ordering::SeqCst);
-        let sending = Sending {
-            id,
-            photo_uuid: photo_uuid.to_string(),
-            what: SendKind::Upload {
-                album: album.to_string(),
-            },
-            file_md5: file_md5.to_string(),
-            started: self.clock.load(Ordering::SeqCst),
-        };
-        unsettled.push(sending.clone());
-        Ok(Claim::Go(sending))
+        self.store
+            .begin_upload(photo_uuid, album, file_name, file_md5, listed)
     }
 
     fn begin_replacement(
         &self,
         photo_uuid: &str,
         image: &str,
+        gallery: Option<&str>,
         backup: &Saved,
+        file_name: &str,
         file_md5: &str,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
         self.log.push(format!("ledger.begin_replacement:{image}"));
-        if let Some(err) = self.begin_repl_err.lock().unwrap().clone() {
-            return Err(err.into());
-        }
-        if self.force_claim_changed.load(Ordering::SeqCst) {
-            return Ok(Claim::Changed);
-        }
-        let mut unsettled = self.unsettled.lock().unwrap();
-        if let Some(existing) = unsettled
-            .iter()
-            .find(|s| matches!(&s.what, SendKind::Replace { image: img, .. } if img == image))
-        {
-            return Ok(Claim::Unsettled(existing.clone()));
-        }
-        let id = self.next_send.fetch_add(1, Ordering::SeqCst);
-        let sending = Sending {
-            id,
-            photo_uuid: photo_uuid.to_string(),
-            what: SendKind::Replace {
-                image: image.to_string(),
-                backup: backup.clone(),
-            },
-            file_md5: file_md5.to_string(),
-            started: self.clock.load(Ordering::SeqCst),
-        };
-        unsettled.push(sending.clone());
-        Ok(Claim::Go(sending))
+        failure(&self.begin_repl_err)?;
+        self.store
+            .begin_replacement(photo_uuid, image, gallery, backup, file_name, file_md5)
     }
 
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError> {
         self.finish_upload_attempts.fetch_add(1, Ordering::SeqCst);
         self.log
             .push(format!("ledger.finish_upload:{id}:{}", image.uri));
-        let remaining_fails = self.finish_upload_fail_times.load(Ordering::SeqCst);
-        if remaining_fails > 0 {
+        if self.finish_upload_fail_times.load(Ordering::SeqCst) > 0 {
             self.finish_upload_fail_times.fetch_sub(1, Ordering::SeqCst);
             return Err("transient sqlite busy".into());
         }
-        if let Some(err) = self.finish_upload_err.lock().unwrap().clone() {
-            return Err(err.into());
-        }
-        let mut unsettled = self.unsettled.lock().unwrap();
-        let pos = unsettled
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| format!("unknown send {id}"))?;
-        let sending = unsettled.remove(pos);
-        let SendKind::Upload { album } = sending.what else {
-            return Err("not an upload".into());
-        };
-        self.copies.lock().unwrap().push(PublishedCopy {
-            photo_uuid: sending.photo_uuid,
-            album,
-            image: image.uri.clone(),
-            url: image.url.clone(),
-        });
+        failure(&self.finish_upload_err)?;
+        self.store.finish_upload(id, image)?;
         self.finished_ids.lock().unwrap().push(id);
         Ok(())
     }
 
     fn finish_replacement(&self, id: i64) -> Result<(), LedgerError> {
         self.log.push(format!("ledger.finish_replacement:{id}"));
-        if let Some(err) = self.finish_repl_err.lock().unwrap().clone() {
-            return Err(err.into());
-        }
-        let mut unsettled = self.unsettled.lock().unwrap();
-        let pos = unsettled
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| format!("unknown send {id}"))?;
-        unsettled.remove(pos);
+        failure(&self.finish_repl_err)?;
+        self.store.finish_replacement(id)?;
         self.finished_ids.lock().unwrap().push(id);
         Ok(())
     }
 
     fn abandon(&self, id: i64) -> Result<(), LedgerError> {
         self.log.push(format!("ledger.abandon:{id}"));
-        let mut unsettled = self.unsettled.lock().unwrap();
-        let pos = unsettled
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| format!("unknown send {id}"))?;
-        unsettled.remove(pos);
+        failure(&self.abandon_err)?;
+        self.store.abandon(id)?;
         self.abandoned_ids.lock().unwrap().push(id);
         Ok(())
     }
 
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError> {
-        if let Some(err) = self.unsettled_err.lock().unwrap().clone() {
-            return Err(err.into());
-        }
-        Ok(self.unsettled.lock().unwrap().clone())
+        failure(&self.unsettled_err)?;
+        self.store.unsettled()
     }
 
     fn import(
@@ -690,7 +652,6 @@ struct Harness {
     ledger: Arc<FakeLedger>,
     sign_in: Arc<FakeSignIn>,
     log: Arc<CallLog>,
-    clock: Arc<AtomicI64>,
     opened_urls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -701,17 +662,15 @@ impl Harness {
 
     fn with_settings(settings: Value) -> Self {
         let log = Arc::new(CallLog::default());
-        let clock = Arc::new(AtomicI64::new(1_700_000_000));
         let smug = FakeSmug::new(log.clone());
-        let ledger = FakeLedger::new(log.clone(), clock.clone());
+        let ledger = FakeLedger::new(log.clone());
         let sign_in = FakeSignIn::new(Some("nicky"));
-        Self::from_parts(settings, log, clock, smug, ledger, sign_in)
+        Self::from_parts(settings, log, smug, ledger, sign_in)
     }
 
     fn from_parts(
         settings: Value,
         log: Arc<CallLog>,
-        clock: Arc<AtomicI64>,
         smug: Arc<FakeSmug>,
         ledger: Arc<FakeLedger>,
         sign_in: Arc<FakeSignIn>,
@@ -723,7 +682,6 @@ impl Harness {
         let smug_clone = smug.clone();
         let ledger_clone = ledger.clone();
         let opener_urls = opened_urls.clone();
-        let clock_clone = clock.clone();
         let ext = extension_with_hooks(
             Arc::new(move |_dir, _key| Ok(smug_clone.clone() as Arc<dyn SmugMug>)),
             Arc::new(move |_dir| Ok(ledger_clone.clone() as Arc<dyn Ledger>)),
@@ -732,7 +690,6 @@ impl Harness {
                 opener_urls.lock().unwrap().push(url.to_string());
                 Ok(())
             }),
-            Arc::new(move || clock_clone.load(Ordering::SeqCst)),
         );
 
         let host =
@@ -756,7 +713,6 @@ impl Harness {
             ledger,
             sign_in,
             log,
-            clock,
             opened_urls,
         }
     }
@@ -938,9 +894,8 @@ fn manifest_parses_and_matches_program() {
     assert_eq!(manifest.panels[0].place, PanelPlace::Preferences);
 
     let log = Arc::new(CallLog::default());
-    let clock = Arc::new(AtomicI64::new(1_700_000_000));
     let smug = FakeSmug::new(log.clone());
-    let ledger = FakeLedger::new(log, clock);
+    let ledger = FakeLedger::new(log);
     let sign_in = FakeSignIn::new(None);
     let ext = crate::extension(
         move |_, _| Ok(smug.clone() as Arc<dyn SmugMug>),
@@ -988,7 +943,7 @@ fn point1_replace_order_md5_and_already_up_to_date() {
             "ledger.begin_replacement:/api/v2/image/IMG1",
             "smug.held:/api/v2/image/IMG1",
             "smug.replace:/api/v2/image/IMG1",
-            "ledger.finish_replacement:1",
+            "ledger.finish_replacement:2",
         ]
     );
     h.host.finish().unwrap();
@@ -1090,7 +1045,7 @@ fn point1_abandon_on_definite_failure_leave_unsettled_on_uncertain_panic_or_fini
             .message
             .as_deref()
             .unwrap()
-            .contains("check the gallery")
+            .starts_with("unconfirmed, see Preferences")
     );
     h.host.finish().unwrap();
 
@@ -1157,217 +1112,6 @@ fn point1_abandon_on_definite_failure_leave_unsettled_on_uncertain_panic_or_fini
         ended.files[0].message.as_deref(),
         Some("the record changed, export again")
     );
-    h.host.finish().unwrap();
-}
-
-// =========================================================================
-// Point 2: Settling one send (replace + upload branches, 30-min clock,
-// delivery settling before send & blocking when still unsettled)
-// =========================================================================
-
-#[test]
-fn point2_settle_one_replace_and_upload_branches() {
-    let t0 = 1_700_000_000i64;
-    let stop = AtomicBool::new(false);
-    let make_replace = |id| Sending {
-        id,
-        photo_uuid: "u1".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/I1".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/orig.jpg"),
-                md5: "oldmd5".into(),
-            },
-        },
-        file_md5: "newmd5".into(),
-        started: t0,
-    };
-    let make_upload = |id| Sending {
-        id,
-        photo_uuid: "u1".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/A1".into(),
-        },
-        file_md5: "newmd5".into(),
-        started: t0,
-    };
-
-    // Replace: processing -> still waiting.
-    let log = Arc::new(CallLog::default());
-    let clock = Arc::new(AtomicI64::new(t0 + 60));
-    let smug = FakeSmug::new(log.clone());
-    let ledger = FakeLedger::new(log, clock);
-    let s = make_replace(1);
-    ledger.add_unsettled(s.clone());
-    smug.on_held(|_, _| {
-        Ok(Held {
-            md5: "oldmd5".into(),
-            processing: true,
-        })
-    });
-    let out = settle_one(&s, &*smug, &*ledger, t0 + 60, None, &stop);
-    assert!(matches!(out, SettleOutcome::Waiting { .. }), "{out:?}");
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    // Replace: md5 == file_md5 -> finish_replacement.
-    smug.on_held(|_, _| {
-        Ok(Held {
-            md5: "newmd5".into(),
-            processing: false,
-        })
-    });
-    let out = settle_one(&s, &*smug, &*ledger, t0 + 60, None, &stop);
-    assert!(matches!(out, SettleOutcome::Finished), "{out:?}");
-    assert!(ledger.unsettled_list().is_empty());
-    assert_eq!(*ledger.finished_ids.lock().unwrap(), vec![1]);
-
-    // Replace: md5 != file_md5, < 30 min -> waiting with HH:MM; >= 30 min -> abandon.
-    let s2 = make_replace(2);
-    ledger.add_unsettled(s2.clone());
-    smug.on_held(|_, _| {
-        Ok(Held {
-            md5: "oldmd5".into(),
-            processing: false,
-        })
-    });
-    let out = settle_one(&s2, &*smug, &*ledger, t0 + WAIT_SECS - 1, None, &stop);
-    let expected_hhmm = format_hhmm(t0 + WAIT_SECS);
-    match &out {
-        SettleOutcome::Waiting { message } => {
-            assert_eq!(
-                message,
-                &format!("an earlier send isn't confirmed yet, try again after {expected_hhmm}")
-            );
-        }
-        other => panic!("expected Waiting, got {other:?}"),
-    }
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    let out = settle_one(&s2, &*smug, &*ledger, t0 + WAIT_SECS, None, &stop);
-    assert!(matches!(out, SettleOutcome::Abandoned), "{out:?}");
-    assert!(ledger.unsettled_list().is_empty());
-    assert_eq!(*ledger.abandoned_ids.lock().unwrap(), vec![2]);
-
-    // Replace: NotFound -> stays unsettled for the person to resolve (never auto-abandoned).
-    let s3 = make_replace(3);
-    ledger.add_unsettled(s3.clone());
-    smug.on_held(|_, _| Err(SmugError::NotFound("gone".into())));
-    let out = settle_one(&s3, &*smug, &*ledger, t0 + WAIT_SECS + 10, None, &stop);
-    assert!(matches!(out, SettleOutcome::Waiting { .. }), "{out:?}");
-    assert_eq!(ledger.unsettled_list().len(), 1);
-    ledger.abandon(3).unwrap();
-
-    // Replace: other error -> leaves it unsettled.
-    let s4 = make_replace(4);
-    ledger.add_unsettled(s4.clone());
-    smug.on_held(|_, _| Err(SmugError::Unreachable("offline".into())));
-    let out = settle_one(&s4, &*smug, &*ledger, t0 + WAIT_SECS + 10, None, &stop);
-    assert!(matches!(out, SettleOutcome::SmugError(_)), "{out:?}");
-    assert_eq!(ledger.unsettled_list().len(), 1);
-    ledger.abandon(4).unwrap();
-
-    // Upload: find returns exactly one -> finish_upload.
-    let u1 = make_upload(10);
-    ledger.add_unsettled(u1.clone());
-    smug.on_find(|_, md5, _| {
-        Ok(vec![FoundImage {
-            image: RemoteImage {
-                uri: "/api/v2/image/FOUND".into(),
-                url: Some("https://nicky.smugmug.com/i-FOUND".into()),
-            },
-            md5: md5.to_string(),
-            processing: false,
-        }])
-    });
-    let out = settle_one(&u1, &*smug, &*ledger, t0 + 10, Some("Japan"), &stop);
-    assert!(matches!(out, SettleOutcome::Finished), "{out:?}");
-    assert!(ledger.unsettled_list().is_empty());
-    assert_eq!(ledger.all_copies()[0].image, "/api/v2/image/FOUND");
-
-    // Upload: find returns several -> leave unsettled and name the gallery!
-    let u3 = make_upload(12);
-    ledger.add_unsettled(u3.clone());
-    smug.on_find(|_, md5, _| {
-        Ok(vec![
-            FoundImage {
-                image: RemoteImage {
-                    uri: "/api/v2/image/DUP1".into(),
-                    url: None,
-                },
-                md5: md5.to_string(),
-                processing: false,
-            },
-            FoundImage {
-                image: RemoteImage {
-                    uri: "/api/v2/image/DUP2".into(),
-                    url: None,
-                },
-                md5: md5.to_string(),
-                processing: false,
-            },
-        ])
-    });
-    let out = settle_one(
-        &u3,
-        &*smug,
-        &*ledger,
-        t0 + WAIT_SECS + 100,
-        Some("Japan"),
-        &stop,
-    );
-    match out {
-        SettleOutcome::Ambiguous { message } => {
-            assert!(message.contains("Japan"), "{message}");
-        }
-        other => panic!("expected Ambiguous naming gallery, got {other:?}"),
-    }
-    assert_eq!(ledger.unsettled_list().len(), 1);
-}
-
-#[test]
-fn point2_delivery_does_not_send_when_earlier_claim_stays_unsettled() {
-    let h = Harness::new();
-    let started = h.clock.load(Ordering::SeqCst);
-    h.ledger.add_copy(PublishedCopy {
-        photo_uuid: "u1".into(),
-        album: "/api/v2/album/A".into(),
-        image: "/api/v2/image/IMG1".into(),
-        url: None,
-    });
-    h.ledger.add_unsettled(Sending {
-        id: 99,
-        photo_uuid: "u1".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/IMG1".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/b.jpg"),
-                md5: "old".into(),
-            },
-        },
-        file_md5: "earlier".into(),
-        started,
-    });
-    h.smug.on_held(|_, _| {
-        Ok(Held {
-            md5: "old".into(),
-            processing: false,
-        })
-    });
-
-    // Only 5 minutes have elapsed: must not save_original or replace!
-    h.clock.store(started + 300, Ordering::SeqCst);
-    h.begin(1, json!({"action": "Update published"})).unwrap();
-    h.file(0, "edit.jpg", Some("u1")).unwrap();
-    let ended = h.end(1, false).unwrap();
-
-    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(h.smug.replace_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(ended.files[0].result, Sent::Failed);
-    let expected = format!(
-        "an earlier send isn't confirmed yet, try again after {}",
-        format_hhmm(started + WAIT_SECS)
-    );
-    assert_eq!(ended.files[0].message.as_deref(), Some(expected.as_str()));
     h.host.finish().unwrap();
 }
 
@@ -1513,7 +1257,7 @@ fn point4_cancelled_export_begin_passes_cancel_flag_and_never_creates_gallery() 
 #[test]
 fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
     let h = Harness::new();
-    for (alb, img) in [("A", "IMG-A"), ("B", "IMG-B"), ("C", "IMG-C")] {
+    for (alb, img) in [("A", "IMGA"), ("B", "IMGB"), ("C", "IMGC")] {
         h.ledger.add_copy(PublishedCopy {
             photo_uuid: "uuid-multi".into(),
             album: format!("/api/v2/album/{alb}"),
@@ -1524,8 +1268,8 @@ fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
     // Gallery A fails with ordinary error FIRST, Gallery B succeeds, Gallery C is Uncertain.
     // The unconfirmed outcome on C MUST win over A's ordinary error in the message, with counts!
     h.smug.on_replace(|image, _, _| match image {
-        "/api/v2/image/IMG-A" => Err(SmugError::Refused("ordinary refusal".into())),
-        "/api/v2/image/IMG-C" => Err(SmugError::Uncertain("dropped reply".into())),
+        "/api/v2/image/IMGA" => Err(SmugError::Refused("ordinary refusal".into())),
+        "/api/v2/image/IMGC" => Err(SmugError::Uncertain("dropped reply".into())),
         _ => Ok(RemoteImage {
             uri: image.to_string(),
             url: None,
@@ -1540,11 +1284,7 @@ fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
     let msg = ended.files[0].message.as_deref().unwrap();
     assert!(msg.contains("1 of 3"), "expected updated count: {msg}");
     assert!(
-        msg.contains("1 unconfirmed"),
-        "expected unconfirmed count: {msg}"
-    );
-    assert!(
-        msg.contains("check the gallery"),
+        msg.starts_with("unconfirmed") && msg.contains("dropped reply"),
         "unconfirmed must win over ordinary refusal: {msg}"
     );
     assert!(
@@ -1555,7 +1295,7 @@ fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
 
     // "Sent but not recorded" (failed finish_replacement) also wins over an ordinary error.
     let h2 = Harness::new();
-    for (alb, img) in [("A", "IMG-A"), ("B", "IMG-B")] {
+    for (alb, img) in [("A", "IMGA"), ("B", "IMGB")] {
         h2.ledger.add_copy(PublishedCopy {
             photo_uuid: "uuid-multi2".into(),
             album: format!("/api/v2/album/{alb}"),
@@ -1564,10 +1304,10 @@ fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
         });
     }
     h2.smug.on_replace(|image, _, _| match image {
-        "/api/v2/image/IMG-A" => Err(SmugError::Refused("ordinary refusal".into())),
+        "/api/v2/image/IMGA" => Err(SmugError::Refused("ordinary refusal".into())),
         _ => Ok(RemoteImage {
             uri: image.to_string(),
-            url: Some("https://nicky.smugmug.com/B/i-IMG-B".into()),
+            url: Some("https://nicky.smugmug.com/B/i-IMGB".into()),
         }),
     });
     *h2.ledger.finish_repl_err.lock().unwrap() = Some("sqlite busy".into());
@@ -1579,8 +1319,8 @@ fn point5_multi_gallery_unconfirmed_wins_over_ordinary_error_with_counts() {
     assert_eq!(ended.files[0].result, Sent::Failed);
     let msg = ended.files[0].message.as_deref().unwrap();
     assert!(msg.contains("0 of 2"), "{msg}");
-    assert!(msg.contains("1 unconfirmed"), "{msg}");
-    assert!(msg.contains("failed to record"), "{msg}");
+    assert!(msg.starts_with("unconfirmed"), "{msg}");
+    assert!(msg.contains("not recorded"), "{msg}");
     assert!(!msg.contains("ordinary refusal"), "{msg}");
     h2.host.finish().unwrap();
 }
@@ -1591,29 +1331,14 @@ fn point5_large_export_keeps_short_warning_for_11500_unconfirmed_and_fails_loudl
     for i in 0..11_500u32 {
         all.insert(
             i,
-            test_recorded(
-                Sent::Failed,
-                Some("SmugMug didn't confirm it, check the gallery: connection reset after sending the full body".into()),
-                None,
-                None,
-                true,
-            ),
+            FileOutcome::unconfirmed("connection reset after sending the full body"),
         );
     }
     // Add 500 ordinary failures that may lose their messages so unconfirmed ones keep theirs.
     for i in 11_500..12_000u32 {
-        all.insert(
-            i,
-            test_recorded(
-                Sent::Failed,
-                Some("ordinary error message".into()),
-                None,
-                None,
-                false,
-            ),
-        );
+        all.insert(i, FileOutcome::failed("ordinary error message"));
     }
-    let packed = pack_results(&all, MAX_LINE - 4096)
+    let packed = pack_results(&all, MAX_LINE - 4096, &Redactor::default())
         .expect("11,500 unconfirmed files must fit with short warnings");
     assert_eq!(packed.len(), 12_000);
     for file in &packed[..11_500] {
@@ -1622,7 +1347,7 @@ fn point5_large_export_keeps_short_warning_for_11500_unconfirmed_and_fails_loudl
             .as_deref()
             .expect("every unconfirmed file must keep at least a short warning");
         assert!(
-            msg.contains("unconfirmed, check the gallery") || msg.contains("check the gallery"),
+            msg.starts_with("unconfirmed, see Preferences"),
             "file {} lost warning: {msg}",
             file.index
         );
@@ -1637,19 +1362,10 @@ fn point5_large_export_keeps_short_warning_for_11500_unconfirmed_and_fails_loudl
     // If even the short warning for every unconfirmed file cannot fit, fail loudly (return None).
     let mut too_many = BTreeMap::new();
     for i in 0..18_000u32 {
-        too_many.insert(
-            i,
-            test_recorded(
-                Sent::Failed,
-                Some("SmugMug didn't confirm it, check the gallery: timeout".into()),
-                None,
-                None,
-                true,
-            ),
-        );
+        too_many.insert(i, FileOutcome::unconfirmed("timeout"));
     }
     assert!(
-        pack_results(&too_many, MAX_LINE - 4096).is_none(),
+        pack_results(&too_many, MAX_LINE - 4096, &Redactor::default()).is_none(),
         "must refuse to drop an unconfirmed warning"
     );
 }
@@ -1661,9 +1377,8 @@ fn point5_large_export_keeps_short_warning_for_11500_unconfirmed_and_fails_loudl
 #[test]
 fn point6_stale_sign_in_never_saves_after_cancel_sign_out_or_newer_sign_in() {
     let log = Arc::new(CallLog::default());
-    let clock = Arc::new(AtomicI64::new(1_700_000_000));
     let smug = FakeSmug::new(log.clone());
-    let ledger = FakeLedger::new(log.clone(), clock.clone());
+    let ledger = FakeLedger::new(log.clone());
     let sign_in = FakeSignIn::new(None);
 
     let saved = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1715,7 +1430,7 @@ fn point6_stale_sign_in_never_saves_after_cancel_sign_out_or_newer_sign_in() {
         }
     });
 
-    let h = Harness::from_parts(default_settings(), log, clock, smug, ledger, sign_in);
+    let h = Harness::from_parts(default_settings(), log, smug, ledger, sign_in);
     h.host.open_panel(PANEL_ID).unwrap();
     h.host.click(PANEL_ID, "sign-in").unwrap();
 
@@ -1756,9 +1471,8 @@ fn point6_stale_sign_in_never_saves_after_cancel_sign_out_or_newer_sign_in() {
     // Sign-out also prevents an in-flight sign-in from saving, and a failed keep()
     // reports an error without marking the user signed in.
     let log2 = Arc::new(CallLog::default());
-    let clock2 = Arc::new(AtomicI64::new(1_700_000_000));
     let smug2 = FakeSmug::new(log2.clone());
-    let ledger2 = FakeLedger::new(log2.clone(), clock2.clone());
+    let ledger2 = FakeLedger::new(log2.clone());
     let sign_in2 = FakeSignIn::new(None);
     let saved2 = Arc::new(AtomicBool::new(false));
     let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1790,7 +1504,7 @@ fn point6_stale_sign_in_never_saves_after_cancel_sign_out_or_newer_sign_in() {
             },
         ))
     });
-    let h2 = Harness::from_parts(default_settings(), log2, clock2, smug2, ledger2, sign_in2);
+    let h2 = Harness::from_parts(default_settings(), log2, smug2, ledger2, sign_in2);
     h2.host.open_panel(PANEL_ID).unwrap();
     h2.host.click(PANEL_ID, "sign-in").unwrap();
     {
@@ -1822,22 +1536,17 @@ fn point6_stale_sign_in_never_saves_after_cancel_sign_out_or_newer_sign_in() {
 #[test]
 fn point7_panel_import_plan_missing_plan_changed_and_unconfirmed_sends() {
     let h = Harness::new();
-    let t0 = h.clock.load(Ordering::SeqCst);
-
     // Seed one unsettled send so "Unconfirmed sends" section appears!
-    h.ledger.add_unsettled(Sending {
-        id: 7,
+    h.ledger.add_copy(PublishedCopy {
         photo_uuid: "u1".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/I1".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/orig.jpg"),
-                md5: "old".into(),
-            },
-        },
-        file_md5: "newmd5".into(),
-        started: t0,
+        album: "/api/v2/album/A".into(),
+        image: "/api/v2/image/I1".into(),
+        url: None,
     });
+    let id = h
+        .ledger
+        .pending_replacement("u1", "/api/v2/image/I1", b"old", "newmd5")
+        .id;
     h.smug.on_held(|_, _| {
         Ok(Held {
             md5: "newmd5".into(),
@@ -1867,14 +1576,13 @@ fn point7_panel_import_plan_missing_plan_changed_and_unconfirmed_sends() {
         })
     });
 
-    // Open panel: "Unconfirmed sends" section must be visible with Check now button!
+    // Open panel: "Unconfirmed sends" section must be visible!
     let controls = h.host.open_panel(PANEL_ID).unwrap();
     validate_controls(&controls).unwrap();
     assert!(
         has_section(&controls, "Unconfirmed sends"),
         "Unconfirmed sends section must appear when unsettled sends exist"
     );
-    assert!(find_control(&controls, "check-unconfirmed").is_some());
 
     // Choose catalogs and run Check: report shows matched, missing, problems;
     // Import MUST stay disabled while unconfirmed sends exist, showing that as the reason!
@@ -1912,9 +1620,13 @@ fn point7_panel_import_plan_missing_plan_changed_and_unconfirmed_sends() {
         "must show unconfirmed sends as reason Import is blocked: {texts:?}"
     );
 
-    // Click "Check now" in "Unconfirmed sends" -> settles in background, section disappears, Import unlocks!
-    h.host.click(PANEL_ID, "check-unconfirmed").unwrap();
-    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 2);
+    // The person looks, then says it is there: the section goes, Import unlocks.
+    h.host.click(PANEL_ID, &format!("look-send-{id}")).unwrap();
+    h.host.wait_for(|r| count_panel_updates(r) >= 2);
+    h.host
+        .click(PANEL_ID, &format!("replaced-send-{id}"))
+        .unwrap();
+    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 3);
     let updated = latest_panel_update(&rec).unwrap();
     validate_controls(&updated).unwrap();
     assert!(
@@ -1928,7 +1640,7 @@ fn point7_panel_import_plan_missing_plan_changed_and_unconfirmed_sends() {
 
     // Click Import when plan changed -> says so and disables Import (requires a new Check!).
     h.host.click(PANEL_ID, "import").unwrap();
-    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 3);
+    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 4);
     let updated = latest_panel_update(&rec).unwrap();
     validate_controls(&updated).unwrap();
     assert!(
@@ -1947,9 +1659,9 @@ fn point7_panel_import_plan_missing_plan_changed_and_unconfirmed_sends() {
     // Re-check and Import cleanly -> passes exact plan string!
     plan_changed.store(false, Ordering::SeqCst);
     h.host.click(PANEL_ID, "check").unwrap();
-    h.host.wait_for(|r| count_panel_updates(r) >= 4);
+    h.host.wait_for(|r| count_panel_updates(r) >= 5);
     h.host.click(PANEL_ID, "import").unwrap();
-    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 5);
+    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 6);
     let updated = latest_panel_update(&rec).unwrap();
     validate_controls(&updated).unwrap();
     let calls = h.ledger.import_calls.lock().unwrap();
@@ -1994,7 +1706,11 @@ fn point8_redacts_api_secret_access_token_and_token_secret_everywhere() {
         assert!(!msg.contains(secret), "leaked {secret} in delivery: {msg}");
     }
 
-    // Panel sign-out error also redacts all three.
+    // Panel sign-out error also redacts all three, and so does the account name,
+    // even once the file they were read from is gone.
+    *h.sign_in.signed_in.lock().unwrap() = Some("me API_SECRET_777".into());
+    h.host.open_panel(PANEL_ID).unwrap();
+    std::fs::remove_file(h.data_dir.path().join("account.json")).unwrap();
     *h.sign_in.sign_out_err.lock().unwrap() = Some(SmugError::Auth(
         "err API_SECRET_777 ACCESS_TOK_999 TOK_SECRET_888".into(),
     ));
@@ -2111,7 +1827,10 @@ fn add_to_gallery_lookup_ambiguity_and_creation() {
         ended.location.as_deref(),
         Some("https://nicky.smugmug.com/2025/Japan")
     );
-    assert_eq!(h.ledger.all_copies()[0].album, "/api/v2/album/A2");
+    assert_eq!(
+        h.ledger.copies_of("u1").unwrap()[0].album,
+        "/api/v2/album/A2"
+    );
     h.host.finish().unwrap();
 }
 
@@ -2146,7 +1865,7 @@ fn format_filter_and_duplicate_photo_uuid() {
 }
 
 #[test]
-fn background_uploads_cap_at_three_and_same_image_never_overlaps() {
+fn background_uploads_cap_at_three_and_same_photo_never_overlaps() {
     let h = Harness::new();
     h.smug.set_albums(vec![Album {
         uri: "/api/v2/album/A".into(),
@@ -2157,7 +1876,7 @@ fn background_uploads_cap_at_three_and_same_image_never_overlaps() {
     let gate_clone = gate.clone();
     let started = Arc::new(AtomicUsize::new(0));
     let started_clone = started.clone();
-    h.smug.on_upload(move |_, _, _| {
+    h.smug.on_upload(move |_, path, _| {
         started_clone.fetch_add(1, Ordering::SeqCst);
         let (lock, cv) = &*gate_clone;
         let mut open = lock.lock().unwrap();
@@ -2165,7 +1884,10 @@ fn background_uploads_cap_at_three_and_same_image_never_overlaps() {
             open = cv.wait_timeout(open, Duration::from_secs(5)).unwrap().0;
         }
         Ok(RemoteImage {
-            uri: "/api/v2/image/X".into(),
+            uri: format!(
+                "/api/v2/image/X{}",
+                path.file_stem().unwrap().to_string_lossy()
+            ),
             url: None,
         })
     });
@@ -2193,16 +1915,14 @@ fn background_uploads_cap_at_three_and_same_image_never_overlaps() {
     h.end(6, false).unwrap();
     h.host.finish().unwrap();
 
-    // Same-image lock prevents overlap across different photo_uuids pointing to the same image.
+    // Two deliveries never work on the same photo at once.
     let h2 = Harness::new();
-    for uuid in ["uuid-a", "uuid-b", "uuid-c"] {
-        h2.ledger.add_copy(PublishedCopy {
-            photo_uuid: uuid.into(),
-            album: "/api/v2/album/A".into(),
-            image: "/api/v2/image/SHARED".into(),
-            url: None,
-        });
-    }
+    h2.ledger.add_copy(PublishedCopy {
+        photo_uuid: "u1".into(),
+        album: "/api/v2/album/A".into(),
+        image: "/api/v2/image/SHARED".into(),
+        url: None,
+    });
     h2.smug.on_replace(|image, _, _| {
         std::thread::sleep(Duration::from_millis(30));
         Ok(RemoteImage {
@@ -2210,12 +1930,22 @@ fn background_uploads_cap_at_three_and_same_image_never_overlaps() {
             url: None,
         })
     });
-    h2.begin(3, json!({"action": "Update published"})).unwrap();
-    h2.file(0, "a.jpg", Some("uuid-a")).unwrap();
-    h2.file(1, "b.jpg", Some("uuid-b")).unwrap();
-    h2.file(2, "c.jpg", Some("uuid-c")).unwrap();
-    let ended = h2.end(3, false).unwrap();
-    assert!(ended.files.iter().all(|f| f.result == Sent::Sent));
+    for delivery in ["1", "2", "3"] {
+        let options = json!({"action": "Update published"});
+        let path = h2.write_export(&format!("{delivery}.jpg"));
+        h2.host
+            .request(begin_req(delivery, h2.export_dir.path(), 1, options))
+            .unwrap();
+        h2.host
+            .request(file_req(delivery, 0, &path, Some("u1")))
+            .unwrap();
+    }
+    for delivery in ["1", "2", "3"] {
+        let ended = h2.host.request(end_req(delivery, 1, false)).unwrap();
+        let ended: ExportEnded = serde_json::from_value(ended).unwrap();
+        assert_eq!(ended.files[0].result, Sent::Sent);
+    }
+    assert_eq!(h2.smug.replace_calls.load(Ordering::SeqCst), 3);
     assert_eq!(h2.smug.peak_for_image("/api/v2/image/SHARED"), 1);
     h2.host.finish().unwrap();
 }
@@ -2278,160 +2008,11 @@ fn cancelled_export_and_stop_work() {
 }
 
 // =========================================================================
-// End-to-end test through MockHost using real ledger::Store + fake SmugMug:
-// upload whose answer is lost -> export again after 30 minutes with find()
-// returning it -> recorded once, one upload in total!
+// Round 2 review fixes
 // =========================================================================
 
 #[test]
-fn e2e_lost_upload_settled_after_30_minutes_with_real_ledger_store() {
-    let data_dir = tempfile::tempdir().unwrap();
-    let export_dir = tempfile::tempdir().unwrap();
-    let db_path = data_dir.path().join("published.sqlite");
-
-    // Start clock at current Unix time so ledger::Store's internal unix_now() aligns,
-    // then advance the extension's clock by 30 minutes + 5 seconds for the second export!
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let clock = Arc::new(AtomicI64::new(now));
-
-    let log = Arc::new(CallLog::default());
-    let smug = FakeSmug::new(log);
-    smug.set_albums(vec![Album {
-        uri: "/api/v2/album/TRIP42".into(),
-        name: "Trip".into(),
-        url: "https://nicky.smugmug.com/Trip".into(),
-    }]);
-
-    let file_path = export_dir.path().join("bridge.jpg");
-    std::fs::write(&file_path, b"exact-jpeg-bytes-of-bridge").unwrap();
-    let expected_md5 = md5_bytes(b"exact-jpeg-bytes-of-bridge");
-
-    // 1st upload arrives on SmugMug, then connection drops (Uncertain).
-    let uploaded_on_server = Arc::new(Mutex::new(None::<(String, RemoteImage)>));
-    let uploaded_c = uploaded_on_server.clone();
-    let md5_for_upload = expected_md5.clone();
-    smug.on_upload(move |_album, _file, _stop| {
-        *uploaded_c.lock().unwrap() = Some((
-            md5_for_upload.clone(),
-            RemoteImage {
-                uri: "/api/v2/image/LOST1".into(),
-                url: Some("https://nicky.smugmug.com/Trip/i-LOST1".into()),
-            },
-        ));
-        Err(SmugError::Uncertain(
-            "connection dropped before reply".into(),
-        ))
-    });
-
-    // find() returns the image that silently arrived on SmugMug.
-    let uploaded_find = uploaded_on_server.clone();
-    smug.on_find(move |_album, md5, _stop| {
-        let guard = uploaded_find.lock().unwrap();
-        match guard.as_ref() {
-            Some((stored_md5, img)) if stored_md5 == md5 => Ok(vec![FoundImage {
-                image: img.clone(),
-                md5: stored_md5.clone(),
-                processing: false,
-            }]),
-            _ => Ok(vec![]),
-        }
-    });
-
-    // save_original() returns the original matching the uploaded file's MD5.
-    let md5_for_backup = expected_md5.clone();
-    smug.on_backup(move |_image, folder, _stop| {
-        std::fs::create_dir_all(folder).unwrap();
-        let p = folder.join("LOST1.jpg");
-        std::fs::write(&p, b"exact-jpeg-bytes-of-bridge").unwrap();
-        Ok(Saved {
-            path: p,
-            md5: md5_for_backup.clone(),
-        })
-    });
-
-    let smug_c = smug.clone();
-    let clock_c = clock.clone();
-    let ext = extension_with_hooks(
-        Arc::new(move |_, _| Ok(smug_c.clone() as Arc<dyn SmugMug>)),
-        Arc::new(|dir| Ok(Arc::new(ledger::Store::open(dir.join("published.sqlite"))?))),
-        FakeSignIn::new(Some("nicky")),
-        Arc::new(|_| Ok(())),
-        Arc::new(move || clock_c.load(Ordering::SeqCst)),
-    );
-
-    let host = MockHost::start_with_options(ext, ServeOptions { api: 6 }, |_, _| Ok(Value::Null));
-    let mut hello = MockHost::hello_params();
-    hello.data_dir = data_dir.path().to_path_buf();
-    hello.settings = default_settings().as_object().unwrap().clone();
-    host.hello_with(hello).unwrap();
-
-    // Export #1: upload loses its answer -> fails as unconfirmed, stays unsettled in real Store.
-    host.request(begin_req(
-        "1",
-        export_dir.path(),
-        1,
-        json!({"action": "Add to gallery", "gallery": "Trip"}),
-    ))
-    .unwrap();
-    host.request(file_req("1", 0, &file_path, Some("uuid-bridge")))
-        .unwrap();
-    let ended1: ExportEnded =
-        serde_json::from_value(host.request(end_req("1", 1, false)).unwrap()).unwrap();
-    assert_eq!(ended1.files[0].result, Sent::Failed);
-    assert_eq!(smug.upload_calls.load(Ordering::SeqCst), 1);
-
-    let store = ledger::Store::open(&db_path).unwrap();
-    assert_eq!(store.unsettled().unwrap().len(), 1);
-    assert!(store.copies_of("uuid-bridge").unwrap().is_empty());
-    drop(store);
-
-    // Advance clock past 30 minutes and export the same photo again!
-    clock.store(now + WAIT_SECS + 5, Ordering::SeqCst);
-    host.request(begin_req(
-        "2",
-        export_dir.path(),
-        1,
-        json!({"action": "Add to gallery", "gallery": "Trip"}),
-    ))
-    .unwrap();
-    host.request(file_req("2", 0, &file_path, Some("uuid-bridge")))
-        .unwrap();
-    let ended2: ExportEnded =
-        serde_json::from_value(host.request(end_req("2", 1, false)).unwrap()).unwrap();
-
-    assert_eq!(ended2.files.len(), 1);
-    assert_eq!(ended2.files[0].result, Sent::Sent);
-    assert_eq!(
-        ended2.files[0].message.as_deref(),
-        Some("already up to date")
-    );
-    assert_eq!(
-        smug.upload_calls.load(Ordering::SeqCst),
-        1,
-        "must only upload once in total"
-    );
-    assert_eq!(smug.replace_calls.load(Ordering::SeqCst), 0);
-
-    let store = ledger::Store::open(&db_path).unwrap();
-    assert!(store.unsettled().unwrap().is_empty());
-    let copies = store.copies_of("uuid-bridge").unwrap();
-    assert_eq!(copies.len(), 1);
-    assert_eq!(copies[0].image, "/api/v2/image/LOST1");
-    assert_eq!(copies[0].album, "/api/v2/album/TRIP42");
-    drop(store);
-
-    host.finish().unwrap();
-}
-
-// =========================================================================
-// Round 2 Review Fixes: Failing-First Tests for Points 1, 2, 3, 4, 5, 6, 10, 12
-// =========================================================================
-
-#[test]
-fn r2_point1_os_file_lock_blocks_other_process_and_panel_check_now_locks_and_rereads_uploads() {
+fn r2_point1_other_process_and_sends_in_flight_hold_up_the_panel() {
     let h = Harness::new();
     h.smug.set_albums(vec![Album {
         uri: "/api/v2/album/A".into(),
@@ -2467,18 +2048,13 @@ fn r2_point1_os_file_lock_blocks_other_process_and_panel_check_now_locks_and_rer
         "expected clear lock-held message: {msg}"
     );
 
-    // Panel Check now must also fail clearly while another process holds the lock!
-    h.ledger.add_unsettled(Sending {
-        id: 50,
-        photo_uuid: "u-50".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/A".into(),
-        },
-        file_md5: md5_bytes(b"x"),
-        started: h.clock.load(Ordering::SeqCst),
-    });
+    // A look in the panel must also fail clearly while another process holds the lock!
+    let id = h
+        .ledger
+        .pending_upload("u-50", "/api/v2/album/A", "x.jpg", &md5_bytes(b"x"))
+        .id;
     h.host.open_panel(PANEL_ID).unwrap();
-    h.host.click(PANEL_ID, "check-unconfirmed").unwrap();
+    h.host.click(PANEL_ID, &format!("look-send-{id}")).unwrap();
     let rec = h.host.wait_for(|r| count_panel_updates(r) >= 1);
     let updated = latest_panel_update(&rec).unwrap();
     let mut texts = Vec::new();
@@ -2486,8 +2062,9 @@ fn r2_point1_os_file_lock_blocks_other_process_and_panel_check_now_locks_and_rer
     let joined = texts.join("\n").to_ascii_lowercase();
     assert!(
         joined.contains("another") || joined.contains("in use") || joined.contains("lock"),
-        "panel Check now must report lock held: {joined}"
+        "a look must report lock held: {joined}"
     );
+    assert!(find_control(&updated, &format!("abandon-send-{id}")).is_none());
     // And must NOT have called smug.find while another process held the lock.
     assert!(h.log.snapshot().iter().all(|e| !e.starts_with("smug.find")));
 
@@ -2513,285 +2090,87 @@ fn r2_point1_os_file_lock_blocks_other_process_and_panel_check_now_locks_and_rer
     drop(other_proc);
     h.host.finish().unwrap();
 
-    // Panel Check now must take the PhotoAlbum keyed lock for uploads AND re-read after
-    // getting it, skipping settlement if the upload was already settled while waiting.
+    // A look at a send that is still going out waits for its reply, then finds it
+    // settled and changes nothing.
     let h2 = Harness::new();
-    let md5 = md5_bytes(b"race.jpg");
-    h2.smug.set_albums(vec![Album {
-        uri: "/api/v2/album/A".into(),
-        name: "Trip".into(),
-        url: "https://nicky.smugmug.com/Trip".into(),
-    }]);
-    h2.ledger.add_unsettled(Sending {
-        id: 77,
-        photo_uuid: "u-race".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/A".into(),
-        },
-        file_md5: md5.clone(),
-        started: h2.clock.load(Ordering::SeqCst),
-    });
-
-    // Pause delivery inside settle's find() while holding LockKey::PhotoAlbum("u-race", "/api/v2/album/A").
+    h2.smug.set_albums(vec![album_at("/api/v2/album/A")]);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let entered_tx = Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
-    let find_calls = Arc::new(AtomicUsize::new(0));
-    let find_calls_c = find_calls.clone();
-    let md5_c = md5.clone();
-    h2.smug.on_find(move |_album, _md5, _stop| {
-        let n = find_calls_c.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _ = release_rx.lock().unwrap().recv();
-        }
-        Ok(vec![FoundImage {
-            image: RemoteImage {
-                uri: "/api/v2/image/SETTLED77".into(),
-                url: None,
-            },
-            md5: md5_c.clone(),
-            processing: false,
-        }])
+    h2.smug.on_upload(move |_, _, _| {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+        Ok(RemoteImage {
+            uri: "/api/v2/image/SENT".into(),
+            url: None,
+        })
     });
-
-    h2.host.open_panel(PANEL_ID).unwrap();
     h2.begin(1, json!({"action": "Add to gallery", "gallery": "Trip"}))
         .unwrap();
     h2.file(0, "race.jpg", Some("u-race")).unwrap();
-    entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("delivery entered find() under PhotoAlbum lock");
-
-    // Trigger panel Check now while delivery holds LockKey::PhotoAlbum for send 77.
-    h2.host.click(PANEL_ID, "check-unconfirmed").unwrap();
-    // Give panel thread time to block on LockKey::PhotoAlbum; find_calls must stay 1.
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = h2.ledger.unsettled_list()[0].id;
+    h2.host.open_panel(PANEL_ID).unwrap();
+    h2.host.click(PANEL_ID, &format!("look-send-{id}")).unwrap();
     std::thread::sleep(Duration::from_millis(60));
-    assert_eq!(
-        find_calls.load(Ordering::SeqCst),
-        1,
-        "panel Check now must wait on PhotoAlbum keyed lock instead of racing delivery"
-    );
-
-    // Release delivery so it finishes send 77, then panel acquires lock, re-reads, and skips!
-    let _ = release_tx.send(());
-    let ended = h2.end(1, false).unwrap();
-    assert_eq!(ended.files[0].result, Sent::Sent);
-    let _ = h2.host.wait_for(|r| count_panel_updates(r) >= 1);
-    assert_eq!(
-        find_calls.load(Ordering::SeqCst),
-        1,
-        "panel Check now must re-read after acquiring lock and skip already-settled upload"
+    release_tx.send(()).unwrap();
+    assert_eq!(h2.end(1, false).unwrap().files[0].result, Sent::Sent);
+    let rec = h2.host.wait_for(|r| count_panel_updates(r) >= 1);
+    let updated = latest_panel_update(&rec).unwrap();
+    assert!(!has_section(&updated, "Unconfirmed sends"));
+    assert!(
+        h2.log
+            .snapshot()
+            .iter()
+            .all(|e| !e.starts_with("smug.find"))
     );
     h2.host.finish().unwrap();
 }
 
 #[test]
-fn r2_point2_never_auto_abandons_upload_lists_gallery_once_blocks_unrecorded_dup_and_ignores_processing_or_owned()
- {
-    let t0 = 1_700_000_000i64;
-    let stop = AtomicBool::new(false);
-    let log = Arc::new(CallLog::default());
-    let clock = Arc::new(AtomicI64::new(t0 + WAIT_SECS * 100));
-    let smug = FakeSmug::new(log.clone());
-    let ledger = FakeLedger::new(log, clock);
-
-    let u1 = Sending {
-        id: 1,
-        photo_uuid: "u1".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/A1".into(),
-        },
-        file_md5: md5_bytes(b"hello"),
-        started: t0,
-    };
-    ledger.add_unsettled(u1.clone());
-
-    // 1. Empty find even 50 hours later -> NEVER abandon automatically!
-    smug.on_find(|_, _, _| Ok(vec![]));
-    let out = settle_one(
-        &u1,
-        &*smug,
-        &*ledger,
-        t0 + WAIT_SECS * 100,
-        Some("Japan"),
-        &stop,
-    );
-    assert!(
-        !matches!(out, SettleOutcome::Abandoned),
-        "must never abandon upload automatically: {out:?}"
-    );
-    assert_eq!(ledger.unsettled_list().len(), 1);
-    assert!(ledger.abandoned_ids.lock().unwrap().is_empty());
-
-    // 2. Match that is still processing -> proves nothing, stays unsettled!
-    let md5_h = md5_bytes(b"hello");
-    let md5_c = md5_h.clone();
-    smug.on_find(move |_, _, _| {
-        Ok(vec![FoundImage {
-            image: RemoteImage {
-                uri: "/api/v2/image/PROC1".into(),
-                url: None,
-            },
-            md5: md5_c.clone(),
-            processing: true,
-        }])
-    });
-    let out = settle_one(
-        &u1,
-        &*smug,
-        &*ledger,
-        t0 + WAIT_SECS * 100,
-        Some("Japan"),
-        &stop,
-    );
-    assert!(
-        !matches!(out, SettleOutcome::Finished | SettleOutcome::Abandoned),
-        "processing match proves nothing: {out:?}"
-    );
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    // 3. Match whose URI is already recorded for another photo -> proves nothing, stays unsettled!
-    ledger.add_copy(PublishedCopy {
-        photo_uuid: "other-photo".into(),
-        album: "/api/v2/album/A1".into(),
-        image: "/api/v2/image/OWNED".into(),
-        url: None,
-    });
-    let md5_c = md5_h.clone();
-    smug.on_find(move |_, _, _| {
-        Ok(vec![FoundImage {
-            image: RemoteImage {
-                uri: "/api/v2/image/OWNED".into(),
-                url: None,
-            },
-            md5: md5_c.clone(),
-            processing: false,
-        }])
-    });
-    let out = settle_one(
-        &u1,
-        &*smug,
-        &*ledger,
-        t0 + WAIT_SECS * 100,
-        Some("Japan"),
-        &stop,
-    );
-    assert!(
-        !matches!(out, SettleOutcome::Finished | SettleOutcome::Abandoned),
-        "image owned by another photo proves nothing: {out:?}"
-    );
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    // 4. Pre-upload check lists gallery ONCE per delivery, blocks unrecorded MD5 duplicate,
-    // and keeps the list current with this delivery's own uploads.
+fn r2_point2_lists_the_gallery_once_and_refuses_bytes_already_there() {
     let h = Harness::new();
-    h.smug.set_albums(vec![Album {
-        uri: "/api/v2/album/A".into(),
-        name: "Trip".into(),
-        url: "https://nicky.smugmug.com/Trip".into(),
-    }]);
-    let pre_existing_md5 = md5_bytes(b"already-there.jpg");
-    h.smug.on_album_images(move |_, _| {
+    h.smug.set_albums(vec![album_at("/api/v2/album/A")]);
+    h.smug.on_album_images(|_, _| {
         Ok(vec![FoundImage {
             image: RemoteImage {
                 uri: "/api/v2/image/UNREC1".into(),
                 url: Some("https://nicky.smugmug.com/Trip/i-UNREC1".into()),
             },
-            md5: pre_existing_md5.clone(),
+            md5: md5_bytes(b"already-there.jpg"),
             processing: false,
         }])
     });
 
-    h.begin(3, json!({"action": "Add to gallery", "gallery": "Trip"}))
+    h.begin(4, json!({"action": "Add to gallery", "gallery": "Trip"}))
         .unwrap();
     h.file(0, "already-there.jpg", Some("u-dup")).unwrap();
     h.file(1, "fresh1.jpg", Some("u-f1")).unwrap();
     h.file(2, "fresh2.jpg", Some("u-f2")).unwrap();
-    let ended = h.end(3, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.ledger.copies_of("u-f1").unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A virtual copy of a photo this delivery just uploaded.
+    let twin = h.export_dir.path().join("fresh1-copy.jpg");
+    std::fs::write(&twin, b"fresh1.jpg").unwrap();
+    h.host
+        .request(file_req("1", 3, &twin, Some("u-f1-copy")))
+        .unwrap();
+    let ended = h.end(4, false).unwrap();
 
-    assert_eq!(
-        h.smug.album_images_calls.load(Ordering::SeqCst),
-        1,
-        "must list gallery once per delivery, not per file"
-    );
+    assert_eq!(h.smug.album_images_calls.load(Ordering::SeqCst), 1);
     assert_eq!(h.smug.upload_calls.load(Ordering::SeqCst), 2);
-    let f0 = ended.files.iter().find(|f| f.index == 0).unwrap();
-    assert_eq!(f0.result, Sent::Failed);
-    let msg = f0.message.as_deref().unwrap().to_ascii_lowercase();
-    assert!(
-        msg.contains("already") && msg.contains("trip"),
-        "expected unrecorded duplicate message naming gallery: {msg}"
-    );
+    for (index, owner) in [(0, "not recorded for any photo"), (3, "another photo")] {
+        let file = ended.files.iter().find(|f| f.index == index).unwrap();
+        assert_eq!(file.result, Sent::Failed);
+        let msg = file.message.as_deref().unwrap();
+        assert!(msg.contains("already in the gallery"), "{msg}");
+        assert!(msg.contains(owner) && msg.contains("Trip"), "{msg}");
+    }
+    assert!(h.ledger.unsettled_list().is_empty());
     h.host.finish().unwrap();
-
-    // 5. Delivery's gallery cache stays current with THIS delivery's own uploads:
-    // if upload 1 succeeds but finish_upload fails (and even if its send were later cleared),
-    // a second photo in the same delivery with identical bytes sees the unrecorded image
-    // in the cache without calling album_images() a second time.
-    let h_cache = Harness::new();
-    h_cache.smug.set_albums(vec![Album {
-        uri: "/api/v2/album/A".into(),
-        name: "Trip".into(),
-        url: "https://nicky.smugmug.com/Trip".into(),
-    }]);
-    let same_bytes_1 = h_cache.export_dir.path().join("dup_a.jpg");
-    let same_bytes_2 = h_cache.export_dir.path().join("dup_b.jpg");
-    std::fs::write(&same_bytes_1, b"identical-photo-bytes").unwrap();
-    std::fs::write(&same_bytes_2, b"identical-photo-bytes").unwrap();
-    *h_cache.ledger.finish_upload_err.lock().unwrap() = Some("sqlite busy".into());
-
-    h_cache
-        .begin(2, json!({"action": "Add to gallery", "gallery": "Trip"}))
-        .unwrap();
-    h_cache
-        .host
-        .request(file_req("1", 0, &same_bytes_1, Some("u-dup1")))
-        .unwrap();
-    // Wait until first upload completes and fails finish_upload (and records in gallery cache),
-    // then clear its unsettled row so ONLY the updated gallery cache can block the second photo!
-    let start = Instant::now();
-    while h_cache.ledger.unsettled_list().is_empty() && start.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    while h_cache.ledger.finish_upload_attempts.load(Ordering::SeqCst) < 4
-        && start.elapsed() < Duration::from_secs(5)
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    for s in h_cache.ledger.unsettled_list() {
-        h_cache.ledger.abandon(s.id).unwrap();
-    }
-    h_cache
-        .host
-        .request(file_req("1", 1, &same_bytes_2, Some("u-dup2")))
-        .unwrap();
-    let ended = h_cache.end(2, false).unwrap();
-    assert_eq!(
-        h_cache.smug.album_images_calls.load(Ordering::SeqCst),
-        1,
-        "gallery cache must not re-list the gallery"
-    );
-    assert_eq!(
-        h_cache.smug.upload_calls.load(Ordering::SeqCst),
-        1,
-        "second photo with same bytes must be blocked by updated gallery cache"
-    );
-    let f1 = ended.files.iter().find(|f| f.index == 1).unwrap();
-    assert_eq!(f1.result, Sent::Failed);
-    assert!(
-        f1.message
-            .as_deref()
-            .unwrap()
-            .to_ascii_lowercase()
-            .contains("already"),
-        "{:?}",
-        f1.message
-    );
-    h_cache.host.finish().unwrap();
 }
 
 #[test]
@@ -2812,7 +2191,7 @@ fn r2_point3_retries_finish_upload_briefly_and_never_abandons_accepted_upload() 
 
     assert_eq!(ended.files[0].result, Sent::Sent);
     assert_eq!(h.ledger.finish_upload_attempts.load(Ordering::SeqCst), 3);
-    assert_eq!(h.ledger.all_copies().len(), 1);
+    assert_eq!(h.ledger.copies_of("u1").unwrap().len(), 1);
     assert!(h.ledger.unsettled_list().is_empty());
     h.host.finish().unwrap();
 
@@ -2841,101 +2220,60 @@ fn r2_point3_retries_finish_upload_briefly_and_never_abandons_accepted_upload() 
 }
 
 #[test]
-fn r2_point4_panel_lists_unconfirmed_sends_and_explicit_button_abandons_only_that_send() {
+fn r2_point4_panel_lists_unconfirmed_sends_up_to_a_cap() {
     let h = Harness::new();
-    let t0 = h.clock.load(Ordering::SeqCst);
-    h.ledger.add_unsettled(Sending {
-        id: 101,
-        photo_uuid: "uuid-first".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/ALB1".into(),
-        },
-        file_md5: md5_bytes(b"first"),
-        started: t0,
+    h.ledger.add_copy(PublishedCopy {
+        photo_uuid: "u0".into(),
+        album: "/api/v2/album/ALB0".into(),
+        image: "/api/v2/image/IMG0".into(),
+        url: Some("https://nicky.smugmug.com/i-IMG0".into()),
     });
-    h.ledger.add_unsettled(Sending {
-        id: 202,
-        photo_uuid: "uuid-second".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/IMG2".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/originals/sunset.jpg"),
-                md5: md5_bytes(b"old"),
-            },
-        },
-        file_md5: md5_bytes(b"second"),
-        started: t0 + 60,
-    });
-
+    let mut sends =
+        vec![
+            h.ledger
+                .pending_replacement("u0", "/api/v2/image/IMG0", b"old", "newmd5"),
+        ];
+    for n in 1..12 {
+        let (uuid, name) = (format!("u{n}"), format!("photo{n}.jpg"));
+        let md5 = md5_bytes(name.as_bytes());
+        sends.push(
+            h.ledger
+                .pending_upload(&uuid, "/api/v2/album/ALB1", &name, &md5),
+        );
+    }
     let controls = h.host.open_panel(PANEL_ID).unwrap();
     validate_controls(&controls).unwrap();
-    assert!(has_section(&controls, "Unconfirmed sends"));
-
-    // Must list each send with a per-send "Not in the gallery, allow sending again" button!
-    let btn1 =
-        find_control(&controls, "abandon-send-101").expect("must have abandon button for send 101");
-    let btn2 =
-        find_control(&controls, "abandon-send-202").expect("must have abandon button for send 202");
-    assert_eq!(
-        btn1.kind,
-        ControlKind::Button {
-            title: "Not in the gallery, allow sending again".into()
-        }
-    );
-    assert_eq!(
-        btn2.kind,
-        ControlKind::Button {
-            title: "Not in the gallery, allow sending again".into()
-        }
-    );
-    let mut texts = Vec::new();
-    collect_texts(&controls, &mut texts);
-    let joined = texts.join("\n");
-    assert!(joined.contains("/api/v2/album/ALB1"), "{joined}");
-    assert!(joined.contains("sunset.jpg"), "{joined}");
-    assert!(joined.contains(&format_hhmm(t0)), "{joined}");
-
-    // Click abandon on 101 only -> 101 is abandoned, 202 remains!
-    h.host.click(PANEL_ID, "abandon-send-101").unwrap();
-    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 1);
-    let updated = latest_panel_update(&rec).unwrap();
-    validate_controls(&updated).unwrap();
-    assert!(find_control(&updated, "abandon-send-101").is_none());
-    assert!(find_control(&updated, "abandon-send-202").is_some());
-    assert_eq!(*h.ledger.abandoned_ids.lock().unwrap(), vec![101]);
-    assert_eq!(h.ledger.unsettled_list().len(), 1);
-    assert_eq!(h.ledger.unsettled_list()[0].id, 202);
-    h.host.finish().unwrap();
-
-    // Capped list: >10 unsettled sends shows 10 buttons + "…and 2 more".
-    let h_cap = Harness::new();
-    for id in 1..=12i64 {
-        h_cap.ledger.add_unsettled(Sending {
-            id,
-            photo_uuid: format!("u-{id}"),
-            what: SendKind::Upload {
-                album: "/api/v2/album/ALB1".into(),
-            },
-            file_md5: md5_bytes(format!("b{id}").as_bytes()),
-            started: t0 + id,
-        });
+    for (n, sending) in sends.iter().enumerate() {
+        let look = find_control(&controls, &format!("look-send-{}", sending.id));
+        assert_eq!(look.is_some(), n < 10, "{n}");
+        // Nothing can be decided without a look.
+        let abandon = format!("abandon-send-{}", sending.id);
+        assert!(find_control(&controls, &abandon).is_none());
+        h.host.click(PANEL_ID, &abandon).unwrap();
     }
-    let controls = h_cap.host.open_panel(PANEL_ID).unwrap();
-    validate_controls(&controls).unwrap();
-    assert!(find_control(&controls, "abandon-send-10").is_some());
-    assert!(find_control(&controls, "abandon-send-11").is_none());
     let mut texts = Vec::new();
     collect_texts(&controls, &mut texts);
     let joined = texts.join("\n");
-    assert!(joined.contains("12 unconfirmed sends"), "{joined}");
-    assert!(joined.contains("and 2 more"), "{joined}");
-    h_cap.host.finish().unwrap();
+    for shown in [
+        "12 unconfirmed sends",
+        "and 2 more",
+        "/api/v2/album/ALB0",
+        "edit.jpg",
+        "https://nicky.smugmug.com/i-IMG0",
+        "Trip",
+        "photo1.jpg",
+        "https://nicky.smugmug.com/Trip",
+        &format_time(sends[1].started),
+    ] {
+        assert!(joined.contains(shown), "{shown} is not in {joined}");
+    }
+    assert_eq!(h.ledger.unsettled_list().len(), 12);
+    h.host.finish().unwrap();
 }
 
 #[test]
-fn r2_point5_replace_checks_held_before_sending_and_only_auto_abandons_matching_backup_md5_after_30_min()
- {
-    // 1. Right before replace(), held() shows SmugMug changed since backup -> abandon claim, DO NOT replace!
+fn r2_point5_replace_checks_held_before_sending() {
+    // Right before replace(), held() shows SmugMug changed since backup -> abandon claim, DO NOT replace!
     let h = Harness::new();
     h.ledger.add_copy(PublishedCopy {
         photo_uuid: "u1".into(),
@@ -2943,14 +2281,12 @@ fn r2_point5_replace_checks_held_before_sending_and_only_auto_abandons_matching_
         image: "/api/v2/image/IMG1".into(),
         url: None,
     });
-    let backup_md5 = md5_bytes(b"original-on-smugmug");
     h.smug.on_held(move |_, _| {
         Ok(Held {
             md5: md5_bytes(b"changed-externally-on-smugmug"),
             processing: false,
         })
     });
-    let _ = backup_md5;
 
     h.begin(1, json!({"action": "Update published"})).unwrap();
     h.file(0, "edit.jpg", Some("u1")).unwrap();
@@ -2971,69 +2307,8 @@ fn r2_point5_replace_checks_held_before_sending_and_only_auto_abandons_matching_
         h.ledger.unsettled_list().is_empty(),
         "claim must be abandoned since nothing was sent"
     );
-    assert_eq!(*h.ledger.abandoned_ids.lock().unwrap(), vec![1]);
+    assert_eq!(*h.ledger.abandoned_ids.lock().unwrap(), vec![2]);
     h.host.finish().unwrap();
-
-    // 2. Settling an unsettled replacement:
-    // - NotFound -> STAYS UNSETTLED (no automatic abandon!)
-    // - Different MD5 (neither file_md5 nor backup.md5) after 30 min -> STAYS UNSETTLED!
-    // - backup.md5 (not processing) after 30 min -> ABANDONED automatically!
-    let t0 = 1_700_000_000i64;
-    let stop = AtomicBool::new(false);
-    let log = Arc::new(CallLog::default());
-    let clock = Arc::new(AtomicI64::new(t0 + WAIT_SECS));
-    let smug = FakeSmug::new(log.clone());
-    let ledger = FakeLedger::new(log, clock);
-
-    let s = Sending {
-        id: 1,
-        photo_uuid: "u1".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/I1".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/orig.jpg"),
-                md5: md5_bytes(b"backup-original"),
-            },
-        },
-        file_md5: md5_bytes(b"new-export"),
-        started: t0,
-    };
-    ledger.add_unsettled(s.clone());
-
-    smug.on_held(|_, _| Err(SmugError::NotFound("gone".into())));
-    let out = settle_one(&s, &*smug, &*ledger, t0 + WAIT_SECS + 100, None, &stop);
-    assert!(
-        !matches!(out, SettleOutcome::Abandoned),
-        "NotFound must stay unsettled for the person to resolve: {out:?}"
-    );
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    smug.on_held(|_, _| {
-        Ok(Held {
-            md5: md5_bytes(b"third-unrelated-version"),
-            processing: false,
-        })
-    });
-    let out = settle_one(&s, &*smug, &*ledger, t0 + WAIT_SECS + 100, None, &stop);
-    assert!(
-        !matches!(out, SettleOutcome::Abandoned),
-        "unrelated MD5 must stay unsettled for the person to resolve: {out:?}"
-    );
-    assert_eq!(ledger.unsettled_list().len(), 1);
-
-    let orig_md5 = md5_bytes(b"backup-original");
-    smug.on_held(move |_, _| {
-        Ok(Held {
-            md5: orig_md5.clone(),
-            processing: false,
-        })
-    });
-    let out = settle_one(&s, &*smug, &*ledger, t0 + WAIT_SECS, None, &stop);
-    assert!(
-        matches!(out, SettleOutcome::Abandoned),
-        "matching backup MD5 + not processing + >=30 min should auto-abandon: {out:?}"
-    );
-    assert!(ledger.unsettled_list().is_empty());
 }
 
 #[test]
@@ -3045,15 +2320,8 @@ fn r2_point6_cross_uuid_unsettled_upload_blocks_new_upload_with_clear_message() 
         url: "https://nicky.smugmug.com/Trip".into(),
     }]);
     let same_md5 = md5_bytes(b"same-photo.jpg");
-    h.ledger.add_unsettled(Sending {
-        id: 77,
-        photo_uuid: "uuid-old".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/A".into(),
-        },
-        file_md5: same_md5,
-        started: h.clock.load(Ordering::SeqCst),
-    });
+    h.ledger
+        .pending_upload("uuid-old", "/api/v2/album/A", "first.jpg", &same_md5);
 
     h.begin(1, json!({"action": "Add to gallery", "gallery": "Trip"}))
         .unwrap();
@@ -3068,7 +2336,7 @@ fn r2_point6_cross_uuid_unsettled_upload_blocks_new_upload_with_clear_message() 
         .unwrap()
         .to_ascii_lowercase();
     assert!(
-        msg.contains("unconfirmed") && msg.contains("trip"),
+        msg.starts_with("unconfirmed") && msg.contains("first.jpg for another photo"),
         "expected clear cross-UUID block message: {msg}"
     );
     h.host.finish().unwrap();
@@ -3081,25 +2349,22 @@ fn r2_point10_update_published_is_unconfirmed_when_photo_has_unsettled_upload_in
     h.ledger.add_copy(PublishedCopy {
         photo_uuid: "u-both".into(),
         album: "/api/v2/album/A".into(),
-        image: "/api/v2/image/IMG-A".into(),
+        image: "/api/v2/image/IMGA".into(),
         url: None,
     });
-    h.ledger.add_unsettled(Sending {
-        id: 88,
-        photo_uuid: "u-both".into(),
-        what: SendKind::Upload {
-            album: "/api/v2/album/B".into(),
-        },
-        file_md5: md5_bytes(b"earlier"),
-        started: h.clock.load(Ordering::SeqCst),
-    });
-    h.smug.on_find(|_, _, _| Ok(vec![]));
+    h.ledger.pending_upload(
+        "u-both",
+        "/api/v2/album/B",
+        "earlier.jpg",
+        &md5_bytes(b"earlier"),
+    );
 
     h.begin(1, json!({"action": "Update published"})).unwrap();
     h.file(0, "edit.jpg", Some("u-both")).unwrap();
     let ended = h.end(1, false).unwrap();
 
-    // Even though IMG-A was updated, the unsettled upload in Gallery B makes the file Failed + unconfirmed!
+    // IMGA isn't touched before the upload to Gallery B is settled.
+    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 0);
     assert_eq!(ended.files[0].result, Sent::Failed);
     let msg = ended.files[0]
         .message
@@ -3114,8 +2379,7 @@ fn r2_point10_update_published_is_unconfirmed_when_photo_has_unsettled_upload_in
 }
 
 #[test]
-fn r2_point12_warning_first_recovery_lookup_error_says_unconfirmed_and_unreadable_pending_blocks_import()
- {
+fn r2_point12_warning_comes_first_and_unreadable_pending_blocks_import() {
     // 1. Long URL in finish_upload error cannot push warning off the 256-byte limit!
     let h = Harness::new();
     h.smug.set_albums(vec![Album {
@@ -3142,50 +2406,12 @@ fn r2_point12_warning_first_recovery_lookup_error_says_unconfirmed_and_unreadabl
         .unwrap()
         .to_ascii_lowercase();
     assert!(
-        msg.starts_with("unconfirmed") && msg.contains("failed to record"),
+        msg.starts_with("unconfirmed") && msg.contains("not recorded"),
         "warning must come BEFORE long URL: {msg}"
     );
     h.host.finish().unwrap();
 
-    // 2. Recovery lookup failure (offline) still says the earlier send is unconfirmed!
-    let h2 = Harness::new();
-    h2.ledger.add_copy(PublishedCopy {
-        photo_uuid: "u-off".into(),
-        album: "/api/v2/album/A".into(),
-        image: "/api/v2/image/IMG1".into(),
-        url: None,
-    });
-    h2.ledger.add_unsettled(Sending {
-        id: 12,
-        photo_uuid: "u-off".into(),
-        what: SendKind::Replace {
-            image: "/api/v2/image/IMG1".into(),
-            backup: Saved {
-                path: PathBuf::from("/tmp/orig.jpg"),
-                md5: md5_bytes(b"orig"),
-            },
-        },
-        file_md5: md5_bytes(b"new"),
-        started: h2.clock.load(Ordering::SeqCst),
-    });
-    h2.smug
-        .on_held(|_, _| Err(SmugError::Unreachable("offline".into())));
-
-    h2.begin(1, json!({"action": "Update published"})).unwrap();
-    h2.file(0, "off.jpg", Some("u-off")).unwrap();
-    let ended = h2.end(1, false).unwrap();
-    let msg = ended.files[0]
-        .message
-        .as_deref()
-        .unwrap()
-        .to_ascii_lowercase();
-    assert!(
-        msg.contains("unconfirmed"),
-        "failed recovery lookup must still say earlier send is unconfirmed: {msg}"
-    );
-    h2.host.finish().unwrap();
-
-    // 3. Pending count that can't be read shows as unknown and blocks Import (never treated as 0)!
+    // 2. Pending count that can't be read shows as unknown and blocks Import (never treated as 0)!
     let h3 = Harness::new();
     *h3.ledger.unsettled_err.lock().unwrap() = Some("database is locked".into());
     h3.ledger.on_import(|_, _, _| {

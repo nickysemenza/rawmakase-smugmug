@@ -4,10 +4,46 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use contract::{Claim, Ledger, PublishedCopy, RemoteImage, Saved, SendKind};
+use contract::{Album, Claim, Ledger, LedgerError, PublishedCopy, RemoteImage, Saved, SendKind};
 use ledger::Store;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
+
+/// Claims right after the album was listed.
+trait ClaimNow {
+    fn claim_upload(&self, uuid: &str, album: &str, md5: &str) -> Result<Claim, LedgerError>;
+    fn claim_replacement(
+        &self,
+        uuid: &str,
+        image: &str,
+        backup: &Saved,
+        md5: &str,
+    ) -> Result<Claim, LedgerError>;
+}
+
+impl ClaimNow for Store {
+    fn claim_upload(&self, uuid: &str, album: &str, md5: &str) -> Result<Claim, LedgerError> {
+        self.begin_upload(uuid, &album_at(album), "a.jpg", md5, self.mark()?)
+    }
+
+    fn claim_replacement(
+        &self,
+        uuid: &str,
+        image: &str,
+        backup: &Saved,
+        md5: &str,
+    ) -> Result<Claim, LedgerError> {
+        self.begin_replacement(uuid, image, None, backup, "a.jpg", md5)
+    }
+}
+
+fn album_at(uri: &str) -> Album {
+    Album {
+        uri: uri.into(),
+        name: "Trip".into(),
+        url: "https://example.com/Trip".into(),
+    }
+}
 
 struct LrPhoto {
     id: i64,
@@ -222,7 +258,7 @@ fn dir_snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 fn record_via_upload(store: &Store, photo_uuid: &str, album: &str, image: &str, url: Option<&str>) {
     let Claim::Go(sending) = store
-        .begin_upload(photo_uuid, album, "0123456789abcdef0123456789abcdef")
+        .claim_upload(photo_uuid, album, "0123456789abcdef0123456789abcdef")
         .unwrap()
     else {
         panic!("expected Claim::Go for {photo_uuid} in {album}");
@@ -380,7 +416,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
 
     // Begin upload -> Go; second upload for same photo+album -> Unsettled(first).
     let first = match store
-        .begin_upload(
+        .claim_upload(
             "u1",
             "/api/v2/album/ALB1",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -390,16 +426,15 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         Claim::Go(s) => s,
         other => panic!("expected Go, got {other:?}"),
     };
-    assert_eq!(
-        first.what,
-        SendKind::Upload {
-            album: "/api/v2/album/ALB1".into()
-        }
-    );
+    assert_eq!(first.what, SendKind::Upload);
+    assert_eq!(first.album, "/api/v2/album/ALB1");
+    assert_eq!(first.gallery.as_deref(), Some("Trip"));
+    assert_eq!(first.link.as_deref(), Some("https://example.com/Trip"));
+    assert_eq!(first.file_name, "a.jpg");
     assert!(first.started > 0);
     assert_eq!(
         store
-            .begin_upload(
+            .claim_upload(
                 "u1",
                 "/api/v2/album/ALB1",
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -409,22 +444,11 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     );
     assert_eq!(store.unsettled().unwrap(), vec![first.clone()]);
 
-    // Upload for same photo in a different album succeeds; unsettled is oldest-first.
-    let second = match store
-        .begin_upload(
-            "u1",
-            "/api/v2/album/ALB2",
-            "cccccccccccccccccccccccccccccccc",
-        )
-        .unwrap()
-    {
-        Claim::Go(s) => s,
-        other => panic!("expected Go, got {other:?}"),
-    };
-    assert_eq!(
-        store.unsettled().unwrap(),
-        vec![first.clone(), second.clone()]
-    );
+    // One pending send per photo, whatever the album.
+    let elsewhere = store
+        .claim_upload("u1", "/api/v2/album/ALB2", "cccc")
+        .unwrap();
+    assert_eq!(elsewhere, Claim::Unsettled(first.clone()));
 
     // Finish first upload with serial suffix -> canonicalized, settled, copy recorded.
     store
@@ -465,7 +489,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     // Uploading again to the same photo+album now returns Changed.
     assert_eq!(
         store
-            .begin_upload(
+            .claim_upload(
                 "u1",
                 "/api/v2/album/ALB1",
                 "dddddddddddddddddddddddddddddddd"
@@ -473,6 +497,20 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
             .unwrap(),
         Claim::Changed
     );
+
+    // Once it is settled, the photo may go to another album.
+    let second = match store
+        .claim_upload(
+            "u1",
+            "/api/v2/album/ALB2",
+            "cccccccccccccccccccccccccccccccc",
+        )
+        .unwrap()
+    {
+        Claim::Go(s) => s,
+        other => panic!("expected Go, got {other:?}"),
+    };
+    assert_eq!(store.unsettled().unwrap(), vec![second.clone()]);
 
     // finish_upload with an image already recorded for a different album fails and leaves send unsettled.
     assert!(
@@ -492,7 +530,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     store.abandon(second.id).unwrap();
     assert!(store.unsettled().unwrap().is_empty());
     let retry = match store
-        .begin_upload(
+        .claim_upload(
             "u1",
             "/api/v2/album/ALB2",
             "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
@@ -511,7 +549,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     };
     assert_eq!(
         store
-            .begin_replacement(
+            .claim_replacement(
                 "u-wrong",
                 "/api/v2/image/IMG1",
                 &backup,
@@ -522,7 +560,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     );
     assert_eq!(
         store
-            .begin_replacement(
+            .claim_replacement(
                 "u1",
                 "/api/v2/image/MISSING",
                 &backup,
@@ -534,7 +572,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
 
     // Valid replacement (with serial suffix) -> Go; overlapping replace or upload -> Unsettled.
     let rep = match store
-        .begin_replacement(
+        .claim_replacement(
             "u1",
             "/api/v2/image/IMG1-3",
             &backup,
@@ -555,7 +593,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     // Same image (even for another photo) -> Unsettled.
     assert_eq!(
         store
-            .begin_replacement(
+            .claim_replacement(
                 "u-other",
                 "/api/v2/image/IMG1",
                 &backup,
@@ -567,7 +605,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     // Same photo+album upload while replacement is unsettled -> Unsettled.
     assert_eq!(
         store
-            .begin_upload(
+            .claim_upload(
                 "u1",
                 "/api/v2/album/ALB1",
                 "44444444444444444444444444444444"
@@ -597,7 +635,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
 
     // Verify partial unique indexes reject duplicate unsettled rows at SQL level.
     let u_send = match store
-        .begin_upload(
+        .claim_upload(
             "u2",
             "/api/v2/album/ALB9",
             "55555555555555555555555555555555",
@@ -607,19 +645,22 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         Claim::Go(s) => s,
         other => panic!("expected Go, got {other:?}"),
     };
-    let dup_photo_album = raw.execute(
-        "INSERT INTO sends (photo_uuid, kind, album, image, file_md5, started, state)
-         VALUES ('u2', 'upload', '/api/v2/album/ALB9', NULL, 'abc', 1, 'unsettled')",
+    let dup_photo = raw.execute(
+        "INSERT INTO sends (photo_uuid, kind, album, file_name, file_md5, started)
+         VALUES ('u2', 'upload', '/api/v2/album/ALB8', 'a.jpg', 'abc', 1)",
         [],
     );
     assert!(
-        dup_photo_album.is_err(),
-        "partial unique index must reject duplicate unsettled (photo_uuid, album)"
+        dup_photo
+            .unwrap_err()
+            .to_string()
+            .contains("UNIQUE constraint"),
+        "partial unique index must reject a photo's second unsettled send"
     );
     store.abandon(u_send.id).unwrap();
 
     let r_send = match store
-        .begin_replacement(
+        .claim_replacement(
             "u1",
             "/api/v2/image/IMG1",
             &backup,
@@ -631,12 +672,15 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         other => panic!("expected Go, got {other:?}"),
     };
     let dup_image = raw.execute(
-        "INSERT INTO sends (photo_uuid, kind, album, image, file_md5, started, state)
-         VALUES ('u99', 'replace', '/api/v2/album/OTHER', '/api/v2/image/IMG1', 'abc', 1, 'unsettled')",
+        "INSERT INTO sends (photo_uuid, kind, album, image, file_name, file_md5, started)
+         VALUES ('u99', 'replace', '/api/v2/album/OTHER', '/api/v2/image/IMG1', 'a.jpg', 'abc', 1)",
         [],
     );
     assert!(
-        dup_image.is_err(),
+        dup_image
+            .unwrap_err()
+            .to_string()
+            .contains("UNIQUE constraint"),
         "partial unique index must reject duplicate unsettled image"
     );
     store.finish_replacement(r_send.id).unwrap();
@@ -658,7 +702,7 @@ fn sends_are_atomic_across_concurrent_handles() {
         };
         handles.push(thread::spawn(move || {
             store
-                .begin_upload("shared-photo", "/api/v2/album/ALB1", &format!("{i:032x}"))
+                .claim_upload("shared-photo", "/api/v2/album/ALB1", &format!("{i:032x}"))
                 .unwrap()
         }));
     }
@@ -690,13 +734,13 @@ fn malformed_image_and_album_uris_are_refused() {
         "/api/v2/image/ALB1",
     ] {
         assert!(
-            store.begin_upload("u1", bad_album, "abcd").is_err(),
+            store.claim_upload("u1", bad_album, "abcd").is_err(),
             "expected malformed album {bad_album:?} to be refused"
         );
     }
 
     let send = match store
-        .begin_upload("u1", "/api/v2/album/ALB1", "abcd")
+        .claim_upload("u1", "/api/v2/album/ALB1", "abcd")
         .unwrap()
     {
         Claim::Go(s) => s,
@@ -732,7 +776,7 @@ fn malformed_image_and_album_uris_are_refused() {
         };
         assert!(
             store
-                .begin_replacement("u1", bad_image, &backup, "abcd")
+                .claim_replacement("u1", bad_image, &backup, "abcd")
                 .is_err(),
             "expected malformed image {bad_image:?} to be refused in begin_replacement"
         );
@@ -1260,7 +1304,7 @@ fn import_requires_matching_plan_and_no_unsettled_sends() {
 
     // Unsettled send refuses even with the exact right plan!
     let send = match store
-        .begin_upload("some-other-photo", "/api/v2/album/ALB9", "abcd")
+        .claim_upload("some-other-photo", "/api/v2/album/ALB9", "abcd")
         .unwrap()
     {
         Claim::Go(s) => s,
@@ -1720,7 +1764,7 @@ fn point6_begin_upload_blocks_same_album_and_md5_under_another_photo_uuid() {
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
 
     let Claim::Go(first) = store
-        .begin_upload(
+        .claim_upload(
             "uuid-old",
             "/api/v2/album/ALB1",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1732,7 +1776,7 @@ fn point6_begin_upload_blocks_same_album_and_md5_under_another_photo_uuid() {
 
     // Another photo UUID uploading the same file MD5 to the same gallery MUST be blocked!
     let second = store
-        .begin_upload(
+        .claim_upload(
             "uuid-new",
             "/api/v2/album/ALB1",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1747,7 +1791,7 @@ fn point6_begin_upload_blocks_same_album_and_md5_under_another_photo_uuid() {
     // Different album with same MD5 is allowed.
     assert!(matches!(
         store
-            .begin_upload(
+            .claim_upload(
                 "uuid-new",
                 "/api/v2/album/ALB2",
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1909,15 +1953,15 @@ fn point8_old_schema_version_is_refused_without_migrating() {
     let path = dir.path().join("old.sqlite");
     {
         let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", 1u32).unwrap();
+        conn.pragma_update(None, "user_version", 2u32).unwrap();
     }
 
     let err = Store::open(&path)
         .err()
-        .expect("old schema v1 must be refused");
+        .expect("old schema v2 must be refused");
     let msg = err.to_string().to_lowercase();
     assert!(
-        msg.contains("1") && (msg.contains("old") || msg.contains("version")),
+        msg.contains("2") && (msg.contains("old") || msg.contains("version")),
         "{err}"
     );
 
@@ -1926,5 +1970,63 @@ fn point8_old_schema_version_is_refused_without_migrating() {
     let ver: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 1);
+    assert_eq!(ver, 2);
+}
+
+#[test]
+fn bytes_that_reached_the_album_after_it_was_listed_are_already_there() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let album = album_at("/api/v2/album/ALB1");
+    let upload = |uuid: &str, md5: &str, listed: i64| {
+        store
+            .begin_upload(uuid, &album, "a.jpg", md5, listed)
+            .unwrap()
+    };
+    let image = |key: &str| RemoteImage {
+        uri: format!("/api/v2/image/{key}"),
+        url: None,
+    };
+
+    let listed = store.mark().unwrap();
+    let Claim::Go(first) = upload("u1", "aaaa", listed) else {
+        panic!("expected Go");
+    };
+    let Claim::Go(gone) = upload("u2", "bbbb", listed) else {
+        panic!("expected Go");
+    };
+    // Both settle after the listing, whatever the order they began in.
+    store.abandon(gone.id).unwrap();
+    store.finish_upload(first.id, &image("IMG1")).unwrap();
+    let copy = store.copies_of("u1").unwrap().remove(0);
+    assert_eq!(
+        upload("u3", "AAAA", listed),
+        Claim::AlreadyThere(copy.clone())
+    );
+
+    // A replacement puts new bytes there too.
+    let relisted = store.mark().unwrap();
+    assert!(relisted > listed);
+    let backup = Saved {
+        path: PathBuf::from("/b.jpg"),
+        md5: "aaaa".into(),
+    };
+    let Claim::Go(edit) = store
+        .claim_replacement("u1", "/api/v2/image/IMG1", &backup, "cccc")
+        .unwrap()
+    else {
+        panic!("expected Go");
+    };
+    store.finish_replacement(edit.id).unwrap();
+    assert_eq!(upload("u3", "cccc", relisted), Claim::AlreadyThere(copy));
+
+    // An abandoned send put nothing there, and a newer listing shows the rest.
+    let Claim::Go(sent) = upload("u3", "bbbb", listed) else {
+        panic!("expected Go");
+    };
+    store.abandon(sent.id).unwrap();
+    assert!(matches!(
+        upload("u3", "aaaa", store.mark().unwrap()),
+        Claim::Go(_)
+    ));
 }

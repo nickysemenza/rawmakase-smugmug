@@ -10,13 +10,17 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::{
-    Claim, Ledger, LedgerError, MatchReport, PublishedCopy, RemoteImage, Saved, SendKind, Sending,
+    Album, Claim, Ledger, LedgerError, MatchReport, PublishedCopy, RemoteImage, Saved, SendKind,
+    Sending,
 };
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
+// `sends.settled` counts up as sends are settled: 1 for the first.
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS published_copies (
     image TEXT PRIMARY KEY,
@@ -24,8 +28,6 @@ CREATE TABLE IF NOT EXISTS published_copies (
     album TEXT NOT NULL,
     url TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_published_copies_photo_uuid
-    ON published_copies (photo_uuid);
 CREATE INDEX IF NOT EXISTS idx_published_copies_photo_album
     ON published_copies (photo_uuid, album);
 
@@ -37,22 +39,33 @@ CREATE TABLE IF NOT EXISTS sends (
     image TEXT,
     backup_path TEXT,
     backup_md5 TEXT,
+    file_name TEXT NOT NULL,
     file_md5 TEXT NOT NULL,
+    gallery TEXT,
+    link TEXT,
     started INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'unsettled'
         CHECK(state IN ('unsettled', 'finished', 'abandoned')),
     settled INTEGER
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_photo
+    ON sends (photo_uuid)
+    WHERE state = 'unsettled';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_image
     ON sends (image)
     WHERE state = 'unsettled' AND image IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_photo_album
-    ON sends (photo_uuid, album)
-    WHERE state = 'unsettled';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_upload_album_md5
     ON sends (album, file_md5)
     WHERE state = 'unsettled' AND kind = 'upload';
+CREATE INDEX IF NOT EXISTS idx_sends_album_md5
+    ON sends (album, file_md5);
+CREATE INDEX IF NOT EXISTS idx_sends_settled
+    ON sends (settled);
 ";
+
+const SEND_COLUMNS: &str = "id, photo_uuid, kind, album, image, backup_path, backup_md5, \
+     file_name, file_md5, gallery, link, started";
+const COPY_COLUMNS: &str = "c.photo_uuid, c.album, c.image, c.url";
 
 #[derive(Debug)]
 pub(crate) struct MessageError(String);
@@ -91,41 +104,123 @@ fn unix_now() -> i64 {
 }
 
 fn sending_from_row(row: &Row<'_>) -> rusqlite::Result<Sending> {
-    let id: i64 = row.get(0)?;
-    let photo_uuid: String = row.get(1)?;
-    let kind: String = row.get(2)?;
-    let album: String = row.get(3)?;
-    let image: Option<String> = row.get(4)?;
-    let backup_path: Option<String> = row.get(5)?;
-    let backup_md5: Option<String> = row.get(6)?;
-    let file_md5: String = row.get(7)?;
-    let started: i64 = row.get(8)?;
-
-    let what = match kind.as_str() {
-        "upload" => SendKind::Upload { album },
-        "replace" => SendKind::Replace {
-            image: image.unwrap_or_default(),
+    let what = match row.get_ref("kind")?.as_str()? {
+        "upload" => SendKind::Upload,
+        _ => SendKind::Replace {
+            image: row.get("image")?,
             backup: Saved {
-                path: PathBuf::from(backup_path.unwrap_or_default()),
-                md5: backup_md5.unwrap_or_default(),
+                path: PathBuf::from(row.get::<_, String>("backup_path")?),
+                md5: row.get("backup_md5")?,
             },
         },
-        other => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                2,
-                rusqlite::types::Type::Text,
-                err(format!("unexpected send kind: {other}")),
-            ));
-        }
     };
-
     Ok(Sending {
-        id,
-        photo_uuid,
+        id: row.get("id")?,
+        photo_uuid: row.get("photo_uuid")?,
+        album: row.get("album")?,
         what,
-        file_md5,
-        started,
+        file_name: row.get("file_name")?,
+        file_md5: row.get("file_md5")?,
+        gallery: row.get("gallery")?,
+        link: row.get("link")?,
+        started: row.get("started")?,
     })
+}
+
+fn copy_from_row(row: &Row<'_>) -> rusqlite::Result<PublishedCopy> {
+    Ok(PublishedCopy {
+        photo_uuid: row.get(0)?,
+        album: row.get(1)?,
+        image: row.get(2)?,
+        url: row.get(3)?,
+    })
+}
+
+/// The oldest unsettled send that matches `filter`.
+fn unsettled_where(
+    tx: &Transaction<'_>,
+    filter: &str,
+    params: impl Params,
+) -> rusqlite::Result<Option<Sending>> {
+    tx.query_row(
+        &format!(
+            "SELECT {SEND_COLUMNS} FROM sends
+             WHERE state = 'unsettled' AND ({filter}) ORDER BY id LIMIT 1"
+        ),
+        params,
+        sending_from_row,
+    )
+    .optional()
+}
+
+/// Writes a send down; its `id` is given here.
+fn insert_send(tx: Transaction<'_>, mut sending: Sending) -> Result<Claim, LedgerError> {
+    let (kind, image, backup) = match &sending.what {
+        SendKind::Upload => ("upload", None, None),
+        SendKind::Replace { image, backup } => ("replace", Some(image), Some(backup)),
+    };
+    let backup_path = backup
+        .map(|b| b.path.to_str().ok_or("backup path is not valid UTF-8"))
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO sends (photo_uuid, kind, album, image, backup_path, backup_md5,
+                            file_name, file_md5, gallery, link, started)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            sending.photo_uuid,
+            kind,
+            sending.album,
+            image,
+            backup_path,
+            backup.map(|b| &b.md5),
+            sending.file_name,
+            sending.file_md5,
+            sending.gallery,
+            sending.link,
+            sending.started
+        ],
+    )?;
+    sending.id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Claim::Go(sending))
+}
+
+/// Moves an unsettled send to `state`. Doing it again is harmless and answers
+/// `false`; a send already settled another way stays as it is, and is an error.
+fn settle(
+    tx: &Transaction<'_>,
+    id: i64,
+    kind: Option<&str>,
+    state: &str,
+    image: Option<&str>,
+) -> Result<bool, LedgerError> {
+    let send: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT kind, state, image FROM sends WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((was_kind, was, was_image)) = send else {
+        return Err(err(format!("unknown send id {id}")));
+    };
+    if let Some(kind) = kind.filter(|k| *k != was_kind) {
+        return Err(err(format!("send {id} is a {was_kind}, not a {kind}")));
+    }
+    if was == state && (image.is_none() || image == was_image.as_deref()) {
+        return Ok(false);
+    }
+    if was != "unsettled" {
+        return Err(err(format!("send {id} was already {was}")));
+    }
+    tx.execute(
+        "UPDATE sends
+         SET state = ?1, image = COALESCE(?2, image),
+             settled = (SELECT COALESCE(MAX(settled), 0) + 1 FROM sends)
+         WHERE id = ?3",
+        params![state, image, id],
+    )?;
+    Ok(true)
 }
 
 /// SQLite implementation of [`contract::Ledger`].
@@ -183,53 +278,37 @@ impl Store {
             .lock()
             .map_err(|_| err("ledger connection lock poisoned"))
     }
+
+    fn settle_alone(&self, id: i64, kind: Option<&str>, state: &str) -> Result<(), LedgerError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        settle(&tx, id, kind, state, None)?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 impl Ledger for Store {
     fn copies_of(&self, photo_uuid: &str) -> Result<Vec<PublishedCopy>, LedgerError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT photo_uuid, album, image, url
-             FROM published_copies
-             WHERE photo_uuid = ?1
-             ORDER BY album, image",
-        )?;
-        let rows = stmt.query_map([photo_uuid], |row| {
-            Ok(PublishedCopy {
-                photo_uuid: row.get(0)?,
-                album: row.get(1)?,
-                image: row.get(2)?,
-                url: row.get(3)?,
-            })
-        })?;
-
-        let mut copies = Vec::new();
-        for row in rows {
-            copies.push(row?);
-        }
-        Ok(copies)
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COPY_COLUMNS} FROM published_copies c
+             WHERE c.photo_uuid = ?1 ORDER BY c.album, c.image"
+        ))?;
+        let copies = stmt.query_map([photo_uuid], copy_from_row)?;
+        Ok(copies.collect::<Result<_, _>>()?)
     }
 
     fn copy_of_image(&self, image: &str) -> Result<Option<PublishedCopy>, LedgerError> {
         let image = uri::canonical_api_image(image)?;
         let conn = self.lock_conn()?;
-        let row = conn
+        Ok(conn
             .query_row(
-                "SELECT photo_uuid, album, image, url
-                 FROM published_copies
-                 WHERE image = ?1",
+                &format!("SELECT {COPY_COLUMNS} FROM published_copies c WHERE c.image = ?1"),
                 [&image],
-                |row| {
-                    Ok(PublishedCopy {
-                        photo_uuid: row.get(0)?,
-                        album: row.get(1)?,
-                        image: row.get(2)?,
-                        url: row.get(3)?,
-                    })
-                },
+                copy_from_row,
             )
-            .optional()?;
-        Ok(row)
+            .optional()?)
     }
 
     fn published_photos(&self) -> Result<usize, LedgerError> {
@@ -242,309 +321,157 @@ impl Ledger for Store {
         Ok(count as usize)
     }
 
+    fn mark(&self) -> Result<i64, LedgerError> {
+        let conn = self.lock_conn()?;
+        let sql = "SELECT COALESCE(MAX(settled), 0) FROM sends";
+        Ok(conn.query_row(sql, [], |r| r.get(0))?)
+    }
+
     fn begin_upload(
         &self,
         photo_uuid: &str,
-        album: &str,
+        album: &Album,
+        file_name: &str,
         file_md5: &str,
+        listed: i64,
     ) -> Result<Claim, LedgerError> {
-        let album = uri::canonical_api_album(album)?;
+        let album_uri = uri::canonical_api_album(&album.uri)?;
         let file_md5 = file_md5.to_ascii_lowercase();
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT id, photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started
-                 FROM sends
-                 WHERE state = 'unsettled'
-                   AND ((photo_uuid = ?1 AND album = ?2)
-                        OR (kind = 'upload' AND album = ?2 AND file_md5 = ?3))
-                 ORDER BY id ASC
-                 LIMIT 1",
-                params![photo_uuid, album, file_md5],
-                sending_from_row,
-            )
-            .optional()?
-        {
-            return Ok(Claim::Unsettled(existing));
+        let filter = "photo_uuid = ?1 OR (album = ?2 AND file_md5 = ?3)";
+        let pending = unsettled_where(&tx, filter, params![photo_uuid, album_uri, file_md5])?;
+        if let Some(pending) = pending {
+            return Ok(Claim::Unsettled(pending));
         }
-
-        let already_in_album = tx
-            .query_row(
-                "SELECT 1 FROM published_copies WHERE photo_uuid = ?1 AND album = ?2 LIMIT 1",
-                params![photo_uuid, album],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if already_in_album {
+        let in_album: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM published_copies WHERE photo_uuid = ?1 AND album = ?2)",
+            params![photo_uuid, album_uri],
+            |r| r.get(0),
+        )?;
+        if in_album {
             return Ok(Claim::Changed);
         }
+        let there = tx
+            .query_row(
+                &format!(
+                    "SELECT {COPY_COLUMNS}
+                     FROM sends s JOIN published_copies c ON c.image = s.image
+                     WHERE s.state = 'finished' AND s.album = ?1 AND s.file_md5 = ?2
+                       AND s.settled > ?3
+                     LIMIT 1"
+                ),
+                params![album_uri, file_md5, listed],
+                copy_from_row,
+            )
+            .optional()?;
+        if let Some(copy) = there {
+            return Ok(Claim::AlreadyThere(copy));
+        }
 
-        let started = unix_now();
-        tx.execute(
-            "INSERT INTO sends (photo_uuid, kind, album, file_md5, started, state)
-             VALUES (?1, 'upload', ?2, ?3, ?4, 'unsettled')",
-            params![photo_uuid, album, file_md5, started],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-
-        Ok(Claim::Go(Sending {
-            id,
-            photo_uuid: photo_uuid.to_owned(),
-            what: SendKind::Upload { album },
-            file_md5,
-            started,
-        }))
+        insert_send(
+            tx,
+            Sending {
+                id: 0,
+                photo_uuid: photo_uuid.to_owned(),
+                album: album_uri,
+                what: SendKind::Upload,
+                file_name: file_name.to_owned(),
+                file_md5,
+                gallery: Some(album.name.clone()),
+                link: Some(album.url.clone()).filter(|u| !u.is_empty()),
+                started: unix_now(),
+            },
+        )
     }
 
     fn begin_replacement(
         &self,
         photo_uuid: &str,
         image: &str,
+        gallery: Option<&str>,
         backup: &Saved,
+        file_name: &str,
         file_md5: &str,
     ) -> Result<Claim, LedgerError> {
         let image = uri::canonical_api_image(image)?;
-        let backup_path = backup
-            .path
-            .to_str()
-            .ok_or_else(|| err("backup path is not valid UTF-8"))?;
-
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT id, photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started
-                 FROM sends
-                 WHERE state = 'unsettled' AND image = ?1
-                 ORDER BY id ASC
-                 LIMIT 1",
-                [&image],
-                sending_from_row,
-            )
-            .optional()?
-        {
-            return Ok(Claim::Unsettled(existing));
+        let filter = "photo_uuid = ?1 OR image = ?2";
+        if let Some(pending) = unsettled_where(&tx, filter, params![photo_uuid, image])? {
+            return Ok(Claim::Unsettled(pending));
         }
-
-        let recorded: Option<(String, String)> = tx
+        let recorded: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT photo_uuid, album FROM published_copies WHERE image = ?1",
-                [&image],
+                "SELECT album, url FROM published_copies WHERE image = ?1 AND photo_uuid = ?2",
+                [&image, photo_uuid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((recorded_photo, album)) = recorded else {
+        let Some((album, link)) = recorded else {
             return Ok(Claim::Changed);
         };
-        if recorded_photo != photo_uuid {
-            return Ok(Claim::Changed);
-        }
 
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT id, photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started
-                 FROM sends
-                 WHERE state = 'unsettled' AND photo_uuid = ?1 AND album = ?2
-                 ORDER BY id ASC
-                 LIMIT 1",
-                params![photo_uuid, album],
-                sending_from_row,
-            )
-            .optional()?
-        {
-            return Ok(Claim::Unsettled(existing));
-        }
-
-        let started = unix_now();
-        tx.execute(
-            "INSERT INTO sends
-                (photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started, state)
-             VALUES (?1, 'replace', ?2, ?3, ?4, ?5, ?6, ?7, 'unsettled')",
-            params![
-                photo_uuid,
+        insert_send(
+            tx,
+            Sending {
+                id: 0,
+                photo_uuid: photo_uuid.to_owned(),
                 album,
-                image,
-                backup_path,
-                backup.md5,
-                file_md5,
-                started
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-
-        Ok(Claim::Go(Sending {
-            id,
-            photo_uuid: photo_uuid.to_owned(),
-            what: SendKind::Replace {
-                image,
-                backup: backup.clone(),
+                what: SendKind::Replace {
+                    image,
+                    backup: backup.clone(),
+                },
+                file_name: file_name.to_owned(),
+                file_md5: file_md5.to_ascii_lowercase(),
+                gallery: gallery.map(str::to_owned),
+                link,
+                started: unix_now(),
             },
-            file_md5: file_md5.to_owned(),
-            started,
-        }))
+        )
     }
 
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError> {
         let image_uri = uri::canonical_api_image(&image.uri)?;
         let url = image.url.as_deref().filter(|u| !u.is_empty());
-
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let send: Option<(String, String, String, Option<String>, String)> = tx
-            .query_row(
-                "SELECT photo_uuid, kind, album, image, state FROM sends WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-
-        let Some((photo_uuid, kind, album, settled_image, state)) = send else {
-            return Err(err(format!("unknown send id {id}")));
-        };
-        if kind != "upload" {
-            return Err(err(format!("send {id} is not an upload")));
+        if !settle(&tx, id, Some("upload"), "finished", Some(&image_uri))? {
+            return Ok(());
         }
-
-        match state.as_str() {
-            "abandoned" => return Err(err(format!("send {id} was already abandoned"))),
-            "finished" => {
-                if settled_image.as_deref() == Some(image_uri.as_str()) {
-                    return Ok(());
-                }
-                return Err(err(format!(
-                    "send {id} was already finished with a different image"
-                )));
-            }
-            "unsettled" => {}
-            other => return Err(err(format!("unexpected send state {other:?}"))),
-        }
-
-        if let Some((existing_photo, existing_album)) = tx
-            .query_row(
-                "SELECT photo_uuid, album FROM published_copies WHERE image = ?1",
-                [&image_uri],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        {
-            if existing_photo != photo_uuid || existing_album != album {
-                return Err(err(format!(
-                    "image {image_uri} is already recorded for a different photo or album"
-                )));
-            }
-            if let Some(url) = url {
-                tx.execute(
-                    "UPDATE published_copies SET url = ?1 WHERE image = ?2",
-                    params![url, image_uri],
-                )?;
-            }
-        } else {
-            tx.execute(
-                "INSERT INTO published_copies (image, photo_uuid, album, url)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![image_uri, photo_uuid, album, url],
-            )?;
-        }
-
-        let settled = unix_now();
-        tx.execute(
-            "UPDATE sends
-             SET state = 'finished', image = ?1, settled = ?2
-             WHERE id = ?3 AND state = 'unsettled'",
-            params![image_uri, settled, id],
+        let recorded = tx.execute(
+            "INSERT INTO published_copies (image, photo_uuid, album, url)
+             SELECT ?1, photo_uuid, album, ?2 FROM sends WHERE id = ?3
+             ON CONFLICT (image) DO UPDATE SET url = COALESCE(excluded.url, url)
+             WHERE photo_uuid = excluded.photo_uuid AND album = excluded.album",
+            params![image_uri, url, id],
         )?;
+        if recorded == 0 {
+            return Err(err(format!(
+                "image {image_uri} is already recorded for a different photo or album"
+            )));
+        }
         tx.commit()?;
         Ok(())
     }
 
     fn finish_replacement(&self, id: i64) -> Result<(), LedgerError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let send: Option<(String, String)> = tx
-            .query_row("SELECT kind, state FROM sends WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        let Some((kind, state)) = send else {
-            return Err(err(format!("unknown send id {id}")));
-        };
-        if kind != "replace" {
-            return Err(err(format!("send {id} is not a replacement")));
-        }
-
-        match state.as_str() {
-            "finished" => return Ok(()),
-            "abandoned" => return Err(err(format!("send {id} was already abandoned"))),
-            "unsettled" => {}
-            other => return Err(err(format!("unexpected send state {other:?}"))),
-        }
-
-        let settled = unix_now();
-        tx.execute(
-            "UPDATE sends
-             SET state = 'finished', settled = ?1
-             WHERE id = ?2 AND state = 'unsettled'",
-            params![settled, id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.settle_alone(id, Some("replace"), "finished")
     }
 
     fn abandon(&self, id: i64) -> Result<(), LedgerError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let state: Option<String> = tx
-            .query_row("SELECT state FROM sends WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?;
-        let Some(state) = state else {
-            return Err(err(format!("unknown send id {id}")));
-        };
-
-        match state.as_str() {
-            "finished" => {
-                return Err(err(format!(
-                    "send {id} is already finished and cannot be abandoned"
-                )));
-            }
-            "abandoned" => return Ok(()),
-            "unsettled" => {}
-            other => return Err(err(format!("unexpected send state {other:?}"))),
-        }
-
-        let settled = unix_now();
-        tx.execute(
-            "UPDATE sends
-             SET state = 'abandoned', settled = ?1
-             WHERE id = ?2 AND state = 'unsettled'",
-            params![settled, id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.settle_alone(id, None, "abandoned")
     }
 
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started
-             FROM sends
-             WHERE state = 'unsettled'
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], sending_from_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {SEND_COLUMNS} FROM sends WHERE state = 'unsettled' ORDER BY id"
+        ))?;
+        let sends = stmt.query_map([], sending_from_row)?;
+        Ok(sends.collect::<Result<_, _>>()?)
     }
 
     fn import(

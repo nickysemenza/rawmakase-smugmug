@@ -1,6 +1,5 @@
-//! Cross-process exclusive OS file lock and in-process keyed locks so two
-//! extension processes can never interleave while one process keeps parallel
-//! sends to different images/photos.
+//! An OS file lock that keeps other extension processes out, and in-process
+//! locks per photo, so one process still sends different photos in parallel.
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -51,72 +50,82 @@ impl ProcessLock {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = map.get_mut(&path) {
             active.holders += 1;
-            return Ok(ProcessLockGuard {
-                lock: self.clone(),
-                path,
-            });
+        } else {
+            let file = lock_file(data_dir, &path)?;
+            map.insert(path.clone(), ActiveLock { file, holders: 1 });
         }
+        Ok(ProcessLockGuard {
+            lock: self.clone(),
+            path,
+        })
+    }
 
-        if let Err(e) = std::fs::create_dir_all(data_dir) {
-            return Err(format!("couldn't prepare data folder for lock: {e}"));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("couldn't open lock file: {e}"))?;
-
-        match file.try_lock() {
-            Ok(()) => {
-                map.insert(path.clone(), ActiveLock { file, holders: 1 });
-                Ok(ProcessLockGuard {
-                    lock: self.clone(),
-                    path,
-                })
-            }
-            Err(TryLockError::WouldBlock) => Err(
-                "another RAWmakase SmugMug process is already using this data folder; wait for it to finish and try again"
-                    .into(),
-            ),
-            Err(TryLockError::Error(e)) => Err(format!("couldn't lock data folder: {e}")),
+    /// Runs `work` if nobody holds the lock, in this process or another, and
+    /// keeps everyone out meanwhile. Otherwise does nothing.
+    pub(crate) fn if_unused(&self, data_dir: &Path, work: impl FnOnce()) {
+        let path = data_dir.join(LOCK_FILE);
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&path)
+            && let Ok(file) = lock_file(data_dir, &path)
+        {
+            work();
+            let _ = file.unlock();
         }
     }
 }
 
-/// Key for in-process mutual exclusion on an image URI or a photo+album pair.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum LockKey {
-    Image(String),
-    PhotoAlbum(String, String),
+fn lock_file(data_dir: &Path, path: &Path) -> Result<File, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("couldn't prepare data folder for lock: {e}"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("couldn't open lock file: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(
+            "another RAWmakase SmugMug process is already using this data folder; wait for it to finish and try again"
+                .into(),
+        ),
+        Err(TryLockError::Error(e)) => Err(format!("couldn't lock data folder: {e}")),
+    }
 }
 
-/// Serializes in-process work targeting the same remote image URI or the same
-/// `(photo_uuid, album_uri)` pair.
+/// One lock per photo UUID, held from the check for unconfirmed sends until the
+/// reply is in and recorded. It covers the photo's images too, since the record
+/// has one photo per image. The panel takes it to look at a send and to settle
+/// one, so it never judges a send that is still on its way.
 #[derive(Default)]
-pub(crate) struct KeyedLocks {
-    in_use: Mutex<BTreeSet<LockKey>>,
+pub(crate) struct PhotoLocks {
+    in_use: Mutex<BTreeSet<String>>,
     changed: Condvar,
 }
 
-pub(crate) struct KeyGuard {
-    locks: Arc<KeyedLocks>,
-    key: LockKey,
+pub(crate) struct PhotoGuard {
+    locks: Arc<PhotoLocks>,
+    photo_uuid: String,
 }
 
-impl Drop for KeyGuard {
+impl Drop for PhotoGuard {
     fn drop(&mut self) {
         let mut in_use = self.locks.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        in_use.remove(&self.key);
+        in_use.remove(&self.photo_uuid);
         self.locks.changed.notify_all();
     }
 }
 
-impl KeyedLocks {
-    pub(crate) fn acquire(self: &Arc<Self>, key: LockKey, stop: &AtomicBool) -> Option<KeyGuard> {
+impl PhotoLocks {
+    /// Waits its turn. `None` once `stop` is set.
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        photo_uuid: &str,
+        stop: &AtomicBool,
+    ) -> Option<PhotoGuard> {
         let mut in_use = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        while in_use.contains(&key) {
+        while in_use.contains(photo_uuid) {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
@@ -126,10 +135,10 @@ impl KeyedLocks {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        in_use.insert(key.clone());
-        Some(KeyGuard {
+        in_use.insert(photo_uuid.to_string());
+        Some(PhotoGuard {
             locks: self.clone(),
-            key,
+            photo_uuid: photo_uuid.to_string(),
         })
     }
 }
