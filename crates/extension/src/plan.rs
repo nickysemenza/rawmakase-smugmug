@@ -1,7 +1,7 @@
 //! What a refresh lists and a sync sends, worked out from one reading of the
 //! catalog and what the record remembers of it. Nothing here changes anything.
 use crate::galleries::show;
-use contract::{CatalogView, CollectionEntry, Observed, OwnList, Remembered};
+use contract::{CatalogView, CollectionEntry, Gaps, Observed, OwnList, Remembered};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The set the galleries' collections are in.
@@ -59,8 +59,10 @@ pub(crate) struct Work {
     pub(crate) replace: BTreeMap<i64, BTreeSet<String>>,
     /// Those with another image, which stays as it is until there is a link.
     pub(crate) held: Photos,
-    /// Photos that would be published but for being set aside.
+    /// Photos the person set aside.
     pub(crate) aside: Photos,
+    /// Photos left out of a gallery that lacked them from the start.
+    pub(crate) ignored: Photos,
     /// Collections with the name of a gallery in the record that none is linked
     /// to. Nothing is published from them until the person links one.
     pub(crate) unlinked: BTreeSet<i64>,
@@ -230,6 +232,16 @@ pub(crate) fn work(view: &CatalogView) -> Work {
         let link = known.links.get(&collection);
         let mut photos = unpublished(view, collection, link);
         photos.retain(|p| !known.held.contains(p));
+        if let Some(album) = link {
+            let gap = |p: &i64| {
+                known
+                    .gaps
+                    .get(p)
+                    .is_some_and(|albums| albums.contains(album))
+            };
+            work.ignored.extend(photos.iter().copied().filter(gap));
+            photos.retain(|p| !gap(p));
+        }
         if link.is_none() && names.contains(path) {
             work.unlinked.insert(collection);
         } else if !photos.is_empty() {
@@ -401,12 +413,14 @@ pub(crate) fn ambiguous(view: &CatalogView) -> BTreeSet<Vec<String>> {
 }
 
 /// What to remember of a catalog seen for the first time (or another catalog):
-/// links (requiring a shared photo or legacy v4), unpublished photos to hold,
+/// links (requiring a shared photo or legacy v4), unpublished photos to hold or,
+/// where a gallery is linked, the gaps to leave,
 /// and any kept active own lists with their present membership as known.
 pub(crate) type Seeded = (
     BTreeMap<i64, String>,
     BTreeMap<i64, String>,
     Photos,
+    Gaps,
     BTreeMap<i64, OwnList>,
     KnownMap,
 );
@@ -417,7 +431,8 @@ pub(crate) fn seed(view: &CatalogView) -> Seeded {
         list.active = list.active && list_is_itself(view, id, list);
     }
     let ambiguous = ambiguous(view);
-    let (mut links, mut link_names, mut held) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    let (mut links, mut link_names) = (BTreeMap::new(), BTreeMap::new());
+    let (mut held, mut gaps) = (Photos::new(), Gaps::new());
     let no_doubts = BTreeSet::new();
     for (collection, path) in places(view, &no_doubts) {
         let members = view.members.get(&collection);
@@ -429,7 +444,11 @@ pub(crate) fn seed(view: &CatalogView) -> Seeded {
         });
         let album = gallery.map(|g| g.album.clone());
         let photos = unpublished(view, collection, album.as_ref());
-        held.extend(photos.into_iter().filter(|p| view.uuids.contains_key(p)));
+        let photos = photos.into_iter().filter(|p| view.uuids.contains_key(p));
+        match &album {
+            Some(album) => photos.for_each(|p| add_gap(&mut gaps, p, album)),
+            None => held.extend(photos),
+        }
         if let Some(album) = album {
             links.insert(collection, album);
             if let Some(c) = view.collections.get(&collection) {
@@ -445,7 +464,38 @@ pub(crate) fn seed(view: &CatalogView) -> Seeded {
             list_known.insert(list, photos.iter().map(|&p| (p, true)).collect());
         }
     }
-    (links, link_names, held, lists, list_known)
+    (links, link_names, held, gaps, lists, list_known)
+}
+
+fn add_gap(gaps: &mut Gaps, photo: i64, album: &str) {
+    gaps.entry(photo).or_default().insert(album.to_owned());
+}
+
+/// Turns the holds of version 5 into gaps of the galleries the photos are in
+/// the collections of, so other galleries get them. Those in a collection
+/// without a gallery stay held.
+fn sort_old_holds(view: &CatalogView, now: &mut Observed) {
+    let known = &view.remembered;
+    let mut held = &(&known.held - &now.release) | &now.hold;
+    let mut gaps = Gaps::new();
+    for (collection, _) in places(view, &BTreeSet::new()) {
+        let link = known.links.get(&collection);
+        let album = link.filter(|a| link_is_itself(view, collection, a));
+        for photo in unpublished(view, collection, album) {
+            match album {
+                Some(album) => add_gap(&mut gaps, photo, album),
+                None => {
+                    held.remove(&photo);
+                }
+            }
+        }
+    }
+    gaps.retain(|photo, _| held.contains(photo));
+    for (photo, albums) in gaps {
+        now.ignore.entry(photo).or_default().extend(albums);
+    }
+    now.release.extend(&known.held & &held);
+    now.hold.retain(|photo| !held.contains(photo));
 }
 
 /// Applies `now` to the remembered state in memory, matching `Ledger::observe`.
@@ -459,6 +509,15 @@ pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     known.former.retain(|id, _| !now.links.contains_key(id));
     known.held.retain(|p| !now.release.contains(p));
     known.held.extend(now.hold);
+    for (photo, albums) in &now.unignore {
+        if let Some(gaps) = known.gaps.get_mut(photo) {
+            gaps.retain(|album| !albums.contains(album));
+        }
+    }
+    for (photo, albums) in now.ignore {
+        known.gaps.entry(photo).or_default().extend(albums);
+    }
+    known.gaps.retain(|_, albums| !albums.is_empty());
     known.links.extend(now.links);
     known.link_names.extend(now.link_names);
     known.marked.extend(now.marked);
@@ -486,6 +545,8 @@ pub(crate) fn has_changes(known: &Remembered, now: &Observed) -> bool {
         || !now.link_names.is_empty()
         || !now.hold.is_empty()
         || !now.release.is_empty()
+        || !now.ignore.is_empty()
+        || !now.unignore.is_empty()
         || !now.marked.is_empty()
         || !now.unmarked.is_empty()
         || !now.retire_lists.is_empty()
@@ -541,8 +602,14 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
                 .get(&collection)
                 .filter(|a| link_is_itself(view, collection, a));
             for p in unpublished(view, collection, album) {
-                if view.uuids.contains_key(&p) && !known.held.contains(&p) {
-                    now.hold.insert(p);
+                if !view.uuids.contains_key(&p) || known.held.contains(&p) {
+                    continue;
+                }
+                match album {
+                    Some(album) => add_gap(&mut now.ignore, p, album),
+                    None => {
+                        now.hold.insert(p);
+                    }
                 }
             }
         }
@@ -558,6 +625,9 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
                 now.list_known
                     .insert(id, photos.iter().map(|&p| (p, true)).collect());
             }
+        }
+        if known.old_holds {
+            sort_old_holds(view, &mut now);
         }
         return now;
     }
@@ -594,6 +664,25 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     let released = &fresh_new - &fresh_never;
     now.release = &known.held & &released;
     now.hold = &fresh_never - &known.held;
+    if known.old_holds {
+        sort_old_holds(view, &mut now);
+    }
+    // A gap is over once the person asks for the photo, or takes it out of the
+    // collection: putting it back is then news.
+    for (photo, albums) in &known.gaps {
+        let over = |album: &&String| {
+            released.contains(photo)
+                || known.links.iter().any(|(id, linked)| {
+                    linked == *album
+                        && link_is_itself(view, *id, linked)
+                        && !unpublished(view, *id, Some(linked)).contains(photo)
+                })
+        };
+        let albums: BTreeSet<String> = albums.iter().filter(over).cloned().collect();
+        if !albums.is_empty() {
+            now.unignore.insert(*photo, albums);
+        }
+    }
 
     let published: Photos = view
         .galleries

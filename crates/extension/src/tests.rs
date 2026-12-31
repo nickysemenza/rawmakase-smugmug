@@ -2,6 +2,7 @@ mod cases;
 mod collections;
 mod decisions;
 mod exported;
+mod gaps;
 mod guards;
 mod holds;
 mod identity;
@@ -649,6 +650,7 @@ impl Ledger for FakeLedger {
         links: &BTreeMap<i64, String>,
         link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
+        gaps: &contract::Gaps,
         lists: &BTreeMap<i64, contract::OwnList>,
         list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
@@ -659,6 +661,7 @@ impl Ledger for FakeLedger {
             links,
             link_names,
             held,
+            gaps,
             lists,
             list_known,
         )

@@ -2162,7 +2162,7 @@ PRAGMA user_version = 4;
 ";
 
 #[test]
-fn fresh_database_is_version_5_without_pre_upgrade_copy() {
+fn fresh_database_is_version_6_without_pre_upgrade_copy() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("published.sqlite");
     let store = Store::open(&path).unwrap();
@@ -2175,7 +2175,7 @@ fn fresh_database_is_version_5_without_pre_upgrade_copy() {
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let legacy = "SELECT COUNT(*) FROM legacy";
     let legacy: i64 = conn.query_row(legacy, [], |r| r.get(0)).unwrap();
     assert_eq!(legacy, 0);
@@ -2212,12 +2212,12 @@ fn a_version_3_ledger_is_upgraded_in_place_with_verified_backup() {
         assert_eq!(store.copies_of("u2").unwrap().len(), 1);
     }
 
-    // Main DB is now v5, with exported = NULL on migrated copies.
+    // Main DB is now v6, with exported = NULL on migrated copies.
     let conn = Connection::open(&path).unwrap();
     let ver: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     let exported = |image: &str| -> Option<i64> {
         conn.query_row(
             "SELECT exported FROM published_copies WHERE image = ?1",
@@ -2547,6 +2547,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
                 &BTreeSet::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
             )
             .is_err()
     );
@@ -2573,6 +2574,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
             &initial_links,
             &initial_link_names,
             &initial_held,
+            &BTreeMap::new(),
             &lists,
             &BTreeMap::new(),
         )
@@ -2645,6 +2647,8 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         links: BTreeMap::new(),
         link_names: BTreeMap::new(),
         release: BTreeSet::from([1]),
+        ignore: BTreeMap::new(),
+        unignore: BTreeMap::new(),
         marked: BTreeSet::from([2]),
         unmarked: BTreeSet::new(),
         list_known: BTreeMap::from([
@@ -2711,6 +2715,8 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         links: BTreeMap::from([(14, "/api/v2/album/A1".into())]),
         link_names: BTreeMap::from([(14, "A1".into())]),
         release: BTreeSet::new(),
+        ignore: BTreeMap::new(),
+        unignore: BTreeMap::new(),
         marked: BTreeSet::from([3]),
         unmarked: BTreeSet::new(),
         list_known: BTreeMap::from([(11, BTreeMap::from([(3, true)]))]),
@@ -2752,6 +2758,8 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         gone: BTreeSet::from([11]),
         links: BTreeMap::from([(13, "/api/v2/album/A1".into())]), // A1 taken by col 14!
         release: BTreeSet::from([3]),
+        ignore: BTreeMap::new(),
+        unignore: BTreeMap::new(),
         marked: BTreeSet::from([1]),
         unmarked: BTreeSet::new(),
         list_known: BTreeMap::new(),
@@ -2874,6 +2882,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeSet::from([1]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
         )
@@ -3339,6 +3348,7 @@ fn approved_import_moves_marks_with_remapped_uuids() {
             &BTreeSet::from([1]),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
     store
@@ -3424,6 +3434,7 @@ fn a_link_settles_its_creation_and_a_catalog_from_before_is_refused() {
             &BTreeSet::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
     let rev = store.own(&id(6), rev, "Needs publishing", 6).unwrap();
@@ -3501,6 +3512,7 @@ fn stale_revision_changed_catalog_and_atomic_owner_claims() {
             &BTreeSet::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap_err();
     assert!(err.is::<contract::StaleCatalog>(), "{err}");
@@ -3518,6 +3530,7 @@ fn stale_revision_changed_catalog_and_atomic_owner_claims() {
             &BTreeSet::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
     assert_eq!(rev1, 1);
@@ -3532,6 +3545,7 @@ fn stale_revision_changed_catalog_and_atomic_owner_claims() {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeSet::new(),
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
             )
@@ -3790,4 +3804,33 @@ fn stale_revision_changed_catalog_and_atomic_owner_claims() {
             .is::<contract::StaleCatalog>()
     );
     assert!(store.unsettled().unwrap().is_empty());
+}
+
+/// Version 5 set photos aside by itself, so its holds are to be sorted once.
+#[test]
+fn a_version_5_ledger_keeps_its_holds_and_says_they_are_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("published.sqlite");
+    drop(Store::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE gaps; DROP TABLE old_holds;
+         INSERT INTO held VALUES ('u1');
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    drop(conn);
+    drop(Store::open(&path).unwrap());
+    let count = |file: &str, of: &str| -> i64 {
+        let conn = Connection::open(dir.path().join(file)).unwrap();
+        let sql = format!("SELECT COUNT(*) FROM {of}");
+        conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+    };
+    let now = |of| count("published.sqlite", of);
+    assert_eq!((now("held"), now("gaps"), now("old_holds")), (1, 0, 1));
+    assert_eq!(count("published-v5.sqlite", "held"), 1);
+    // Opening it again changes nothing more.
+    drop(Store::open(&path).unwrap());
+    assert_eq!((now("held"), now("old_holds")), (1, 1));
+    assert!(!dir.path().join("published-v5-2.sqlite").exists());
 }

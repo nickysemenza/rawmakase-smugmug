@@ -23,7 +23,7 @@ fn undo_putting_a_photo_back_in_needs_publishing_counts_as_adding_it() {
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!(app.tree()[NEVER], vec![3]);
+    assert_eq!(app.tree()[NEVER], Vec::<i64>::new());
     assert_eq!(app.tree()[NEW], Vec::<i64>::new());
 
     // Release, then set aside again so refresh takes 3 off Needs publishing.
@@ -169,6 +169,7 @@ impl Ledger for PausingObserve {
         links: &BTreeMap<i64, String>,
         link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
+        gaps: &contract::Gaps,
         lists: &BTreeMap<i64, contract::OwnList>,
         list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
@@ -179,6 +180,7 @@ impl Ledger for PausingObserve {
             links,
             link_names,
             held,
+            gaps,
             lists,
             list_known,
         )
@@ -471,6 +473,8 @@ fn duplicate_own_lists_both_count_and_are_reported() {
     put(&app, "Trip", 3);
     put(&app, "Trip", 4);
     refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 2);
+    refresh(&*app, &*h.ledger).unwrap();
     // Rename Never published to Former, delete it, refresh (creating a new
     // Never published), then bring Former back so both exist at once.
     app.sql(
@@ -496,7 +500,7 @@ fn duplicate_own_lists_both_count_and_are_reported() {
         "{done:?}"
     );
     assert!(done.publish.is_empty(), "{done:?}");
-    assert_eq!(app.tree()[NEVER], vec![3, 4]);
+    assert_eq!(app.tree()[NEVER], vec![2, 3, 4]);
     let result = sync(&h, &[3, 4]);
     assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
     // Panel renders the duplicate list warning within control limits.
@@ -622,6 +626,8 @@ fn refresh_after_restoring_catalog_never_links_reused_former_list_id() {
                                         (51, 'Trip', 50, 'collection');
          INSERT INTO collection_photos VALUES (51, 1), (51, 3);",
     );
+    refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
     refresh(&*app, &*h.ledger).unwrap();
     // Delete Never published (54) and refresh so SQLite creates a new Never
     // published at id 56 (after Best at 55).

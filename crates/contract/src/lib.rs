@@ -387,9 +387,13 @@ pub struct Gate {
     pub fingerprint: String,
 }
 
+/// Galleries by photo, that the photo doesn't go to although it is in their
+/// collections.
+pub type Gaps = BTreeMap<i64, BTreeSet<String>>;
+
 /// What the record remembers about one catalog's collections. All of it is by
-/// the catalog's ids, and empty for another catalog, except `held` and `marked`
-/// (keyed by photo UUID).
+/// the catalog's ids, and empty for another catalog, except `held`, `gaps` and
+/// `marked` (keyed by photo UUID).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remembered {
     /// A refresh has finished at least once. Until then `seed` starts over.
@@ -417,8 +421,13 @@ pub struct Remembered {
     /// The gallery and last-seen name of linked collections that went away. Undo
     /// can bring one back, and it is no new gallery then.
     pub former: BTreeMap<i64, (String, String)>,
-    /// Photos held back from new Sync uploads.
+    /// Photos the person set aside: held back from new Sync uploads everywhere.
     pub held: BTreeSet<i64>,
+    /// Albums that lacked a photo of their collection when the plugin first saw
+    /// it. Only those are left without it; others still get it.
+    pub gaps: Gaps,
+    /// `held` is from version 5, which set photos aside by itself too.
+    pub old_holds: bool,
     /// What the plugin knows to be in each of its own lists (`photo -> confirmed`),
     /// where `confirmed` is set once the app confirmed the addition or a look saw
     /// it there. News ignores unconfirmed entries; "taken out" counts confirmed only.
@@ -441,6 +450,10 @@ pub struct Observed {
     pub hold: BTreeSet<i64>,
     /// Photos released from a hold.
     pub release: BTreeSet<i64>,
+    /// New gaps.
+    pub ignore: Gaps,
+    /// Gaps that are over.
+    pub unignore: Gaps,
     /// Photos newly marked for republishing.
     pub marked: BTreeSet<i64>,
     /// Photos whose manual mark was taken back.
@@ -498,7 +511,7 @@ pub struct CatalogView {
     pub collections: BTreeMap<i64, CollectionEntry>,
     /// The photos in each collection that has any.
     pub members: BTreeMap<i64, BTreeSet<i64>>,
-    /// The UUID of each photo that is in a collection, published, held, or marked.
+    /// The UUID of each photo that is in a collection, published, held, a gap, or marked.
     pub uuids: BTreeMap<i64, String>,
     /// One original photo's id and real file name, to check that the running
     /// app has this catalog open.
@@ -578,7 +591,7 @@ pub trait Ledger: Send + Sync {
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
     /// Starts remembering a catalog, in place of whatever was remembered.
     /// Another catalog drops every remembered id; the same catalog keeps
-    /// `lists` (retiring any others). Holds and marks always survive.
+    /// `lists` (retiring any others). Holds, gaps and marks always survive.
     #[allow(clippy::too_many_arguments)]
     fn seed(
         &self,
@@ -588,6 +601,7 @@ pub trait Ledger: Send + Sync {
         links: &BTreeMap<i64, String>,
         link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
+        gaps: &Gaps,
         lists: &BTreeMap<i64, OwnList>,
         list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError>;

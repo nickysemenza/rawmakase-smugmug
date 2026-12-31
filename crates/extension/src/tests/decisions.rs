@@ -38,7 +38,7 @@ fn a_release_holds_without_a_refresh_in_between() {
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!(app.tree()[NEVER], vec![3]);
+    assert_eq!(app.tree()[NEVER], Vec::<i64>::new());
     put(&app, "Needs publishing", 3);
     let result = sync(&h, &[3]);
     let result2 = sync(&h, &[3]);
@@ -229,6 +229,8 @@ fn a_hold_survives_leaving_a_collection_and_setting_aside_again_holds_during_syn
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
+    refresh(&*app, &*h.ledger).unwrap();
     take(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
@@ -254,6 +256,8 @@ fn starting_over_keeps_a_held_photo_out_of_every_gallery() {
     put(&app, "Trip", 3);
     app.sql("INSERT INTO meta VALUES ('collection_id_high','900')");
     refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
+    refresh(&*app, &*h.ledger).unwrap();
     collection(&app, "collection", "Friends", "SmugMug");
     put(&app, "Friends", 3);
     refresh(&*app, &*h.ledger).unwrap();
@@ -269,6 +273,8 @@ fn an_export_that_read_too_early_leaves_the_history_alone() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
     refresh(&*app, &*h.ledger).unwrap();
     collection(&app, "collection", "Friends", "SmugMug");
     put(&app, "Friends", 3);
@@ -434,6 +440,8 @@ fn a_held_photo_stays_held_in_new_galleries_until_released_to_both() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
     refresh(&*app, &*h.ledger).unwrap();
     collection(&app, "collection", "Friends", "SmugMug");
     put(&app, "Friends", 3);

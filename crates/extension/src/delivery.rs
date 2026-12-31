@@ -504,6 +504,9 @@ impl Shared {
         }
         if jobs.is_empty() {
             return Ok(FileOutcome::skipped(match published {
+                _ if sync.work.ignored.contains(id) => {
+                    "nothing new to send. Some of its galleries never had it; add it to Needs publishing to send it there"
+                }
                 true => "already up to date",
                 false if sync.view.remembered.held.contains(id) => "set aside in Never published",
                 false => NOWHERE,

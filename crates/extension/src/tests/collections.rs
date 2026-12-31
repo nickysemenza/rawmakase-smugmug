@@ -267,10 +267,10 @@ fn galleries_only_gain_photos_and_keep_what_the_person_added() {
     let done = refresh(&app, &*ledger).unwrap();
     assert_eq!(done.added["Trip"], ["2.NEF"]);
     // Photo 4 was there before anything was synced.
-    assert_eq!((done.aside, done.publish.len()), (1, 0));
+    assert_eq!((done.ignored, done.aside, done.publish.len()), (1, 0, 0));
     let tree = app.tree();
     assert_eq!(tree["SmugMug/Trip"], [1, 2, 4]);
-    assert_eq!(tree["SmugMug/Never published"], [4]);
+    assert_eq!(tree["SmugMug/Never published"], [0; 0]);
     assert_eq!(tree.len(), 4);
 }
 

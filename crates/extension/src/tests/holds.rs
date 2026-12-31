@@ -305,7 +305,7 @@ fn undo_in_needs_publishing_counts_as_adding() {
     put(&app, "Never published", 3);
     refresh(&*app, &*h.ledger).unwrap();
     refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!(app.tree()[NEVER], vec![3, 4]);
+    assert_eq!(app.tree()[NEVER], vec![3]);
     assert_eq!(app.tree()[NEW], Vec::<i64>::new());
     put(&app, "Needs publishing", 3); // Undo refresh's remove_from_collection
     let tree = app.tree();

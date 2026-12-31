@@ -7,8 +7,8 @@ use crate::galleries::{self, Found, say, show};
 use crate::plan::{self, Work};
 use crate::redact::Redactor;
 use contract::{
-    CatalogBusy, CatalogId, CatalogView, Ledger, LedgerError, Placed, Remembered, SmugMug,
-    StaleCatalog, StaleRevision, safe_url,
+    CatalogBusy, CatalogId, CatalogView, CollectionEntry, Ledger, LedgerError, Placed, Remembered,
+    SmugMug, StaleCatalog, StaleRevision, safe_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -115,8 +115,10 @@ pub(crate) struct Refreshed {
     pub(crate) create: Vec<String>,
     /// Collections with a gallery's name that aren't linked to it.
     pub(crate) unlinked: Vec<Unlinked>,
-    /// Photos left out because they were never published.
+    /// Photos the person set aside.
     pub(crate) aside: usize,
+    /// Photos left out of a gallery that lacked them from the start.
+    pub(crate) ignored: usize,
     /// Photos added to galleries' collections, by gallery.
     pub(crate) added: BTreeMap<String, Vec<String>>,
     /// Galleries whose folders aren't known.
@@ -307,7 +309,7 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
     // All of this comes first, so that what this run adds is never taken for
     // something the person did.
     if !view.remembered.known {
-        let (links, link_names, new_held, lists, list_known) = plan::seed(&view);
+        let (links, link_names, new_held, new_gaps, lists, list_known) = plan::seed(&view);
         let rev = ledger
             .seed(
                 &view.id,
@@ -316,12 +318,17 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
                 &links,
                 &link_names,
                 &new_held,
+                &new_gaps,
                 &lists,
                 &list_known,
             )
             .map_err(ledger_err)?;
         let mut held = view.remembered.held;
         held.extend(new_held);
+        let mut gaps = view.remembered.gaps;
+        for (photo, albums) in new_gaps {
+            gaps.entry(photo).or_default().extend(albums);
+        }
         view.remembered = Remembered {
             known: false,
             ready: false,
@@ -334,6 +341,8 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
             link_names,
             former: view.remembered.former,
             held,
+            gaps,
+            old_holds: view.remembered.old_holds,
             list_known,
             marked: view.remembered.marked,
         };
@@ -358,6 +367,17 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
         (plan::NEW, &new),
         (plan::NEVER, &work.aside),
     ] {
+        // The first refresh made it, so the person deleted it. It comes back
+        // once there is something to put in it.
+        let there = |c: &CollectionEntry| c.name == name && c.parent == Some(root);
+        if name == plan::NEVER
+            && wanted.is_empty()
+            && view.remembered.known
+            && plan::own_list(&view, name).is_none()
+            && !view.collections.values().any(there)
+        {
+            continue;
+        }
         let list = own(&mut tree, &view, ledger, &mut rev, name, root)?;
         let none = BTreeSet::new();
         let listed = view.members.get(&list).unwrap_or(&none);
@@ -576,6 +596,7 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         done.publish.insert(gallery, names(view, photos));
     }
     done.aside = work.aside.len();
+    done.ignored = work.ignored.len();
     for path in plan::replaced(view) {
         done.blocked_lists.push(format!(
             "{}'s gallery has another collection now, so nothing is published from this one. Move its photos there, or into a new collection.",

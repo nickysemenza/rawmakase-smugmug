@@ -86,15 +86,16 @@ fn photos_that_were_never_published_stay_out_until_the_person_says_so() {
          INSERT INTO collection_photos VALUES (51, 1), (51, 3), (52, 4);",
     );
     let first = refresh(&app, &*ledger).unwrap();
-    assert_eq!((first.aside, first.publish.len()), (2, 0));
-    assert_eq!(app.tree()[NEVER], [3, 4]);
+    // Trip has a gallery that lacks 3. Old has none, so 4 is set aside.
+    assert_eq!((first.ignored, first.aside, first.publish.len()), (1, 1, 0));
+    assert_eq!(app.tree()[NEVER], [4]);
 
     // Taking one out may be Undo, so only adding it to the other list counts.
     for _ in 0..2 {
-        take(&app, "Never published", 3);
+        take(&app, "Never published", 4);
         let undone = refresh(&app, &*ledger).unwrap();
-        assert_eq!((undone.aside, undone.publish.len()), (2, 0));
-        assert_eq!(app.tree()[NEVER], [3, 4]);
+        assert_eq!((undone.aside, undone.publish.len()), (1, 0));
+        assert_eq!(app.tree()[NEVER], [4]);
     }
     put(&app, "Needs publishing", 3);
     let done = refresh(&app, &*ledger).unwrap();
@@ -393,7 +394,7 @@ fn a_restored_catalog_starts_over_and_publishes_nothing_by_itself() {
     let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
     assert!(err.message.contains("refresh first"), "{err:?}");
     let done = refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!((done.aside, done.publish.len()), (1, 0));
+    assert_eq!((done.ignored, done.publish.len()), (1, 0));
     h.host.finish().unwrap();
 }
 

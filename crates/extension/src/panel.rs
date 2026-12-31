@@ -1257,6 +1257,10 @@ fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Co
         let help = "Held back from new Sync uploads. To publish one, add it to Needs publishing.";
         row(plan::NEVER, photos(done.aside), vec![help.into()]);
     }
+    if done.ignored > 0 {
+        let help = "Already missing from a gallery when syncing began, so left that way. Nothing to do. To send one, add it to Needs publishing.";
+        row("Old gaps", photos(done.ignored), vec![help.into()]);
+    }
     if !done.link_doubts.is_empty() {
         let total = format!("{} left out", done.link_doubts.len(),);
         row("In doubt", total, done.link_doubts.clone());

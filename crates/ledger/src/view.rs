@@ -163,6 +163,7 @@ pub(crate) fn read_ledger(
         .remembered
         .held
         .iter()
+        .chain(view.remembered.gaps.keys())
         .chain(view.remembered.marked.iter())
     {
         if let Some(info) = by_id.get(&pid) {
@@ -231,7 +232,7 @@ fn read_remembered(
 ) -> Result<Remembered, LedgerError> {
     let mut rem = Remembered::default();
 
-    // Holds and marks are keyed by photo UUID and survive catalog swaps and restores.
+    // Holds, gaps and marks are keyed by photo UUID and survive catalog swaps and restores.
     let mut stmt = ledger.prepare("SELECT photo_uuid FROM held")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let uuid = row?;
@@ -239,6 +240,16 @@ fn read_remembered(
             rem.held.insert(photo.id);
         }
     }
+
+    let mut stmt = ledger.prepare("SELECT photo_uuid, album FROM gaps")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (uuid, album) = row?;
+        if let Some(photo) = by_uuid.get(&uuid) {
+            rem.gaps.entry(photo.id).or_default().insert(album);
+        }
+    }
+    let old_holds = "SELECT EXISTS (SELECT 1 FROM old_holds)";
+    rem.old_holds = ledger.query_row(old_holds, [], |r| r.get(0))?;
 
     let mut stmt = ledger.prepare("SELECT photo_uuid FROM marked")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {

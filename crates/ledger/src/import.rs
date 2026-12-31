@@ -163,12 +163,19 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
              SELECT ?1 FROM held WHERE photo_uuid = ?2",
         )?;
         let mut hold_delete = tx.prepare("DELETE FROM held WHERE photo_uuid = ?1")?;
+        let mut gap_insert = tx.prepare(
+            "INSERT OR IGNORE INTO gaps (photo_uuid, album)
+             SELECT ?1, album FROM gaps WHERE photo_uuid = ?2",
+        )?;
+        let mut gap_delete = tx.prepare("DELETE FROM gaps WHERE photo_uuid = ?1")?;
         let mut moved_state = false;
         for (old_uuid, new_uuid) in moved_uuids {
             mark_insert.execute(params![new_uuid, old_uuid])?;
             moved_state |= mark_delete.execute([old_uuid])? > 0;
             hold_insert.execute(params![new_uuid, old_uuid])?;
             moved_state |= hold_delete.execute([old_uuid])? > 0;
+            gap_insert.execute(params![new_uuid, old_uuid])?;
+            moved_state |= gap_delete.execute([old_uuid])? > 0;
         }
         if moved_state {
             tx.execute(

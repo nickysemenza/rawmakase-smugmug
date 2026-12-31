@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::{
-    Album, CatalogId, CatalogView, Claim, Creation, CreationClaim, Gate, Ledger, LedgerError,
+    Album, CatalogId, CatalogView, Claim, Creation, CreationClaim, Gaps, Gate, Ledger, LedgerError,
     MatchReport, Observed, OwnList, Placed, PublishedCopy, RemoteImage, SendKind, Sending,
     StaleCatalog, StaleRevision, WrongOwner, safe_url,
 };
@@ -21,7 +21,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 /// The oldest version `open` brings up to date.
 const OLDEST_UPGRADED: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,6 +95,18 @@ CREATE TABLE IF NOT EXISTS creations (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_creations_unsettled
     ON creations (parent, folder, name)
     WHERE state = 'unsettled';
+";
+
+// Schema v6 tells the photos the person set aside (`held`) from the albums that
+// lacked one from the start (`gaps`). `old_holds` has a row until a refresh has
+// sorted the holds of v5, which didn't.
+const V6_TABLES_SQL: &str = "
+CREATE TABLE IF NOT EXISTS gaps (
+    photo_uuid TEXT NOT NULL,
+    album TEXT NOT NULL,
+    PRIMARY KEY (photo_uuid, album)
+);
+CREATE TABLE IF NOT EXISTS old_holds (id INTEGER PRIMARY KEY CHECK (id = 1));
 ";
 
 const UPGRADE_4_TO_5_ALTERS: &str = "
@@ -531,6 +543,24 @@ fn resolve_checked_uuids(
     }
 }
 
+fn put_gaps(
+    tx: &Transaction<'_>,
+    gaps: &Gaps,
+    uuids: &BTreeMap<i64, String>,
+) -> Result<(), LedgerError> {
+    let mut stmt = tx.prepare("INSERT OR IGNORE INTO gaps (photo_uuid, album) VALUES (?1, ?2)")?;
+    for (id, albums) in gaps {
+        for (uuid, album) in uuids
+            .get(id)
+            .into_iter()
+            .flat_map(|u| albums.iter().map(move |a| (u, a)))
+        {
+            stmt.execute([uuid, &uri::canonical_api_album(album)?])?;
+        }
+    }
+    Ok(())
+}
+
 fn put_list_known(
     tx: &Transaction<'_>,
     collection: i64,
@@ -723,6 +753,7 @@ impl Store {
                 if cur == 0 {
                     tx.execute_batch(BASE_SCHEMA_SQL)?;
                     tx.execute_batch(V5_TABLES_SQL)?;
+                    tx.execute_batch(V6_TABLES_SQL)?;
                     cur = SCHEMA_VERSION;
                 } else {
                     if cur == 3 {
@@ -736,6 +767,13 @@ impl Store {
                             tx.execute("INSERT INTO legacy VALUES (1)", [])?;
                         }
                         cur = 5;
+                    }
+                    if cur == 5 {
+                        tx.execute_batch(V6_TABLES_SQL)?;
+                        if opened == 5 {
+                            tx.execute("INSERT INTO old_holds VALUES (1)", [])?;
+                        }
+                        cur = 6;
                     }
                 }
                 if cur != SCHEMA_VERSION {
@@ -1002,6 +1040,7 @@ impl Ledger for Store {
         links: &BTreeMap<i64, String>,
         link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
+        gaps: &Gaps,
         lists: &BTreeMap<i64, OwnList>,
         list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
@@ -1028,7 +1067,8 @@ impl Ledger for Store {
             return Err(Box::new(StaleRevision));
         }
         let same_path = saved.as_ref().is_some_and(|(p, _)| p == path);
-        let uuids = resolve_checked_uuids(&catalog.path, fingerprint, held)?;
+        let ids = held.iter().chain(gaps.keys()).copied().collect();
+        let uuids = resolve_checked_uuids(&catalog.path, fingerprint, &ids)?;
 
         let next_rev = revision + 1;
         let file = view::file_number(&catalog.path);
@@ -1067,6 +1107,7 @@ impl Ledger for Store {
                 )?;
             }
         }
+        put_gaps(&tx, gaps, &uuids)?;
         for (&col, photos) in list_known {
             put_list_known(&tx, col, photos.iter().map(|(&p, &c)| (p, c)))?;
         }
@@ -1100,6 +1141,8 @@ impl Ledger for Store {
             .hold
             .iter()
             .chain(observed.release.iter())
+            .chain(observed.ignore.keys())
+            .chain(observed.unignore.keys())
             .chain(observed.marked.iter())
             .chain(observed.unmarked.iter())
             .copied()
@@ -1172,6 +1215,17 @@ impl Ledger for Store {
                 )?;
             }
         }
+        for (id, albums) in &observed.unignore {
+            if let Some(uuid) = uuids.get(id) {
+                for album in albums {
+                    tx.execute(
+                        "DELETE FROM gaps WHERE photo_uuid = ?1 AND album = ?2",
+                        [uuid, album],
+                    )?;
+                }
+            }
+        }
+        put_gaps(&tx, &observed.ignore, &uuids)?;
         for id in &observed.marked {
             if let Some(uuid) = uuids.get(id) {
                 tx.execute(
@@ -1223,7 +1277,7 @@ impl Ledger for Store {
                 tx.execute("DELETE FROM list_known WHERE collection = ?1", [list])?;
                 put_list_known(&tx, *list, photos.iter().map(|&p| (p, true)))?;
             }
-            tx.execute("DELETE FROM legacy", [])?;
+            tx.execute_batch("DELETE FROM legacy; DELETE FROM old_holds;")?;
         }
         tx.commit()?;
         Ok(next_rev)

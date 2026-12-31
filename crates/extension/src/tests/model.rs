@@ -182,6 +182,7 @@ impl Ledger for ReopenableLedger {
         links: &BTreeMap<i64, String>,
         link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
+        gaps: &contract::Gaps,
         lists: &BTreeMap<i64, contract::OwnList>,
         list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
@@ -193,6 +194,7 @@ impl Ledger for ReopenableLedger {
                 links,
                 link_names,
                 held,
+                gaps,
                 lists,
                 list_known,
             )
@@ -470,6 +472,8 @@ struct Oracle {
     published: BTreeMap<String, BTreeSet<i64>>,
     /// Photos currently held back from Sync uploads.
     held: BTreeSet<i64>,
+    /// Galleries that lacked a photo when first seen, and don't get it from Sync.
+    gaps: BTreeSet<(i64, String)>,
     /// Photos manually marked by hand for republishing (kept until sent or
     /// explicitly taken out of a confirmed `Needs republishing` list).
     marked: BTreeSet<i64>,
@@ -515,6 +519,7 @@ impl Oracle {
             gallery_paths: BTreeMap::new(),
             published: BTreeMap::new(),
             held: BTreeSet::new(),
+            gaps: BTreeSet::new(),
             marked: BTreeSet::new(),
             list_known: BTreeMap::new(),
             arrived_uploads: BTreeSet::new(),
@@ -724,8 +729,11 @@ impl Oracle {
                 if let Some(ps) = self.published.get(album) {
                     unpublished.retain(|p| !ps.contains(p));
                 }
+                let gaps = unpublished.into_iter().map(|p| (p, album.clone()));
+                self.gaps.extend(gaps);
+            } else {
+                self.held.extend(unpublished);
             }
-            self.held.extend(unpublished);
         }
         self.list_known.clear();
         for (&col_id, &ident) in &snap.identities {
@@ -838,11 +846,16 @@ impl Oracle {
             let mut photos = members.get(&col_id).cloned().unwrap_or_default();
             if self.link_is_itself(snap, col_id, ident)
                 && let Some((_, album, _)) = self.identity_album.get(&ident)
-                && let Some(ps) = self.published.get(album)
             {
-                photos.retain(|p| !ps.contains(p));
+                if let Some(ps) = self.published.get(album) {
+                    photos.retain(|p| !ps.contains(p));
+                }
+                photos.retain(|p| !self.held.contains(p));
+                let gaps = photos.into_iter().map(|p| (p, album.clone()));
+                self.gaps.extend(gaps);
+            } else {
+                self.held.extend(photos);
             }
-            self.held.extend(photos);
         }
         for (col_id, _) in self.active_lists_for(snap, NEVER) {
             if let Some(m) = members.get(&col_id) {
@@ -920,8 +933,18 @@ impl Oracle {
         let released = &fresh_new - &fresh_never;
         for p in released {
             self.held.remove(&p);
+            self.gaps.retain(|(photo, _)| *photo != p);
         }
         self.held.extend(fresh_never);
+        // Taking a photo out of the gallery's collection ends its gap there.
+        for (&col_id, &ident) in &snap.identities {
+            if self.link_is_itself(snap, col_id, ident)
+                && let Some((_, album, _)) = self.identity_album.get(&ident)
+            {
+                let there = mem(col_id);
+                self.gaps.retain(|(p, a)| a != album || there.contains(p));
+            }
+        }
 
         let published = self.all_published();
         let mut fresh_edited = BTreeSet::new();
@@ -1802,6 +1825,14 @@ impl World {
                         );
                         o.violations.push(msg);
                     }
+                    // Nor one into a gallery that lacked it from the start.
+                    if o.gaps.contains(&(photo_id, album.to_owned())) {
+                        let msg = format!(
+                            "INV_GAP: Sync uploaded photo {photo_id} to {album} (gaps={:?})",
+                            o.gaps
+                        );
+                        o.violations.push(msg);
+                    }
                     // Nothing uploaded to a gallery other than that of the confirmed identity it is in.
                     let valid = snap.identities.iter().any(|(&col_id, &ident)| {
                         o.identity_album
@@ -2137,24 +2168,14 @@ impl World {
                 )
             };
             // After a clean refresh, Never published equals the held set exactly.
-            let Some(never_id) = never_id else {
-                let o = self.oracle.lock().unwrap();
-                let msg = format!(
-                    "INV_CLEAN: no active Never published list after clean refresh\nview lists={:?}\no.active_list={:?}\no.ever_list={:?}\nsnap cols={:?}\nsnap idents={:?}",
-                    view_after.remembered.lists,
-                    o.active_list,
-                    o.ever_list,
-                    snap_after.collections,
-                    snap_after.identities,
-                );
-                drop(o);
-                self.fail(&msg);
-            };
+            // One that the person deleted only comes back once there is a hold.
             let members = snap_after.members_map();
-            let actual_held = members.get(&never_id).cloned().unwrap_or_default();
+            let actual_held = never_id
+                .and_then(|id| members.get(&id).cloned())
+                .unwrap_or_default();
             if actual_held != expected_held {
                 self.fail(&format!(
-                    "INV_CLEAN: Never published (id={never_id}) shows {actual_held:?}, oracle expects held={expected_held:?} (ledger held={:?})",
+                    "INV_CLEAN: Never published (id={never_id:?}) shows {actual_held:?}, oracle expects held={expected_held:?} (ledger held={:?})",
                     view_after.remembered.held
                 ));
             }

@@ -30,6 +30,8 @@ fn a_held_photo_doesnt_go_to_another_gallery_until_released() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Never published", 3);
     let first = refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(first.aside, 1);
     collection(&app, "collection", "Friends", "SmugMug");
@@ -151,7 +153,7 @@ fn a_photo_set_aside_by_a_new_start_isnt_sent() {
     h.begin(1, json!({"action":"Sync galleries"})).unwrap();
     app.sql("UPDATE meta SET value='500'");
     let now = refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!(now.aside, 1);
+    assert_eq!(now.ignored, 1);
     h.file(0, "3.jpg", Some("u3")).unwrap();
     let result = h.end(1, false).unwrap();
     assert!(sends(&h).is_empty(), "{:?} {now:?} {result:?}", sends(&h));
@@ -511,7 +513,7 @@ fn an_update_keeps_the_collections_an_earlier_build_went_by() {
     let record = rusqlite::Connection::open(record).unwrap();
     record.execute("INSERT INTO legacy VALUES (1)", []).unwrap();
     let done = refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!((done.aside, done.blocked.len()), (1, 0), "{done:?}");
+    assert_eq!((done.ignored, done.blocked.len()), (1, 0), "{done:?}");
     let links = h.ledger.view(&app.catalog).unwrap().remembered.links;
     assert_eq!(links[&51], TRIP);
     // What was there before stays out, and only what is added goes.
