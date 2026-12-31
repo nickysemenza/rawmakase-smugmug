@@ -141,6 +141,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
              SET photo_uuid = ?1
              WHERE image = ?2 AND photo_uuid = ?3",
         )?;
+        let mut moved_uuids: BTreeMap<&str, &str> = BTreeMap::new();
         for remap in &plan.image_remaps {
             let changed =
                 remap_stmt.execute(params![remap.new_uuid, remap.image, remap.old_uuid])?;
@@ -150,6 +151,16 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
                     remap.image, remap.old_uuid
                 )));
             }
+            moved_uuids.insert(&remap.old_uuid, &remap.new_uuid);
+        }
+        let mut mark_insert = tx.prepare(
+            "INSERT OR IGNORE INTO marked (photo_uuid)
+             SELECT ?1 FROM marked WHERE photo_uuid = ?2",
+        )?;
+        let mut mark_delete = tx.prepare("DELETE FROM marked WHERE photo_uuid = ?1")?;
+        for (old_uuid, new_uuid) in moved_uuids {
+            mark_insert.execute(params![new_uuid, old_uuid])?;
+            mark_delete.execute([old_uuid])?;
         }
     }
 
@@ -162,8 +173,10 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
             insert_stmt.execute(params![copy.image, copy.photo_uuid, copy.album, copy.url])?;
         }
     }
-    let mut gallery_stmt =
-        tx.prepare("INSERT OR REPLACE INTO galleries (album, path) VALUES (?1, ?2)")?;
+    let mut gallery_stmt = tx.prepare(
+        "INSERT INTO galleries (album, path) VALUES (?1, ?2)
+         ON CONFLICT (album) DO UPDATE SET path = excluded.path",
+    )?;
     for (album, path) in &plan.galleries {
         gallery_stmt.execute(params![album, serde_json::to_string(path)?])?;
     }

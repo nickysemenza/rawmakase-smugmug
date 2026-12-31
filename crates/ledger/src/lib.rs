@@ -1,24 +1,26 @@
 //! SQLite-backed record of which photo is published where.
 
+mod backup;
 mod import;
 mod plan_hash;
 mod uri;
 mod view;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::{
-    Album, CatalogView, Claim, Ledger, LedgerError, MatchReport, PublishedCopy, RemoteImage, Saved,
-    SendKind, Sending,
+    Album, CatalogId, CatalogView, Claim, Creation, CreationClaim, Ledger, LedgerError,
+    MatchReport, Observed, PublishedCopy, RemoteImage, SendKind, Sending,
 };
 use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 /// The oldest version `open` brings up to date.
 const OLDEST_UPGRADED: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,8 +33,56 @@ ALTER TABLE published_copies ADD COLUMN exported INTEGER;
 CREATE TABLE galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
 ";
 
+// Schema v5 adds one remembered catalog, one-to-one collection/gallery links,
+// per-catalog tracking tables, the SmugMug owner, and unsettled creation claims.
+const UPGRADE_4_TO_5: &str = "
+CREATE TABLE IF NOT EXISTS remembered_catalog (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    path TEXT NOT NULL,
+    collections INTEGER NOT NULL,
+    photos INTEGER NOT NULL,
+    ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS collection_links (
+    collection INTEGER PRIMARY KEY,
+    album TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS set_aside (
+    collection INTEGER NOT NULL,
+    photo INTEGER NOT NULL,
+    PRIMARY KEY (collection, photo)
+);
+CREATE TABLE IF NOT EXISTS seen (
+    collection INTEGER NOT NULL,
+    photo INTEGER NOT NULL,
+    PRIMARY KEY (collection, photo)
+);
+CREATE TABLE IF NOT EXISTS listed (
+    photo INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS marked (
+    photo_uuid TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS owner (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    member TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS creations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent TEXT NOT NULL,
+    name TEXT NOT NULL,
+    folder INTEGER NOT NULL CHECK (folder IN (0, 1)),
+    started INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'unsettled'
+        CHECK (state IN ('unsettled', 'created', 'abandoned'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_creations_unsettled
+    ON creations (parent, folder, name)
+    WHERE state = 'unsettled';
+";
+
 // `sends.settled` counts up as sends are settled: 1 for the first.
-const SCHEMA_SQL: &str = "
+const BASE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS published_copies (
     image TEXT PRIMARY KEY,
     photo_uuid TEXT NOT NULL,
@@ -79,6 +129,7 @@ CREATE INDEX IF NOT EXISTS idx_sends_settled
 const SEND_COLUMNS: &str = "id, photo_uuid, kind, album, image, backup_path, backup_md5, \
      file_name, file_md5, gallery, link, started";
 const COPY_COLUMNS: &str = "c.photo_uuid, c.album, c.image, c.url";
+const CREATION_COLUMNS: &str = "id, parent, name, folder, started";
 
 #[derive(Debug)]
 pub(crate) struct MessageError(String);
@@ -109,6 +160,11 @@ fn check_schema_version(version: u32) -> Result<(), LedgerError> {
     Ok(())
 }
 
+fn path_str(path: &Path) -> Result<&str, LedgerError> {
+    path.to_str()
+        .ok_or_else(|| err("catalog path is not valid UTF-8"))
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,10 +177,10 @@ fn sending_from_row(row: &Row<'_>) -> rusqlite::Result<Sending> {
         "upload" => SendKind::Upload,
         _ => SendKind::Replace {
             image: row.get("image")?,
-            backup: Saved {
-                path: PathBuf::from(row.get::<_, String>("backup_path")?),
-                md5: row.get("backup_md5")?,
-            },
+            before: row.get("backup_md5")?,
+            backup: row
+                .get::<_, Option<String>>("backup_path")?
+                .map(PathBuf::from),
         },
     };
     Ok(Sending {
@@ -149,6 +205,16 @@ fn copy_from_row(row: &Row<'_>) -> rusqlite::Result<PublishedCopy> {
     })
 }
 
+fn creation_from_row(row: &Row<'_>) -> rusqlite::Result<Creation> {
+    Ok(Creation {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        name: row.get(2)?,
+        folder: row.get::<_, i64>(3)? != 0,
+        started: row.get(4)?,
+    })
+}
+
 /// The oldest unsettled send that matches `filter`.
 fn unsettled_where(
     tx: &Transaction<'_>,
@@ -168,13 +234,22 @@ fn unsettled_where(
 
 /// Writes a send down; its `id` is given here.
 fn insert_send(tx: Transaction<'_>, mut sending: Sending) -> Result<Claim, LedgerError> {
-    let (kind, image, backup) = match &sending.what {
-        SendKind::Upload => ("upload", None, None),
-        SendKind::Replace { image, backup } => ("replace", Some(image), Some(backup)),
+    let (kind, image, backup_path, backup_md5) = match &sending.what {
+        SendKind::Upload => ("upload", None, None, None),
+        SendKind::Replace {
+            image,
+            before,
+            backup,
+        } => (
+            "replace",
+            Some(image.as_str()),
+            backup
+                .as_ref()
+                .map(|p| p.to_str().ok_or("backup path is not valid UTF-8"))
+                .transpose()?,
+            Some(before.as_str()),
+        ),
     };
-    let backup_path = backup
-        .map(|b| b.path.to_str().ok_or("backup path is not valid UTF-8"))
-        .transpose()?;
     tx.execute(
         "INSERT INTO sends (photo_uuid, kind, album, image, backup_path, backup_md5,
                             file_name, file_md5, gallery, link, started)
@@ -185,7 +260,7 @@ fn insert_send(tx: Transaction<'_>, mut sending: Sending) -> Result<Claim, Ledge
             sending.album,
             image,
             backup_path,
-            backup.map(|b| &b.md5),
+            backup_md5,
             sending.file_name,
             sending.file_md5,
             sending.gallery,
@@ -236,6 +311,54 @@ fn settle(
     Ok(true)
 }
 
+/// Verifies `catalog` is the currently seeded catalog and neither count went
+/// backwards.
+fn check_remembered_catalog(conn: &Connection, catalog: &CatalogId) -> Result<(), LedgerError> {
+    let path = path_str(&catalog.path)?;
+    let saved: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT path, collections, photos FROM remembered_catalog WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((saved_path, saved_cols, saved_photos)) = saved else {
+        return Err(err("no catalog has been seeded"));
+    };
+    if saved_path != path {
+        return Err(err(format!(
+            "catalog {path} is not the seeded catalog ({saved_path})"
+        )));
+    }
+    if catalog.collections < saved_cols || catalog.photos < saved_photos {
+        return Err(err(format!(
+            "catalog counts went backwards (got collections={}, photos={}; recorded collections={saved_cols}, photos={saved_photos})",
+            catalog.collections, catalog.photos
+        )));
+    }
+    Ok(())
+}
+
+/// Links `collection` and canonical `album` one-to-one. Repeating the exact
+/// same link is harmless; either side already linked otherwise is an error.
+fn insert_link(tx: &Transaction<'_>, collection: i64, album: &str) -> Result<(), LedgerError> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT album FROM collection_links WHERE collection = ?1",
+            [collection],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.as_deref() == Some(album) {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO collection_links (collection, album) VALUES (?1, ?2)",
+        params![collection, album],
+    )?;
+    Ok(())
+}
+
 /// SQLite implementation of [`contract::Ledger`].
 pub struct Store {
     conn: Mutex<Connection>,
@@ -245,6 +368,7 @@ impl Store {
     /// Opens or creates the ledger database at `path`.
     ///
     /// Refuses databases with a `user_version` newer than this build understands.
+    /// Before upgrading an existing database, writes a verified copy beside it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -261,6 +385,10 @@ impl Store {
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         check_schema_version(version)?;
 
+        if version > 0 && version < SCHEMA_VERSION {
+            backup::save_pre_upgrade_copy(&conn, path, version)?;
+        }
+
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
@@ -272,20 +400,49 @@ impl Store {
 
         if version < SCHEMA_VERSION {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            check_schema_version(version)?;
-            if version == 0 {
-                tx.execute_batch(SCHEMA_SQL)?;
-            } else if version < SCHEMA_VERSION {
-                tx.execute_batch(UPGRADE_3_TO_4)?;
+            let mut cur: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            check_schema_version(cur)?;
+            if cur < SCHEMA_VERSION {
+                if cur == 0 {
+                    tx.execute_batch(BASE_SCHEMA_SQL)?;
+                    tx.execute_batch(UPGRADE_4_TO_5)?;
+                    cur = SCHEMA_VERSION;
+                } else {
+                    if cur == 3 {
+                        tx.execute_batch(UPGRADE_3_TO_4)?;
+                        cur = 4;
+                    }
+                    if cur == 4 {
+                        tx.execute_batch(UPGRADE_4_TO_5)?;
+                        cur = 5;
+                    }
+                }
+                if cur != SCHEMA_VERSION {
+                    return Err(err(format!(
+                        "no migration path from ledger schema version {cur} to {SCHEMA_VERSION}"
+                    )));
+                }
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Once per UTC day, writes `published-YYYY-MM-DD.sqlite` into `folder` via
+    /// SQLite's backup API, through a temporary file and rename, and prunes
+    /// older files of that exact name pattern beyond `keep`. Calling it again
+    /// that day does nothing.
+    pub fn copy_daily(&self, folder: &Path, keep: usize) -> Result<(), LedgerError> {
+        let today = backup::today_daily_name();
+        if folder.join(&today).try_exists()? {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        backup::write_daily_copy(&conn, folder, &today, keep)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, LedgerError> {
@@ -406,7 +563,7 @@ impl Ledger for Store {
         photo_uuid: &str,
         image: &str,
         gallery: Option<&str>,
-        backup: &Saved,
+        before: &str,
         file_name: &str,
         file_md5: &str,
     ) -> Result<Claim, LedgerError> {
@@ -437,7 +594,8 @@ impl Ledger for Store {
                 album,
                 what: SendKind::Replace {
                     image,
-                    backup: backup.clone(),
+                    before: before.to_ascii_lowercase(),
+                    backup: None,
                 },
                 file_name: file_name.to_owned(),
                 file_md5: file_md5.to_ascii_lowercase(),
@@ -499,8 +657,272 @@ impl Ledger for Store {
     }
 
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
+        let catalog = view::read_catalog_with_retry(rawmakase)?;
         let mut conn = self.lock_conn()?;
-        view::read(&conn.transaction()?, rawmakase)
+        let tx = conn.transaction()?;
+        view::read_ledger(&tx, catalog)
+    }
+
+    fn seed(
+        &self,
+        catalog: &CatalogId,
+        links: &BTreeMap<i64, String>,
+        aside: &BTreeMap<i64, BTreeSet<i64>>,
+    ) -> Result<(), LedgerError> {
+        let path = path_str(&catalog.path)?;
+        let canonical_links: Vec<(i64, String)> = links
+            .iter()
+            .map(|(&col, album)| Ok((col, uri::canonical_api_album(album)?)))
+            .collect::<Result<_, LedgerError>>()?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute_batch(
+            "DELETE FROM collection_links;
+             DELETE FROM set_aside;
+             DELETE FROM seen;
+             DELETE FROM listed;
+             DELETE FROM marked;
+             DELETE FROM remembered_catalog;",
+        )?;
+        tx.execute(
+            "INSERT INTO remembered_catalog (id, path, collections, photos, ready)
+             VALUES (1, ?1, ?2, ?3, 0)",
+            params![path, catalog.collections, catalog.photos],
+        )?;
+        for (col, album) in &canonical_links {
+            tx.execute(
+                "INSERT INTO collection_links (collection, album) VALUES (?1, ?2)",
+                params![col, album],
+            )?;
+        }
+        for (&col, photos) in aside {
+            for &photo in photos {
+                tx.execute(
+                    "INSERT INTO set_aside (collection, photo) VALUES (?1, ?2)",
+                    params![col, photo],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError> {
+        let canonical_links: Vec<(i64, String)> = observed
+            .links
+            .iter()
+            .map(|(&col, album)| Ok((col, uri::canonical_api_album(album)?)))
+            .collect::<Result<_, LedgerError>>()?;
+
+        let marked_uuids = if observed.marked.is_empty() {
+            Vec::new()
+        } else {
+            // Check path and counts before opening the catalog file so wrong-catalog
+            // calls fail with the right reason without touching disk.
+            {
+                let conn = self.lock_conn()?;
+                check_remembered_catalog(&conn, catalog)?;
+            }
+            view::resolve_photo_uuids(&catalog.path, &observed.marked)?
+        };
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_remembered_catalog(&tx, catalog)?;
+        tx.execute(
+            "UPDATE remembered_catalog SET collections = ?1, photos = ?2 WHERE id = 1",
+            params![catalog.collections, catalog.photos],
+        )?;
+
+        for &col in &observed.gone {
+            tx.execute("DELETE FROM collection_links WHERE collection = ?1", [col])?;
+            tx.execute("DELETE FROM set_aside WHERE collection = ?1", [col])?;
+            tx.execute("DELETE FROM seen WHERE collection = ?1", [col])?;
+        }
+        for (col, album) in &canonical_links {
+            insert_link(&tx, *col, album)?;
+        }
+        for (&col, photos) in &observed.released {
+            for &photo in photos {
+                tx.execute(
+                    "DELETE FROM set_aside WHERE collection = ?1 AND photo = ?2",
+                    params![col, photo],
+                )?;
+            }
+        }
+        for uuid in &marked_uuids {
+            tx.execute(
+                "INSERT OR IGNORE INTO marked (photo_uuid) VALUES (?1)",
+                [uuid],
+            )?;
+        }
+        tx.execute("DELETE FROM seen", [])?;
+        for (&col, photos) in &observed.seen {
+            if observed.gone.contains(&col) {
+                continue;
+            }
+            for &photo in photos {
+                tx.execute(
+                    "INSERT INTO seen (collection, photo) VALUES (?1, ?2)",
+                    params![col, photo],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM listed", [])?;
+        for &photo in &observed.listed {
+            tx.execute("INSERT INTO listed (photo) VALUES (?1)", [photo])?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_remembered_catalog(&tx, catalog)?;
+        tx.execute(
+            "UPDATE remembered_catalog SET collections = ?1, photos = ?2, ready = 1 WHERE id = 1",
+            params![catalog.collections, catalog.photos],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn link(
+        &self,
+        catalog: &CatalogId,
+        collection: i64,
+        album: &str,
+        path: &[String],
+    ) -> Result<(), LedgerError> {
+        let album = uri::canonical_api_album(album)?;
+        let path_json = serde_json::to_string(path)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_remembered_catalog(&tx, catalog)?;
+        tx.execute(
+            "UPDATE remembered_catalog SET collections = ?1, photos = ?2 WHERE id = 1",
+            params![catalog.collections, catalog.photos],
+        )?;
+        insert_link(&tx, collection, &album)?;
+        tx.execute(
+            "INSERT INTO galleries (album, path) VALUES (?1, ?2)
+             ON CONFLICT (album) DO UPDATE SET path = excluded.path",
+            params![album, path_json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM marked WHERE photo_uuid = ?1", [photo_uuid])?;
+        Ok(())
+    }
+
+    fn is_member(
+        &self,
+        rawmakase: &Path,
+        collection: i64,
+        photo_uuid: &str,
+    ) -> Result<bool, LedgerError> {
+        view::is_member(rawmakase, collection, photo_uuid)
+    }
+
+    fn owner(&self, member: &str) -> Result<String, LedgerError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(stored) = tx
+            .query_row("SELECT member FROM owner WHERE id = 1", [], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(stored);
+        }
+        if member.is_empty() {
+            return Err(err("owner member name cannot be empty"));
+        }
+        tx.execute("INSERT INTO owner (id, member) VALUES (1, ?1)", [member])?;
+        tx.commit()?;
+        Ok(member.to_owned())
+    }
+
+    fn begin_creation(
+        &self,
+        parent: &str,
+        name: &str,
+        folder: bool,
+    ) -> Result<CreationClaim, LedgerError> {
+        let folder_flag = i64::from(folder);
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: Option<Creation> = tx
+            .query_row(
+                &format!(
+                    "SELECT {CREATION_COLUMNS} FROM creations
+                     WHERE state = 'unsettled' AND parent = ?1 AND folder = ?2 AND name = ?3
+                     ORDER BY id LIMIT 1"
+                ),
+                params![parent, folder_flag, name],
+                creation_from_row,
+            )
+            .optional()?;
+        if let Some(pending) = pending {
+            return Ok(CreationClaim::Unsettled(pending));
+        }
+
+        let started = unix_now();
+        tx.execute(
+            "INSERT INTO creations (parent, name, folder, started)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![parent, name, folder_flag, started],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(CreationClaim::Go(Creation {
+            id,
+            parent: parent.to_owned(),
+            name: name.to_owned(),
+            folder,
+            started,
+        }))
+    }
+
+    fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
+        let target = if created { "created" } else { "abandoned" };
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let was: Option<String> = tx
+            .query_row("SELECT state FROM creations WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(was) = was else {
+            return Err(err(format!("unknown creation id {id}")));
+        };
+        if was == target {
+            return Ok(());
+        }
+        if was != "unsettled" {
+            return Err(err(format!("creation {id} was already {was}")));
+        }
+        tx.execute(
+            "UPDATE creations SET state = ?1 WHERE id = ?2",
+            params![target, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn unsettled_creations(&self) -> Result<Vec<Creation>, LedgerError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {CREATION_COLUMNS} FROM creations WHERE state = 'unsettled' ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], creation_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn import(

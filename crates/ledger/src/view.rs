@@ -1,12 +1,13 @@
 //! What a RAWmakase catalog says about the published photos: which were edited
-//! since, and which collections they are in.
+//! since, which collections they are in, and what the ledger remembers for it.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
-use contract::{CatalogView, Gallery, LedgerError};
-use rusqlite::Transaction;
+use contract::{CatalogId, CatalogView, CollectionEntry, Gallery, LedgerError, Remembered};
+use rusqlite::{OptionalExtension, Transaction};
 
+use crate::err;
 use crate::import::{map_catalog_err, open_catalog_readonly, validate_rawmakase_catalog};
 
 /// The app writes in short bursts, during which its journal bars a reader.
@@ -15,24 +16,44 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(200);
 
 struct Photo {
     id: i64,
-    filename: String,
+    name: String,
     /// Seconds since 1970; `None` if RAWmakase holds no edit of its own.
     edited: Option<i64>,
 }
 
-pub(crate) fn read(ledger: &Transaction<'_>, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
+pub(crate) struct CatalogRead {
+    view: CatalogView,
+    by_uuid: HashMap<String, Photo>,
+}
+
+fn retry_catalog<T>(
+    path: &Path,
+    mut f: impl FnMut() -> Result<T, LedgerError>,
+) -> Result<T, LedgerError> {
     let mut tries = 1;
-    let (mut view, by_uuid) = loop {
-        match read_catalog(rawmakase) {
-            Err(_) if tries < TRIES => {
+    loop {
+        match f() {
+            Err(e) if tries < TRIES && path.exists() => {
                 tries += 1;
                 std::thread::sleep(BETWEEN_TRIES);
+                let _ = e;
             }
-            read => break read?,
+            read => return read,
         }
-    };
+    }
+}
 
-    let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+pub(crate) fn read_catalog_with_retry(rawmakase: &Path) -> Result<CatalogRead, LedgerError> {
+    retry_catalog(rawmakase, || read_catalog(rawmakase))
+}
+
+pub(crate) fn read_ledger(
+    ledger: &Transaction<'_>,
+    catalog: CatalogRead,
+) -> Result<CatalogView, LedgerError> {
+    let CatalogRead { mut view, by_uuid } = catalog;
+
+    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut stmt = ledger.prepare("SELECT album, path FROM galleries")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
         let (album, path) = row?;
@@ -47,14 +68,15 @@ pub(crate) fn read(ledger: &Transaction<'_>, rawmakase: &Path) -> Result<Catalog
                  WHERE s.image = c.image AND s.kind = 'upload' AND s.state = 'finished')
          FROM published_copies c ORDER BY c.album, c.image",
     )?;
-    let mut galleries: BTreeMap<String, (Option<String>, Vec<i64>)> = BTreeMap::new();
+    type GalleryAcc = (Option<String>, Vec<i64>, BTreeSet<i64>);
+    let mut galleries: BTreeMap<String, GalleryAcc> = BTreeMap::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let (uuid, album): (String, String) = (row.get(0)?, row.get(1)?);
         let (exported, uploaded): (Option<i64>, Option<String>) = (row.get(2)?, row.get(3)?);
-        let (name, photos) = galleries
+        let (name, photos, edited) = galleries
             .entry(album)
-            .or_insert_with(|| (uploaded.clone(), Vec::new()));
+            .or_insert_with(|| (uploaded.clone(), Vec::new(), BTreeSet::new()));
         *name = uploaded.filter(|_| name.is_some());
         let Some(photo) = by_uuid.get(&uuid) else {
             continue;
@@ -62,67 +84,310 @@ pub(crate) fn read(ledger: &Transaction<'_>, rawmakase: &Path) -> Result<Catalog
         photos.push(photo.id);
         view.names
             .entry(photo.id)
-            .or_insert_with(|| photo.filename.clone());
+            .or_insert_with(|| photo.name.clone());
+        view.uuids.entry(photo.id).or_insert_with(|| uuid.clone());
         // Both are whole seconds, so the same one can hide a later edit.
         if photo.edited.is_some() && photo.edited >= exported {
-            view.edited.insert(photo.id);
+            edited.insert(photo.id);
         }
     }
-    view.galleries = galleries
-        .into_iter()
-        .map(|(album, (name, photos))| Gallery {
-            path: paths.remove(&album).or(name.map(|n| vec![n])),
-            album,
-            photos,
-        })
-        .collect();
+
+    let mut all_galleries: BTreeMap<String, Gallery> = BTreeMap::new();
+    for (album, (name, photos, edited)) in galleries {
+        let path = paths.remove(&album).or(name.map(|n| vec![n]));
+        all_galleries.insert(
+            album.clone(),
+            Gallery {
+                album,
+                path,
+                photos,
+                edited,
+            },
+        );
+    }
+    for (album, path) in paths {
+        all_galleries.insert(
+            album.clone(),
+            Gallery {
+                album,
+                path: Some(path),
+                photos: Vec::new(),
+                edited: BTreeSet::new(),
+            },
+        );
+    }
+    view.galleries = all_galleries.into_values().collect();
+
+    view.remembered = read_remembered(ledger, &view.id, &by_uuid)?;
+
     Ok(view)
 }
 
-fn read_catalog(path: &Path) -> Result<(CatalogView, HashMap<String, Photo>), LedgerError> {
+fn read_remembered(
+    ledger: &Transaction<'_>,
+    id: &CatalogId,
+    by_uuid: &HashMap<String, Photo>,
+) -> Result<Remembered, LedgerError> {
+    let saved: Option<(String, i64, i64, i64)> = ledger
+        .query_row(
+            "SELECT path, collections, photos, ready FROM remembered_catalog WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((saved_path, saved_cols, saved_photos, ready)) = saved else {
+        return Ok(Remembered::default());
+    };
+    let Some(path_str) = id.path.to_str() else {
+        return Ok(Remembered::default());
+    };
+    if saved_path != path_str || id.collections < saved_cols || id.photos < saved_photos {
+        return Ok(Remembered::default());
+    }
+
+    let mut rem = Remembered {
+        seeded: true,
+        ready: ready != 0,
+        ..Default::default()
+    };
+
+    let mut stmt = ledger.prepare("SELECT collection, album FROM collection_links")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (col, album) = row?;
+        rem.links.insert(col, album);
+    }
+
+    let mut stmt = ledger.prepare("SELECT collection, photo FROM set_aside")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (col, photo) = row?;
+        rem.aside.entry(col).or_default().insert(photo);
+    }
+
+    let mut stmt = ledger.prepare("SELECT collection, photo FROM seen")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (col, photo) = row?;
+        rem.seen.entry(col).or_default().insert(photo);
+    }
+
+    let mut stmt = ledger.prepare("SELECT photo FROM listed")?;
+    for row in stmt.query_map([], |r| r.get(0))? {
+        rem.listed.insert(row?);
+    }
+
+    let mut stmt = ledger.prepare("SELECT photo_uuid FROM marked")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let uuid = row?;
+        if let Some(photo) = by_uuid.get(&uuid) {
+            rem.marked.insert(photo.id);
+        }
+    }
+
+    Ok(rem)
+}
+
+pub(crate) fn is_member(
+    rawmakase: &Path,
+    collection: i64,
+    photo_uuid: &str,
+) -> Result<bool, LedgerError> {
+    retry_catalog(rawmakase, || {
+        let conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
+        validate_rawmakase_catalog(&conn)?;
+        conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM photo_uuids u
+                 JOIN collection_photos cp ON cp.photo = u.photo
+                 WHERE u.uuid = ?1 AND cp.collection = ?2
+             )",
+            rusqlite::params![photo_uuid, collection],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_catalog_err(e, "RAWmakase"))
+    })
+}
+
+/// Resolves catalog photo ids to their UUIDs from `photo_uuids` in one read transaction.
+pub(crate) fn resolve_photo_uuids(
+    rawmakase: &Path,
+    photo_ids: &BTreeSet<i64>,
+) -> Result<Vec<String>, LedgerError> {
+    retry_catalog(rawmakase, || {
+        let mut conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
+        validate_rawmakase_catalog(&conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+        let mut stmt = tx
+            .prepare("SELECT uuid FROM photo_uuids WHERE photo = ?1")
+            .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+        let mut out = Vec::with_capacity(photo_ids.len());
+        for &id in photo_ids {
+            let uuid: Option<String> = stmt
+                .query_row([id], |r| r.get(0))
+                .optional()
+                .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+            let Some(uuid) = uuid.filter(|u| !u.trim().is_empty()) else {
+                return Err(err(format!(
+                    "photo {id} has no UUID in RAWmakase catalog {}",
+                    rawmakase.display()
+                )));
+            };
+            out.push(uuid);
+        }
+        Ok(out)
+    })
+}
+
+fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
     let mut conn = open_catalog_readonly(path, "RAWmakase")?;
     validate_rawmakase_catalog(&conn)?;
-    let read = || -> rusqlite::Result<_> {
+    let mut read = || -> rusqlite::Result<_> {
         let tx = conn.transaction()?;
+
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))?;
+        let has_meta: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        let meta_high = |key: &str| -> rusqlite::Result<Option<i64>> {
+            if !has_meta {
+                return Ok(None);
+            }
+            let val: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()?;
+            Ok(val.and_then(|v| v.parse::<i64>().ok()))
+        };
+        let max_collections: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM collections", [], |r| {
+                r.get(0)
+            })?;
+        let max_photos: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM photos", [], |r| r.get(0))?;
+        let id = CatalogId {
+            path: path.to_path_buf(),
+            collections: max_collections.max(meta_high("collection_id_high")?.unwrap_or(0)),
+            photos: max_photos.max(meta_high("photo_id_high")?.unwrap_or(0)),
+        };
+
         let mut view = CatalogView {
             photos: count as usize,
+            id,
             ..Default::default()
         };
-        let mut stmt = tx.prepare(
-            "SELECT u.uuid, p.id, p.filename, unixepoch(p.edited_at)
-             FROM photo_uuids u JOIN photos p ON p.id = u.photo",
-        )?;
-        let photos = stmt
+
+        let has_copy_name = table_has_column(&tx, "photos", "copy_name")?;
+        let photo_sql = if has_copy_name {
+            "SELECT u.uuid, p.id, p.filename, p.master_id, p.copy_name, unixepoch(p.edited_at)
+             FROM photo_uuids u JOIN photos p ON p.id = u.photo"
+        } else {
+            "SELECT u.uuid, p.id, p.filename, p.master_id, '', unixepoch(p.edited_at)
+             FROM photo_uuids u JOIN photos p ON p.id = u.photo"
+        };
+        let mut stmt = tx.prepare(photo_sql)?;
+        let mut by_uuid: HashMap<String, Photo> = HashMap::new();
+        let mut by_id: HashMap<i64, (String, String)> = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let uuid: String = r.get(0)?;
+            let pid: i64 = r.get(1)?;
+            let filename: String = r.get(2)?;
+            let master_id: Option<i64> = r.get(3)?;
+            let copy_name: Option<String> = r.get(4)?;
+            let edited: Option<i64> = r.get(5)?;
+            let name = display_name(&filename, master_id, copy_name.as_deref());
+            by_id.insert(pid, (uuid.clone(), name.clone()));
+            by_uuid.insert(
+                uuid,
+                Photo {
+                    id: pid,
+                    name,
+                    edited,
+                },
+            );
+        }
+        drop(rows);
+        drop(stmt);
+
+        let has_kind = table_has_column(&tx, "collections", "kind")?;
+        let col_sql = if has_kind {
+            "SELECT id, name, parent, COALESCE(kind, '') FROM collections"
+        } else {
+            "SELECT id, name, parent, '' FROM collections"
+        };
+        let mut stmt = tx.prepare(col_sql)?;
+        view.collections = stmt
             .query_map([], |r| {
-                let (id, filename, edited) = (r.get(1)?, r.get(2)?, r.get(3)?);
+                let raw_kind: String = r.get(3)?;
                 Ok((
                     r.get(0)?,
-                    Photo {
-                        id,
-                        filename,
-                        edited,
+                    CollectionEntry {
+                        name: r.get(1)?,
+                        parent: r.get(2)?,
+                        kind: collection_kind(&raw_kind),
                     },
                 ))
             })?
             .collect::<Result<_, _>>()?;
-        let mut stmt = tx.prepare("SELECT id, name, parent FROM collections")?;
-        view.collections = stmt
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
         // As the app lists them: one whose set is gone is at the top.
         let ids: BTreeSet<i64> = view.collections.keys().copied().collect();
-        for (id, (_, parent)) in &mut view.collections {
-            *parent = parent.filter(|p| ids.contains(p) && p != id);
+        for (cid, entry) in &mut view.collections {
+            entry.parent = entry.parent.filter(|p| ids.contains(p) && p != cid);
         }
+
         let mut stmt = tx.prepare("SELECT collection, photo FROM collection_photos")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let members: &mut BTreeSet<i64> = view.members.entry(row.get(0)?).or_default();
-            members.insert(row.get(1)?);
+            let col: i64 = row.get(0)?;
+            let photo: i64 = row.get(1)?;
+            view.members.entry(col).or_default().insert(photo);
+            if let Some((uuid, name)) = by_id.get(&photo) {
+                view.uuids.entry(photo).or_insert_with(|| uuid.clone());
+                view.names.entry(photo).or_insert_with(|| name.clone());
+            }
         }
-        Ok((view, photos))
+        drop(rows);
+        drop(stmt);
+
+        Ok(CatalogRead { view, by_uuid })
     };
-    let mut read = read;
     read().map_err(|e| map_catalog_err(e, "RAWmakase"))
+}
+
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn display_name(filename: &str, master_id: Option<i64>, copy_name: Option<&str>) -> String {
+    if master_id.is_some() {
+        let copy = copy_name.map(str::trim).unwrap_or("");
+        if copy.is_empty() {
+            format!("{filename} (copy)")
+        } else {
+            format!("{filename} ({copy})")
+        }
+    } else {
+        filename.to_owned()
+    }
+}
+
+fn collection_kind(raw: &str) -> String {
+    match raw {
+        "com.adobe.ag.library.group" => "set".into(),
+        "com.adobe.ag.library.collection" => "collection".into(),
+        "com.adobe.ag.library.smart_collection" => "smart".into(),
+        other => other.into(),
+    }
 }

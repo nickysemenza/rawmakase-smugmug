@@ -1,12 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use contract::{Album, Claim, Ledger, LedgerError, PublishedCopy, RemoteImage, Saved, SendKind};
+use contract::{
+    Album, CatalogId, Claim, CollectionEntry, CreationClaim, Ledger, LedgerError, Observed,
+    PublishedCopy, Remembered, RemoteImage, SendKind,
+};
 use ledger::Store;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use tempfile::TempDir;
 
 /// Claims right after the album was listed.
@@ -16,7 +19,7 @@ trait ClaimNow {
         &self,
         uuid: &str,
         image: &str,
-        backup: &Saved,
+        before: &str,
         md5: &str,
     ) -> Result<Claim, LedgerError>;
 }
@@ -30,10 +33,10 @@ impl ClaimNow for Store {
         &self,
         uuid: &str,
         image: &str,
-        backup: &Saved,
+        before: &str,
         md5: &str,
     ) -> Result<Claim, LedgerError> {
-        self.begin_replacement(uuid, image, None, backup, "a.jpg", md5)
+        self.begin_replacement(uuid, image, None, before, "a.jpg", md5)
     }
 }
 
@@ -545,16 +548,13 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     store.abandon(retry.id).unwrap();
 
     // Replacement on wrong photo_uuid or unrecorded image -> Changed.
-    let backup = Saved {
-        path: PathBuf::from("/backups/orig-img1.jpg"),
-        md5: "11111111111111111111111111111111".into(),
-    };
+    let before = "11111111111111111111111111111111";
     assert_eq!(
         store
             .claim_replacement(
                 "u-wrong",
                 "/api/v2/image/IMG1",
-                &backup,
+                before,
                 "22222222222222222222222222222222"
             )
             .unwrap(),
@@ -565,7 +565,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
             .claim_replacement(
                 "u1",
                 "/api/v2/image/MISSING",
-                &backup,
+                before,
                 "22222222222222222222222222222222"
             )
             .unwrap(),
@@ -577,7 +577,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         .claim_replacement(
             "u1",
             "/api/v2/image/IMG1-3",
-            &backup,
+            "11111111111111111111111111111111",
             "22222222222222222222222222222222",
         )
         .unwrap()
@@ -589,7 +589,8 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         rep.what,
         SendKind::Replace {
             image: "/api/v2/image/IMG1".into(),
-            backup: backup.clone(),
+            before: before.into(),
+            backup: None,
         }
     );
     // Same image (even for another photo) -> Unsettled.
@@ -598,7 +599,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
             .claim_replacement(
                 "u-other",
                 "/api/v2/image/IMG1",
-                &backup,
+                before,
                 "33333333333333333333333333333333"
             )
             .unwrap(),
@@ -621,17 +622,17 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
     // abandon never undoes a finished replacement.
     assert!(store.abandon(rep.id).is_err());
 
-    // Settled rows remain as history, including replacement's backup path and MD5,
+    // Settled rows remain as history, storing `before` in `backup_md5` and NULL in `backup_path`,
     // and partial unique indexes enforce unsettled uniqueness directly in SQLite.
     let raw = Connection::open(&db_path).unwrap();
-    let (bp, bm, state): (String, String, String) = raw
+    let (bp, bm, state): (Option<String>, String, String) = raw
         .query_row(
             "SELECT backup_path, backup_md5, state FROM sends WHERE id = ?1",
             [rep.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(bp, "/backups/orig-img1.jpg");
+    assert_eq!(bp, None);
     assert_eq!(bm, "11111111111111111111111111111111");
     assert_eq!(state, "finished");
 
@@ -665,7 +666,7 @@ fn sends_upload_replacement_claims_finish_abandon_and_history() {
         .claim_replacement(
             "u1",
             "/api/v2/image/IMG1",
-            &backup,
+            before,
             "66666666666666666666666666666666",
         )
         .unwrap()
@@ -772,13 +773,9 @@ fn malformed_image_and_album_uris_are_refused() {
                 .is_err(),
             "expected malformed image {bad_image:?} to be refused in finish_upload"
         );
-        let backup = Saved {
-            path: PathBuf::from("/b.jpg"),
-            md5: "00".into(),
-        };
         assert!(
             store
-                .claim_replacement("u1", bad_image, &backup, "abcd")
+                .claim_replacement("u1", bad_image, "00", "abcd")
                 .is_err(),
             "expected malformed image {bad_image:?} to be refused in begin_replacement"
         );
@@ -2009,12 +2006,8 @@ fn bytes_that_reached_the_album_after_it_was_listed_are_already_there() {
     // A replacement puts new bytes there too.
     let relisted = store.mark().unwrap();
     assert!(relisted > listed);
-    let backup = Saved {
-        path: PathBuf::from("/b.jpg"),
-        md5: "aaaa".into(),
-    };
     let Claim::Go(edit) = store
-        .claim_replacement("u1", "/api/v2/image/IMG1", &backup, "cccc")
+        .claim_replacement("u1", "/api/v2/image/IMG1", "aaaa", "cccc")
         .unwrap()
     else {
         panic!("expected Go");
@@ -2033,40 +2026,323 @@ fn bytes_that_reached_the_album_after_it_was_listed_are_already_there() {
     ));
 }
 
-const VIEW_TABLES: &str = "ALTER TABLE photos ADD COLUMN edited_at TEXT;
-     CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
-     CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);";
+const VIEW_TABLES: &str = "ALTER TABLE photos ADD COLUMN copy_name TEXT NOT NULL DEFAULT '';
+     ALTER TABLE photos ADD COLUMN edited_at TEXT;
+     CREATE TABLE collections (
+         id INTEGER PRIMARY KEY,
+         name TEXT NOT NULL,
+         parent INTEGER,
+         kind TEXT NOT NULL DEFAULT 'com.adobe.ag.library.collection'
+     );
+     CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);
+     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+const V3_SCHEMA: &str = "
+CREATE TABLE published_copies (
+    image TEXT PRIMARY KEY,
+    photo_uuid TEXT NOT NULL,
+    album TEXT NOT NULL,
+    url TEXT
+);
+CREATE INDEX idx_published_copies_photo_album
+    ON published_copies (photo_uuid, album);
+CREATE TABLE sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_uuid TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('upload', 'replace')),
+    album TEXT NOT NULL,
+    image TEXT,
+    backup_path TEXT,
+    backup_md5 TEXT,
+    file_name TEXT NOT NULL,
+    file_md5 TEXT NOT NULL,
+    gallery TEXT,
+    link TEXT,
+    started INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'unsettled'
+        CHECK(state IN ('unsettled', 'finished', 'abandoned')),
+    settled INTEGER
+);
+CREATE UNIQUE INDEX idx_sends_unsettled_photo
+    ON sends (photo_uuid)
+    WHERE state = 'unsettled';
+CREATE UNIQUE INDEX idx_sends_unsettled_image
+    ON sends (image)
+    WHERE state = 'unsettled' AND image IS NOT NULL;
+CREATE UNIQUE INDEX idx_sends_unsettled_upload_album_md5
+    ON sends (album, file_md5)
+    WHERE state = 'unsettled' AND kind = 'upload';
+CREATE INDEX idx_sends_album_md5 ON sends (album, file_md5);
+CREATE INDEX idx_sends_settled ON sends (settled);
+PRAGMA user_version = 3;
+";
+
+const V4_SCHEMA: &str = "
+CREATE TABLE published_copies (
+    image TEXT PRIMARY KEY,
+    photo_uuid TEXT NOT NULL,
+    album TEXT NOT NULL,
+    url TEXT,
+    exported INTEGER
+);
+CREATE TABLE galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
+CREATE INDEX idx_published_copies_photo_album
+    ON published_copies (photo_uuid, album);
+CREATE TABLE sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_uuid TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('upload', 'replace')),
+    album TEXT NOT NULL,
+    image TEXT,
+    backup_path TEXT,
+    backup_md5 TEXT,
+    file_name TEXT NOT NULL,
+    file_md5 TEXT NOT NULL,
+    gallery TEXT,
+    link TEXT,
+    started INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'unsettled'
+        CHECK(state IN ('unsettled', 'finished', 'abandoned')),
+    settled INTEGER
+);
+CREATE UNIQUE INDEX idx_sends_unsettled_photo
+    ON sends (photo_uuid)
+    WHERE state = 'unsettled';
+CREATE UNIQUE INDEX idx_sends_unsettled_image
+    ON sends (image)
+    WHERE state = 'unsettled' AND image IS NOT NULL;
+CREATE UNIQUE INDEX idx_sends_unsettled_upload_album_md5
+    ON sends (album, file_md5)
+    WHERE state = 'unsettled' AND kind = 'upload';
+CREATE INDEX idx_sends_album_md5 ON sends (album, file_md5);
+CREATE INDEX idx_sends_settled ON sends (settled);
+PRAGMA user_version = 4;
+";
 
 #[test]
-fn a_version_3_ledger_is_upgraded_in_place() {
+fn fresh_database_is_version_5_without_pre_upgrade_copy() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("published.sqlite");
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.published_photos().unwrap(), 0);
+    assert!(store.unsettled().unwrap().is_empty());
+    assert!(store.unsettled_creations().unwrap().is_empty());
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    assert!(!dir.path().join("published-v0.sqlite").exists());
+    assert!(!dir.path().join("published-v4.sqlite").exists());
+}
+
+#[test]
+fn a_version_3_ledger_is_upgraded_in_place_with_verified_backup() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("ledger.sqlite");
-    let store = Store::open(&path).unwrap();
-    record_via_upload(&store, "u1", "/api/v2/album/A", "/api/v2/image/K1", None);
-    let copies = store.copies_of("u1").unwrap();
-    drop(store);
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "INSERT INTO published_copies (image, photo_uuid, album)
-             VALUES ('/api/v2/image/K2', 'u2', '/api/v2/album/A');
-         ALTER TABLE published_copies DROP COLUMN exported;
-         DROP TABLE galleries;
-         PRAGMA user_version = 3;",
-    )
-    .unwrap();
-    drop(conn);
-
-    for _ in 0..2 {
-        assert_eq!(Store::open(&path).unwrap().copies_of("u1").unwrap(), copies);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V3_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO published_copies (image, photo_uuid, album, url)
+             VALUES ('/api/v2/image/K1', 'u1', '/api/v2/album/A', 'https://example.com/k1'),
+                    ('/api/v2/image/K2', 'u2', '/api/v2/album/A', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sends (photo_uuid, kind, album, image, file_name, file_md5, started, state, settled)
+             VALUES ('u1', 'upload', '/api/v2/album/A', '/api/v2/image/K1', 'a.jpg', 'aaaa', 100, 'finished', 1)",
+            [],
+        )
+        .unwrap();
     }
+
+    // Re-opening after upgrade must be idempotent and not create extra copies.
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.copies_of("u1").unwrap().len(), 1);
+        assert_eq!(store.copies_of("u2").unwrap().len(), 1);
+    }
+
+    // Main DB is now v5, with exported = NULL on migrated copies.
     let conn = Connection::open(&path).unwrap();
+    let ver: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 5);
     let exported = |image: &str| -> Option<i64> {
-        let sql = "SELECT exported FROM published_copies WHERE image = ?1";
-        conn.query_row(sql, [image], |r| r.get(0)).unwrap()
+        conn.query_row(
+            "SELECT exported FROM published_copies WHERE image = ?1",
+            [image],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
-    // When a send started says nothing of when its file was exported.
     assert_eq!(exported("/api/v2/image/K1"), None);
     assert_eq!(exported("/api/v2/image/K2"), None);
+
+    // Pre-upgrade copy exists, opens cleanly, has user_version 3 and old rows.
+    let backup = dir.path().join("ledger-v3.sqlite");
+    assert!(backup.exists());
+    assert!(!dir.path().join("ledger-v3-2.sqlite").exists());
+    let bconn = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let bver: u32 = bconn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(bver, 3);
+    let count: i64 = bconn
+        .query_row("SELECT COUNT(*) FROM published_copies", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn a_version_4_ledger_upgrades_and_preserves_unsettled_replacement_with_backup() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("published.sqlite");
+    // Pre-populate published-v4.sqlite so the upgrade must pick a different free name
+    // and never overwrite the existing file.
+    let existing_backup = dir.path().join("published-v4.sqlite");
+    fs::write(&existing_backup, b"existing-do-not-overwrite").unwrap();
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        conn.execute_batch(V4_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO published_copies (image, photo_uuid, album, url, exported)
+             VALUES ('/api/v2/image/IMG1', 'u1', '/api/v2/album/ALB1', 'https://example.com/i1', 1700000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO galleries (album, path)
+             VALUES ('/api/v2/album/ALB1', '[\"Trips\",\"Spring\"]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sends (photo_uuid, kind, album, image, backup_path, backup_md5, file_name, file_md5, gallery, link, started, state)
+             VALUES ('u1', 'replace', '/api/v2/album/ALB1', '/api/v2/image/IMG1',
+                     '/synthetic/backups/orig.jpg', 'deadbeefdeadbeefdeadbeefdeadbeef',
+                     'new.jpg', 'cafebabecafebabecafebabecafebabe', 'Spring',
+                     'https://example.com/i1', 1700000100, 'unsettled')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let unsettled = store.unsettled().unwrap();
+    assert_eq!(unsettled.len(), 1);
+    assert_eq!(
+        unsettled[0].what,
+        SendKind::Replace {
+            image: "/api/v2/image/IMG1".into(),
+            before: "deadbeefdeadbeefdeadbeefdeadbeef".into(),
+            backup: Some(PathBuf::from("/synthetic/backups/orig.jpg")),
+        }
+    );
+
+    // Finish the v4 replacement and begin a new v5 replacement (backup must be None).
+    store.finish_replacement(unsettled[0].id).unwrap();
+    let Claim::Go(v5_rep) = store
+        .begin_replacement(
+            "u1",
+            "/api/v2/image/IMG1",
+            Some("Spring"),
+            "ABCDEF0123456789ABCDEF0123456789",
+            "v5.jpg",
+            "11111111111111111111111111111111",
+        )
+        .unwrap()
+    else {
+        panic!("expected Claim::Go");
+    };
+    assert_eq!(
+        v5_rep.what,
+        SendKind::Replace {
+            image: "/api/v2/image/IMG1".into(),
+            before: "abcdef0123456789abcdef0123456789".into(),
+            backup: None,
+        }
+    );
+
+    // Existing file was untouched; a free alternate copy was written and opens at v4 with all rows.
+    assert_eq!(
+        fs::read(&existing_backup).unwrap(),
+        b"existing-do-not-overwrite"
+    );
+    let alt_backup = dir.path().join("published-v4-2.sqlite");
+    assert!(alt_backup.exists());
+    let bconn = Connection::open_with_flags(&alt_backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let bver: u32 = bconn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(bver, 4);
+    let (bp, bm): (String, String) = bconn
+        .query_row(
+            "SELECT backup_path, backup_md5 FROM sends WHERE state = 'unsettled'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(bp, "/synthetic/backups/orig.jpg");
+    assert_eq!(bm, "deadbeefdeadbeefdeadbeefdeadbeef");
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_is_refused_when_pre_upgrade_copy_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerm(PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let locked_dir = dir.path().join("ro");
+    fs::create_dir(&locked_dir).unwrap();
+    let path = locked_dir.join("published.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V4_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO published_copies (image, photo_uuid, album)
+             VALUES ('/api/v2/image/K1', 'u1', '/api/v2/album/A')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore = RestorePerm(locked_dir.clone());
+
+    assert!(
+        Store::open(&path).is_err(),
+        "upgrade must fail when the pre-upgrade backup cannot be created"
+    );
+
+    // Original file stays at v4 with its original rows and no v5 tables.
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let ver: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 4);
+    let has_v5: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'remembered_catalog')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!has_v5);
 }
 
 #[test]
@@ -2105,8 +2381,8 @@ fn an_import_learns_each_gallerys_folders() {
             assert!(path.len() == 3 && path[2].starts_with('g'), "{path:?}");
             assert!(!gallery.photos.is_empty());
         }
+        assert!(gallery.edited.is_empty());
     }
-    assert!(view.edited.is_empty());
 }
 
 #[test]
@@ -2115,8 +2391,12 @@ fn a_view_waits_out_a_write_in_progress() {
     let (_, rmk) = sample_pair(dir.path(), false);
     let conn = Connection::open(&rmk).unwrap();
     conn.execute_batch(VIEW_TABLES).unwrap();
-    conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO collections VALUES (1, 'x', NULL);")
-        .unwrap();
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT INTO collections (id, name, parent, kind)
+         VALUES (1, 'x', NULL, 'com.adobe.ag.library.collection');",
+    )
+    .unwrap();
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
     let writer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -2124,4 +2404,796 @@ fn a_view_waits_out_a_write_in_progress() {
     });
     assert_eq!(store.view(&rmk).unwrap().collections.len(), 1);
     writer.join().unwrap();
+}
+
+#[test]
+fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
+    let dir = TempDir::new().unwrap();
+    let rmk = dir.path().join("cat.rawmakase");
+    let other_rmk = dir.path().join("other.rawmakase");
+    create_rawmakase_catalog(
+        &rmk,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "A.NEF", "u1"),
+            RmkPhoto::simple(2, "/p/", "", "B.NEF", "u2"),
+            RmkPhoto::simple(3, "/p/", "", "C.NEF", "u3"),
+        ],
+    );
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(VIEW_TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO collections (id, name, parent, kind) VALUES
+                (10, 'Gallery One', NULL, 'com.adobe.ag.library.collection'),
+                (11, 'Gallery Two', NULL, 'com.adobe.ag.library.collection'),
+                (12, 'Gallery Three', NULL, 'com.adobe.ag.library.collection');
+             INSERT INTO meta (key, value) VALUES
+                ('collection_id_high', '20'),
+                ('photo_id_high', '30');",
+        )
+        .unwrap();
+    }
+    create_rawmakase_catalog(
+        &other_rmk,
+        true,
+        &[RmkPhoto::simple(1, "/p/", "", "A.NEF", "u1")],
+    );
+    Connection::open(&other_rmk)
+        .unwrap()
+        .execute_batch(VIEW_TABLES)
+        .unwrap();
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+
+    // Before seeding: view.id comes from meta high keys, remembered is default,
+    // and observe/ready/link all fail.
+    let v0 = store.view(&rmk).unwrap();
+    assert_eq!(
+        v0.id,
+        CatalogId {
+            path: rmk.clone(),
+            collections: 20,
+            photos: 30,
+        }
+    );
+    assert_eq!(v0.remembered, Remembered::default());
+    assert!(store.observe(&v0.id, &Observed::default()).is_err());
+    assert!(store.ready(&v0.id).is_err());
+    assert!(
+        store
+            .link(&v0.id, 10, "/api/v2/album/A1", &["Gallery One".into()])
+            .is_err()
+    );
+
+    // Seed with duplicate album across two collections must fail atomically.
+    let dup_links = BTreeMap::from([
+        (10, "/api/v2/album/SAME".into()),
+        (11, "/api/v2/album/SAME".into()),
+    ]);
+    assert!(store.seed(&v0.id, &dup_links, &BTreeMap::new()).is_err());
+    assert!(!store.view(&rmk).unwrap().remembered.seeded);
+
+    // Seed cleanly.
+    let initial_links = BTreeMap::from([
+        (10, "/api/v2/album/A1".into()),
+        (11, "/api/v2/album/A2".into()),
+    ]);
+    let initial_aside = BTreeMap::from([(10, BTreeSet::from([1, 2])), (11, BTreeSet::from([3]))]);
+    store.seed(&v0.id, &initial_links, &initial_aside).unwrap();
+
+    let v1 = store.view(&rmk).unwrap();
+    assert!(v1.remembered.seeded);
+    assert!(!v1.remembered.ready);
+    assert_eq!(v1.remembered.links, initial_links);
+    assert_eq!(v1.remembered.aside, initial_aside);
+    assert!(v1.remembered.seen.is_empty());
+    assert!(v1.remembered.listed.is_empty());
+    assert!(v1.remembered.marked.is_empty());
+
+    // View of another catalog path leaves remembered at default.
+    assert_eq!(
+        store.view(&other_rmk).unwrap().remembered,
+        Remembered::default()
+    );
+
+    // Refusals for wrong path and backwards counts on observe, ready, link.
+    let wrong_path = CatalogId {
+        path: other_rmk.clone(),
+        collections: 20,
+        photos: 30,
+    };
+    let lower_cols = CatalogId {
+        path: rmk.clone(),
+        collections: 19,
+        photos: 30,
+    };
+    let lower_photos = CatalogId {
+        path: rmk.clone(),
+        collections: 20,
+        photos: 29,
+    };
+    for bad in [&wrong_path, &lower_cols, &lower_photos] {
+        assert!(store.observe(bad, &Observed::default()).is_err());
+        assert!(store.ready(bad).is_err());
+        assert!(
+            store
+                .link(bad, 12, "/api/v2/album/A3", &["Gallery Three".into()])
+                .is_err()
+        );
+    }
+
+    // Observe advances counts, releases one aside photo, adds mark, sets seen & listed.
+    let cat_adv = CatalogId {
+        path: rmk.clone(),
+        collections: 21,
+        photos: 31,
+    };
+    let obs1 = Observed {
+        gone: BTreeSet::new(),
+        links: BTreeMap::new(),
+        released: BTreeMap::from([(10, BTreeSet::from([1]))]),
+        marked: BTreeSet::from([2]),
+        seen: BTreeMap::from([(10, BTreeSet::from([1, 2])), (11, BTreeSet::from([3]))]),
+        listed: BTreeSet::from([1, 2]),
+    };
+    store.observe(&cat_adv, &obs1).unwrap();
+
+    // Catalog's own counts (20, 30) are now below recorded (21, 31) -> view returns default!
+    assert_eq!(store.view(&rmk).unwrap().remembered, Remembered::default());
+
+    // Raise catalog meta counts to match (21, 31).
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(
+            "UPDATE meta SET value = '21' WHERE key = 'collection_id_high';
+             UPDATE meta SET value = '31' WHERE key = 'photo_id_high';",
+        )
+        .unwrap();
+    }
+    let v2 = store.view(&rmk).unwrap();
+    assert_eq!(
+        v2.remembered.aside,
+        BTreeMap::from([(10, BTreeSet::from([2])), (11, BTreeSet::from([3]))])
+    );
+    assert_eq!(v2.remembered.seen, obs1.seen);
+    assert_eq!(v2.remembered.listed, BTreeSet::from([1, 2]));
+    assert_eq!(v2.remembered.marked, BTreeSet::from([2]));
+
+    // A second observe with marked adds to marks rather than replacing them,
+    // and gone wipes links, aside, and seen before links are inserted (freeing A1 for col 12).
+    let obs2 = Observed {
+        gone: BTreeSet::from([10]),
+        links: BTreeMap::from([(12, "/api/v2/album/A1".into())]),
+        released: BTreeMap::new(),
+        marked: BTreeSet::from([3]),
+        seen: BTreeMap::from([(11, BTreeSet::from([3]))]),
+        listed: BTreeSet::from([3]),
+    };
+    store.observe(&cat_adv, &obs2).unwrap();
+    let v3 = store.view(&rmk).unwrap();
+    assert_eq!(
+        v3.remembered.links,
+        BTreeMap::from([
+            (11, "/api/v2/album/A2".into()),
+            (12, "/api/v2/album/A1".into()),
+        ])
+    );
+    assert_eq!(
+        v3.remembered.aside,
+        BTreeMap::from([(11, BTreeSet::from([3]))])
+    );
+    assert_eq!(
+        v3.remembered.seen,
+        BTreeMap::from([(11, BTreeSet::from([3]))])
+    );
+    assert_eq!(v3.remembered.listed, BTreeSet::from([3]));
+    assert_eq!(v3.remembered.marked, BTreeSet::from([2, 3]));
+
+    // unmark clears a photo by UUID.
+    store.unmark("u2").unwrap();
+    assert_eq!(
+        store.view(&rmk).unwrap().remembered.marked,
+        BTreeSet::from([3])
+    );
+
+    // Failed observe (album already linked to another collection, or collection already linked
+    // to another album) changes NOTHING at all (counts, gone, links, released, marked, seen, listed).
+    let cat_bumped = CatalogId {
+        path: rmk.clone(),
+        collections: 25,
+        photos: 35,
+    };
+    let bad_album_taken = Observed {
+        gone: BTreeSet::from([11]),
+        links: BTreeMap::from([(13, "/api/v2/album/A1".into())]), // A1 taken by col 12!
+        released: BTreeMap::from([(11, BTreeSet::from([3]))]),
+        marked: BTreeSet::from([1]),
+        seen: BTreeMap::new(),
+        listed: BTreeSet::new(),
+    };
+    assert!(store.observe(&cat_bumped, &bad_album_taken).is_err());
+
+    let bad_col_taken = Observed {
+        links: BTreeMap::from([(11, "/api/v2/album/NEW".into())]), // col 11 taken by A2!
+        marked: BTreeSet::from([1]),
+        ..Default::default()
+    };
+    assert!(store.observe(&cat_bumped, &bad_col_taken).is_err());
+
+    // State and recorded counts remain exactly as before the failed observes.
+    let v_after_fail = store.view(&rmk).unwrap();
+    assert!(v_after_fail.remembered.seeded);
+    assert_eq!(v_after_fail.remembered.links, v3.remembered.links);
+    assert_eq!(v_after_fail.remembered.aside, v3.remembered.aside);
+    assert_eq!(v_after_fail.remembered.seen, v3.remembered.seen);
+    assert_eq!(v_after_fail.remembered.listed, v3.remembered.listed);
+    assert_eq!(v_after_fail.remembered.marked, BTreeSet::from([3]));
+
+    // link refusals on both sides (collection taken, album taken), then valid link & ready.
+    assert!(
+        store
+            .link(&cat_adv, 11, "/api/v2/album/OTHER", &["Other".into()])
+            .is_err()
+    );
+    assert!(
+        store
+            .link(&cat_adv, 99, "/api/v2/album/A1", &["Dup".into()])
+            .is_err()
+    );
+    store
+        .link(
+            &cat_adv,
+            13,
+            "/api/v2/album/EMPTY",
+            &["Trips".into(), "Empty Gallery".into()],
+        )
+        .unwrap();
+    store.ready(&cat_adv).unwrap();
+
+    let v4 = store.view(&rmk).unwrap();
+    assert!(v4.remembered.ready);
+    assert_eq!(
+        v4.remembered.links.get(&13).map(String::as_str),
+        Some("/api/v2/album/EMPTY")
+    );
+    // Galleries without recorded copies still appear in view.galleries with empty photos/edited.
+    let empty_gallery = v4
+        .galleries
+        .iter()
+        .find(|g| g.album == "/api/v2/album/EMPTY")
+        .expect("gallery with only a path row must appear in CatalogView.galleries");
+    assert_eq!(
+        empty_gallery.path.as_deref(),
+        Some(&["Trips".to_string(), "Empty Gallery".to_string()][..])
+    );
+    assert!(empty_gallery.photos.is_empty());
+    assert!(empty_gallery.edited.is_empty());
+
+    // Re-seeding replaces everything remembered and clears ready.
+    store
+        .seed(&cat_adv, &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    let v5 = store.view(&rmk).unwrap();
+    assert!(v5.remembered.seeded);
+    assert!(!v5.remembered.ready);
+    assert!(v5.remembered.links.is_empty());
+    assert!(v5.remembered.aside.is_empty());
+    assert!(v5.remembered.seen.is_empty());
+    assert!(v5.remembered.listed.is_empty());
+    assert!(v5.remembered.marked.is_empty());
+}
+
+#[test]
+fn catalog_id_falls_back_to_max_table_id_when_meta_keys_are_missing() {
+    let dir = TempDir::new().unwrap();
+    let rmk = dir.path().join("no_meta_keys.rawmakase");
+    create_rawmakase_catalog(
+        &rmk,
+        true,
+        &[
+            RmkPhoto::simple(5, "/p/", "", "A.NEF", "u5"),
+            RmkPhoto::simple(42, "/p/", "", "B.NEF", "u42"),
+        ],
+    );
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(VIEW_TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO collections (id, name, parent, kind)
+             VALUES (7, 'Set', NULL, 'com.adobe.ag.library.group'),
+                    (19, 'Col', 7, 'com.adobe.ag.library.collection');",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let view = store.view(&rmk).unwrap();
+    assert_eq!(view.id.collections, 19);
+    assert_eq!(view.id.photos, 42);
+}
+
+#[test]
+fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("creations.sqlite");
+
+    // Racing connections: exactly one gets Go, all others get Unsettled.
+    let store_a = Arc::new(Store::open(&db_path).unwrap());
+    let store_b = Arc::new(Store::open(&db_path).unwrap());
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        handles.push(thread::spawn(move || {
+            store
+                .begin_creation("/api/v2/node/ROOT", "Spring", false)
+                .unwrap()
+        }));
+    }
+    let claims: Vec<CreationClaim> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let go: Vec<_> = claims
+        .iter()
+        .filter_map(|c| match c {
+            CreationClaim::Go(cr) => Some(cr.clone()),
+            _ => None,
+        })
+        .collect();
+    let unsettled_count = claims
+        .iter()
+        .filter(|c| matches!(c, CreationClaim::Unsettled(_)))
+        .count();
+    assert_eq!(go.len(), 1);
+    assert_eq!(unsettled_count, 7);
+    let gallery_creation = go[0].clone();
+
+    // Same parent & name with a different kind (folder = true) is independent.
+    let CreationClaim::Go(folder_creation) = store_a
+        .begin_creation("/api/v2/node/ROOT", "Spring", true)
+        .unwrap()
+    else {
+        panic!("expected Go for folder with same parent/name as gallery");
+    };
+
+    // DB partial unique index enforces uniqueness directly.
+    let raw = Connection::open(&db_path).unwrap();
+    let dup = raw.execute(
+        "INSERT INTO creations (parent, name, folder, started)
+         VALUES ('/api/v2/node/ROOT', 'Spring', 0, 1)",
+        [],
+    );
+    assert!(dup.unwrap_err().to_string().contains("UNIQUE constraint"));
+    drop(raw);
+
+    // Persists across a reopened store, oldest first.
+    drop(store_a);
+    drop(store_b);
+    let reopened = Store::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.unsettled_creations().unwrap(),
+        vec![gallery_creation.clone(), folder_creation.clone()]
+    );
+    assert_eq!(
+        reopened
+            .begin_creation("/api/v2/node/ROOT", "Spring", false)
+            .unwrap(),
+        CreationClaim::Unsettled(gallery_creation.clone())
+    );
+
+    // Settling twice the same way is harmless; settling a different way is an error.
+    reopened.settle_creation(gallery_creation.id, true).unwrap();
+    reopened.settle_creation(gallery_creation.id, true).unwrap();
+    assert!(
+        reopened
+            .settle_creation(gallery_creation.id, false)
+            .is_err()
+    );
+
+    reopened.settle_creation(folder_creation.id, false).unwrap();
+    reopened.settle_creation(folder_creation.id, false).unwrap();
+    assert!(reopened.settle_creation(folder_creation.id, true).is_err());
+
+    assert!(reopened.settle_creation(999_999, true).is_err());
+    assert!(reopened.unsettled_creations().unwrap().is_empty());
+
+    // After settling, a new creation for the same (parent, folder, name) succeeds.
+    assert!(matches!(
+        reopened
+            .begin_creation("/api/v2/node/ROOT", "Spring", true)
+            .unwrap(),
+        CreationClaim::Go(_)
+    ));
+}
+
+#[test]
+fn copy_daily_writes_verified_copy_once_per_day_and_prunes_only_its_own_files() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("published.sqlite");
+    let backup_dir = dir.path().join("record-copies");
+    fs::create_dir_all(&backup_dir).unwrap();
+
+    // Seed older daily files and unrelated files that must never be touched.
+    for old in [
+        "published-2024-01-01.sqlite",
+        "published-2024-01-02.sqlite",
+        "published-2024-01-03.sqlite",
+        "published-2024-01-04.sqlite",
+    ] {
+        fs::write(backup_dir.join(old), b"old-daily").unwrap();
+    }
+    let keep_untouched = [
+        "published-v4.sqlite",
+        "other-2024-01-01.sqlite",
+        "published-2024-02-30.sqlite",
+        "published-2024-01-01-extra.sqlite",
+        "notes.txt",
+    ];
+    for name in keep_untouched {
+        fs::write(backup_dir.join(name), b"keep").unwrap();
+    }
+    // Even a directory with a matching name must not be deleted.
+    fs::create_dir(backup_dir.join("published-2020-01-01.sqlite")).unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    record_via_upload(&store, "u1", "/api/v2/album/A", "/api/v2/image/K1", None);
+
+    store.copy_daily(&backup_dir, 3).unwrap();
+
+    // Exactly 3 daily files remain: 2024-01-03, 2024-01-04, and today's.
+    let mut daily_files: Vec<String> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            n.starts_with("published-")
+                && n.ends_with(".sqlite")
+                && n.len() == "published-YYYY-MM-DD.sqlite".len()
+                && n != "published-2024-02-30.sqlite"
+        })
+        .collect();
+    daily_files.sort();
+    assert_eq!(daily_files.len(), 3, "got: {daily_files:?}");
+    assert_eq!(daily_files[0], "published-2024-01-03.sqlite");
+    assert_eq!(daily_files[1], "published-2024-01-04.sqlite");
+    let today_file = backup_dir.join(&daily_files[2]);
+
+    // Unrelated files and directory are still present.
+    for name in keep_untouched {
+        assert!(backup_dir.join(name).is_file(), "{name} should remain");
+    }
+    assert!(backup_dir.join("published-2020-01-01.sqlite").is_dir());
+
+    // Today's copy opens as a valid v5 SQLite database with the recorded copy.
+    let bconn = Connection::open_with_flags(&today_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count: i64 = bconn
+        .query_row(
+            "SELECT COUNT(*) FROM published_copies WHERE photo_uuid = 'u1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    drop(bconn);
+
+    // Calling copy_daily again on the same day does nothing (even after new writes).
+    record_via_upload(&store, "u2", "/api/v2/album/A", "/api/v2/image/K2", None);
+    let before_bytes = fs::read(&today_file).unwrap();
+    store.copy_daily(&backup_dir, 1).unwrap();
+    assert_eq!(fs::read(&today_file).unwrap(), before_bytes);
+    assert!(backup_dir.join("published-2024-01-03.sqlite").exists());
+}
+
+#[test]
+fn view_tracks_per_gallery_edited_virtual_copy_names_kinds_and_uuids() {
+    let dir = TempDir::new().unwrap();
+    let rmk = dir.path().join("view.rawmakase");
+    create_rawmakase_catalog(
+        &rmk,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "MASTER.NEF", "u-master"),
+            RmkPhoto {
+                id: 2,
+                filename: "MASTER.NEF".into(),
+                original_path: "/p/MASTER.NEF".into(),
+                master_id: Some(1),
+                uuid: Some("u-vc-named".into()),
+            },
+            RmkPhoto {
+                id: 3,
+                filename: "MASTER.NEF".into(),
+                original_path: "/p/MASTER.NEF".into(),
+                master_id: Some(1),
+                uuid: Some("u-vc-empty".into()),
+            },
+            RmkPhoto::simple(4, "/p/", "", "UNLISTED.NEF", "u-unlisted"),
+        ],
+    );
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(VIEW_TABLES).unwrap();
+        conn.execute_batch(
+            "UPDATE photos SET edited_at = '2026-06-01 12:00:00' WHERE id = 1;
+             UPDATE photos SET copy_name = 'B&W' WHERE id = 2;
+             UPDATE photos SET copy_name = '' WHERE id = 3;
+             INSERT INTO collections (id, name, parent, kind) VALUES
+                (10, 'Root Set', NULL, 'com.adobe.ag.library.group'),
+                (11, 'Col A', 10, 'com.adobe.ag.library.collection'),
+                (12, 'Smart', 10, 'com.adobe.ag.library.smart_collection'),
+                (13, 'Book', 10, 'com.adobe.ag.print');
+             INSERT INTO collection_photos (collection, photo) VALUES
+                (11, 2),
+                (11, 3);",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // Photo 1 is published in two galleries: exported BEFORE edit in A1, AFTER edit in A2.
+    record_via_upload(
+        &store,
+        "u-master",
+        "/api/v2/album/A1",
+        "/api/v2/image/I1",
+        None,
+    );
+    record_via_upload(
+        &store,
+        "u-master",
+        "/api/v2/album/A2",
+        "/api/v2/image/I2",
+        None,
+    );
+    // 2026-06-01 12:00:00 UTC is 1780315200.
+    store
+        .note_exported("u-master", "/api/v2/image/I1", 1_780_315_100)
+        .unwrap();
+    store
+        .note_exported("u-master", "/api/v2/image/I2", 1_780_315_300)
+        .unwrap();
+
+    let view = store.view(&rmk).unwrap();
+    assert_eq!(view.photos, 4);
+
+    // Per-gallery edited: edited in A1, NOT edited in A2.
+    let g1 = view
+        .galleries
+        .iter()
+        .find(|g| g.album == "/api/v2/album/A1")
+        .unwrap();
+    let g2 = view
+        .galleries
+        .iter()
+        .find(|g| g.album == "/api/v2/album/A2")
+        .unwrap();
+    assert_eq!(g1.edited, BTreeSet::from([1]));
+    assert!(g2.edited.is_empty());
+
+    // Names & uuids cover published photos (1) and collection members (2, 3), not unlisted (4).
+    assert_eq!(
+        view.names,
+        BTreeMap::from([
+            (1, "MASTER.NEF".into()),
+            (2, "MASTER.NEF (B&W)".into()),
+            (3, "MASTER.NEF (copy)".into()),
+        ])
+    );
+    assert_eq!(
+        view.uuids,
+        BTreeMap::from([
+            (1, "u-master".into()),
+            (2, "u-vc-named".into()),
+            (3, "u-vc-empty".into()),
+        ])
+    );
+
+    // Collections carry mapped kinds.
+    assert_eq!(
+        view.collections,
+        BTreeMap::from([
+            (
+                10,
+                CollectionEntry {
+                    name: "Root Set".into(),
+                    parent: None,
+                    kind: "set".into(),
+                }
+            ),
+            (
+                11,
+                CollectionEntry {
+                    name: "Col A".into(),
+                    parent: Some(10),
+                    kind: "collection".into(),
+                }
+            ),
+            (
+                12,
+                CollectionEntry {
+                    name: "Smart".into(),
+                    parent: Some(10),
+                    kind: "smart".into(),
+                }
+            ),
+            (
+                13,
+                CollectionEntry {
+                    name: "Book".into(),
+                    parent: Some(10),
+                    kind: "com.adobe.ag.print".into(),
+                }
+            ),
+        ])
+    );
+}
+
+#[test]
+fn is_member_checks_membership_and_waits_out_busy_catalog() {
+    let dir = TempDir::new().unwrap();
+    let rmk = dir.path().join("member.rawmakase");
+    create_rawmakase_catalog(
+        &rmk,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "A.NEF", "u1"),
+            RmkPhoto::simple(2, "/p/", "", "B.NEF", "u2"),
+        ],
+    );
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(VIEW_TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO collections (id, name, parent, kind)
+             VALUES (5, 'Col', NULL, 'com.adobe.ag.library.collection');
+             INSERT INTO collection_photos (collection, photo) VALUES (5, 1);",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    assert!(store.is_member(&rmk, 5, "u1").unwrap());
+    assert!(!store.is_member(&rmk, 5, "u2").unwrap());
+    assert!(!store.is_member(&rmk, 5, "u-missing").unwrap());
+    assert!(!store.is_member(&rmk, 99, "u1").unwrap());
+
+    // Busy catalog retry matches view.
+    let locker = Connection::open(&rmk).unwrap();
+    locker
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO collection_photos VALUES (5, 2);")
+        .unwrap();
+    let writer = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(400));
+        locker.execute_batch("COMMIT").unwrap();
+    });
+    assert!(store.is_member(&rmk, 5, "u2").unwrap());
+    writer.join().unwrap();
+}
+
+#[test]
+fn owner_keeps_first_member_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("owner.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(store.owner("alice").unwrap(), "alice");
+    assert_eq!(store.owner("bob").unwrap(), "alice");
+    drop(store);
+
+    let reopened = Store::open(&db_path).unwrap();
+    assert_eq!(reopened.owner("charlie").unwrap(), "alice");
+}
+
+#[test]
+fn approved_import_moves_marks_with_remapped_uuids() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_v1 = dir.path().join("v1.rawmakase");
+    let rmk_v2 = dir.path().join("v2.rawmakase");
+
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[
+            LrPhoto::simple(1, "/p/", "", "ONE.CR3"),
+            LrPhoto::simple(2, "/p/", "", "TWO.CR3"),
+        ],
+        &[LrCollection {
+            id: 1,
+            remote_id: Some("/album/ALB1".into()),
+        }],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/IMG1".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 2,
+                collection_id: 1,
+                remote_id: Some("/image/IMG2".into()),
+                url: None,
+            },
+        ],
+    );
+    create_rawmakase_catalog(
+        &rmk_v1,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "old-1"),
+            RmkPhoto::simple(2, "/p/", "", "TWO.CR3", "old-2"),
+        ],
+    );
+    Connection::open(&rmk_v1)
+        .unwrap()
+        .execute_batch(VIEW_TABLES)
+        .unwrap();
+
+    let db_path = dir.path().join("ledger.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    let p1 = store.import(&lr_path, &rmk_v1, None).unwrap();
+    store.import(&lr_path, &rmk_v1, Some(&p1.plan)).unwrap();
+
+    // Seed v1 and mark photo 1 (old-1).
+    let v1 = store.view(&rmk_v1).unwrap();
+    store
+        .seed(&v1.id, &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    store
+        .observe(
+            &v1.id,
+            &Observed {
+                marked: BTreeSet::from([1]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.view(&rmk_v1).unwrap().remembered.marked,
+        BTreeSet::from([1])
+    );
+
+    // Re-imported catalog has new UUIDs for both photos.
+    create_rawmakase_catalog(
+        &rmk_v2,
+        true,
+        &[
+            RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "new-1"),
+            RmkPhoto::simple(2, "/p/", "", "TWO.CR3", "new-2"),
+        ],
+    );
+    Connection::open(&rmk_v2)
+        .unwrap()
+        .execute_batch(VIEW_TABLES)
+        .unwrap();
+
+    // Dry run must NOT move marks.
+    let preview = store.import(&lr_path, &rmk_v2, None).unwrap();
+    let raw = Connection::open(&db_path).unwrap();
+    let marked_before: Vec<String> = raw
+        .prepare("SELECT photo_uuid FROM marked ORDER BY photo_uuid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(marked_before, vec!["old-1"]);
+
+    // Approved import moves old-1's mark to new-1; unmarked old-2 stays unmarked.
+    store
+        .import(&lr_path, &rmk_v2, Some(&preview.plan))
+        .unwrap();
+    let marked_after: Vec<String> = raw
+        .prepare("SELECT photo_uuid FROM marked ORDER BY photo_uuid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(marked_after, vec!["new-1"]);
 }
