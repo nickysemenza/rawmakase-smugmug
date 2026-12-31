@@ -10,11 +10,11 @@ use contract::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 
-use crate::err;
-use crate::import::{
+use crate::catalog::{
     map_catalog_err_mode, open_catalog_readonly, open_catalog_readonly_nowait,
     validate_rawmakase_catalog_mode,
 };
+use crate::err;
 use crate::plan_hash::PlanHash;
 
 /// The app writes in short bursts, during which its journal bars a reader.
