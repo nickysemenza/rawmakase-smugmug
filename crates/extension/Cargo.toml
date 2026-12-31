@@ -11,7 +11,9 @@ workspace = true
 
 [dependencies]
 contract.workspace = true
+jiff = "1.1.1"
 ledger.workspace = true
+md-5 = "0.11.0"
 smugmug-client.workspace = true
 tempfile.workspace = true
 rawmakase-extension.workspace = true

@@ -1,12 +1,12 @@
 //! The signed-in SmugMug account, kept in one private file in the plugin's
 //! data folder.
-use crate::{PendingSignIn, SignIn};
-use contract::{AccessToken, ApiKey, SmugError, SmugMug};
+use crate::{CompletedSignIn, PendingSignIn, SignIn, redact_all};
+use contract::{AccessToken, Album, ApiKey, Held, RemoteImage, Saved, SmugError, SmugMug};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const FILE: &str = "account.json";
@@ -40,6 +40,17 @@ fn load(data_dir: &Path) -> Result<Option<Account>, SmugError> {
         .map_err(|_| SmugError::Auth("the saved sign-in is damaged, sign in again".into()))
 }
 
+/// Returns the saved access token and token secret (if any) for redaction only.
+pub(crate) fn secrets_in(data_dir: &Path) -> Vec<String> {
+    let Ok(Some(account)) = load(data_dir) else {
+        return Vec::new();
+    };
+    [account.token, account.secret]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Replaces the file whole. A temporary file is only readable by its owner.
 fn save(data_dir: &Path, account: &Account) -> Result<(), SmugError> {
     let write = || -> std::io::Result<()> {
@@ -50,7 +61,91 @@ fn save(data_dir: &Path, account: &Account) -> Result<(), SmugError> {
         file.persist(path(data_dir))?;
         Ok(())
     };
-    write().map_err(|e| SmugError::Auth(format!("can't save the sign-in: {e}")))
+    write().map_err(|e| {
+        let msg = redact_all(
+            &format!("can't save the sign-in: {e}"),
+            &[account.token.clone(), account.secret.clone()],
+        );
+        SmugError::Auth(msg)
+    })
+}
+
+fn redact_smug_error(err: SmugError, secrets: &[String]) -> SmugError {
+    match err {
+        SmugError::Auth(s) => SmugError::Auth(redact_all(&s, secrets)),
+        SmugError::NotFound(s) => SmugError::NotFound(redact_all(&s, secrets)),
+        SmugError::Refused(s) => SmugError::Refused(redact_all(&s, secrets)),
+        SmugError::Unreachable(s) => SmugError::Unreachable(redact_all(&s, secrets)),
+        SmugError::Uncertain(s) => SmugError::Uncertain(redact_all(&s, secrets)),
+        SmugError::Cancelled => SmugError::Cancelled,
+    }
+}
+
+/// Wraps a `SmugMug` client so API secret, access token, and token secret can
+/// never escape through any returned `SmugError`.
+struct RedactingClient {
+    inner: smugmug_client::Client,
+    secrets: Vec<String>,
+}
+
+impl RedactingClient {
+    fn map<T>(&self, result: Result<T, SmugError>) -> Result<T, SmugError> {
+        result.map_err(|e| redact_smug_error(e, &self.secrets))
+    }
+}
+
+impl SmugMug for RedactingClient {
+    fn whoami(&self) -> Result<String, SmugError> {
+        self.map(self.inner.whoami())
+    }
+
+    fn albums(&self, stop: &AtomicBool) -> Result<Vec<Album>, SmugError> {
+        self.map(self.inner.albums(stop))
+    }
+
+    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError> {
+        self.map(self.inner.create_album(name, stop))
+    }
+
+    fn upload(
+        &self,
+        album: &str,
+        file: &Path,
+        stop: &AtomicBool,
+    ) -> Result<RemoteImage, SmugError> {
+        self.map(self.inner.upload(album, file, stop))
+    }
+
+    fn replace(
+        &self,
+        image: &str,
+        file: &Path,
+        stop: &AtomicBool,
+    ) -> Result<RemoteImage, SmugError> {
+        self.map(self.inner.replace(image, file, stop))
+    }
+
+    fn save_original(
+        &self,
+        image: &str,
+        folder: &Path,
+        stop: &AtomicBool,
+    ) -> Result<Saved, SmugError> {
+        self.map(self.inner.save_original(image, folder, stop))
+    }
+
+    fn held(&self, image: &str, stop: &AtomicBool) -> Result<Held, SmugError> {
+        self.map(self.inner.held(image, stop))
+    }
+
+    fn find(
+        &self,
+        album: &str,
+        md5: &str,
+        stop: &AtomicBool,
+    ) -> Result<Vec<RemoteImage>, SmugError> {
+        self.map(self.inner.find(album, md5, stop))
+    }
 }
 
 /// A client for the signed-in member.
@@ -58,14 +153,18 @@ pub fn client(data_dir: &Path, api_key: &ApiKey) -> Result<Arc<dyn SmugMug>, Smu
     let Some(account) = load(data_dir)? else {
         return Err(SmugError::Auth(String::new()));
     };
+    let secrets = vec![
+        api_key.secret.clone(),
+        account.token.clone(),
+        account.secret.clone(),
+    ];
     let token = AccessToken {
         token: account.token,
         secret: account.secret,
     };
-    Ok(Arc::new(smugmug_client::Client::new(
-        api_key.clone(),
-        token,
-    )?))
+    let inner = smugmug_client::Client::new(api_key.clone(), token)
+        .map_err(|e| redact_smug_error(e, &secrets))?;
+    Ok(Arc::new(RedactingClient { inner, secrets }))
 }
 
 /// Signs in through the browser and keeps the token.
@@ -77,7 +176,9 @@ impl SignIn for BrowserSignIn {
     }
 
     fn start(&self, data_dir: &Path, api_key: &ApiKey) -> Result<PendingSignIn, SmugError> {
-        let session = smugmug_client::SignIn::start(api_key.clone())?;
+        let base_secrets = vec![api_key.secret.clone()];
+        let session = smugmug_client::SignIn::start(api_key.clone())
+            .map_err(|e| redact_smug_error(e, &base_secrets))?;
         if session.is_oob() {
             return Err(SmugError::Auth(
                 "SmugMug didn't accept a sign-in that returns to this Mac".into(),
@@ -86,8 +187,17 @@ impl SignIn for BrowserSignIn {
         let url = session.authorize_url().to_string();
         let (data_dir, api_key) = (data_dir.to_path_buf(), api_key.clone());
         Ok(PendingSignIn::new(url, move |stop| {
-            let token = session.wait(stop, PATIENCE)?;
-            let name = smugmug_client::Client::new(api_key, token.clone())?.whoami()?;
+            let token = session
+                .wait(stop, PATIENCE)
+                .map_err(|e| redact_smug_error(e, &base_secrets))?;
+            let all_secrets = vec![
+                api_key.secret.clone(),
+                token.token.clone(),
+                token.secret.clone(),
+            ];
+            let name = smugmug_client::Client::new(api_key, token.clone())
+                .and_then(|c| c.whoami())
+                .map_err(|e| redact_smug_error(e, &all_secrets))?;
             if stop.load(Ordering::Relaxed) {
                 return Err(SmugError::Cancelled);
             }
@@ -96,8 +206,9 @@ impl SignIn for BrowserSignIn {
                 token: token.token,
                 secret: token.secret,
             };
-            save(&data_dir, &account)?;
-            Ok(name)
+            Ok(CompletedSignIn::new(name, move || {
+                save(&data_dir, &account)
+            }))
         }))
     }
 

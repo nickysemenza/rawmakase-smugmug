@@ -1153,7 +1153,9 @@ name = "rawmakase-smugmug"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "jiff",
  "ledger",
+ "md-5",
  "rawmakase-extension",
  "serde",
  "serde_json",

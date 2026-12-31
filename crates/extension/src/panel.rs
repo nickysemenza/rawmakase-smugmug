@@ -1,10 +1,17 @@
-//! Preferences panel: SmugMug account sign-in/out, known published photos, and
-//! dry-run + apply import of Lightroom galleries.
-use crate::{BrowserOpener, LedgerFactory, PANEL_ID, SignIn, read_api_key, redact};
-use contract::{MatchReport, SmugError};
+//! Preferences panel: SmugMug account sign-in/out, known published photos,
+//! unconfirmed sends settlement, and dry-run + approved-plan import of
+//! Lightroom galleries.
+use crate::delivery::ImageLocks;
+use crate::settle::{Clock, SettleOutcome, settle_one};
+use crate::{
+    BrowserOpener, LedgerFactory, PANEL_ID, SignIn, SmugFactory, collect_secrets, read_api_key,
+    redact_all,
+};
+use contract::{MatchReport, SendKind, SmugError};
 use rawmakase_extension::protocol::controls::{Control, ControlKind};
 use rawmakase_extension::{Context, ErrorCode, Host, Panel, RemoteError};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +19,7 @@ use std::sync::{Arc, Mutex};
 const CTRL_SIGN_IN: &str = "sign-in";
 const CTRL_CANCEL_SIGN_IN: &str = "cancel-sign-in";
 const CTRL_SIGN_OUT: &str = "sign-out";
+const CTRL_CHECK_UNCONFIRMED: &str = "check-unconfirmed";
 const CTRL_LIGHTROOM: &str = "lightroom-catalog";
 const CTRL_RAWMAKASE: &str = "rawmakase-catalog";
 const CTRL_CHECK: &str = "check";
@@ -20,9 +28,12 @@ const CTRL_IMPORT: &str = "import";
 const MAX_SHOWN_PROBLEMS: usize = 5;
 
 pub(crate) struct AccountPanel {
+    smugmug: SmugFactory,
     ledger: LedgerFactory,
     sign_in: Arc<dyn SignIn>,
     opener: BrowserOpener,
+    image_locks: Arc<ImageLocks>,
+    clock: Clock,
     quitting: Arc<AtomicBool>,
     state: Arc<Mutex<PanelState>>,
 }
@@ -51,12 +62,16 @@ struct PanelState {
     /// Photos in the ledger; `None` if it couldn't be read.
     published: Option<usize>,
 
+    unsettled_count: usize,
+    settling: bool,
+    settle_status: Option<String>,
+
     lightroom_path: Option<PathBuf>,
     rawmakase_path: Option<PathBuf>,
     job: Option<ImportJob>,
     job_gen: u64,
     /// The last check's pair and outcome; Import is enabled only when this matches
-    /// the currently selected pair and has no blocking error.
+    /// the currently selected pair, has no blocking error, and no sends are unsettled.
     last_check: Option<CheckedPair>,
     import_result: Option<String>,
     import_error: Option<String>,
@@ -82,15 +97,21 @@ impl Drop for AccountPanel {
 
 impl AccountPanel {
     pub(crate) fn new(
+        smugmug: SmugFactory,
         ledger: LedgerFactory,
         sign_in: Arc<dyn SignIn>,
         opener: BrowserOpener,
+        image_locks: Arc<ImageLocks>,
+        clock: Clock,
         quitting: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            smugmug,
             ledger,
             sign_in,
             opener,
+            image_locks,
+            clock,
             quitting,
             state: Arc::new(Mutex::new(PanelState::default())),
         }
@@ -136,7 +157,7 @@ impl AccountPanel {
         let opener = self.opener.clone();
         let quitting = self.quitting.clone();
         let state_ref = self.state.clone();
-        let secret = api_key.secret.clone();
+        let api_secret = api_key.secret.clone();
 
         let spawned = std::thread::Builder::new()
             .name("smugmug-sign-in".into())
@@ -149,20 +170,33 @@ impl AccountPanel {
                     pending.wait(&stop)
                 }));
 
+                // Check generation and run `keep()` under the same lock as
+                // cancel_sign_in, sign_out, and newer start_sign_in calls so a
+                // stale sign-in can never overwrite account state on disk.
                 let mut state = state_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if state.sign_in_gen != my_gen {
                     return;
                 }
                 state.signing_in = false;
                 state.sign_in_stop = None;
+                let secrets = collect_secrets(&data_dir, &api_secret);
                 match outcome {
-                    Ok(Ok(name)) => {
-                        state.signed_in_name = Some(name);
-                        state.account_error = None;
+                    Ok(Ok(completed)) => {
+                        let name = completed.name.clone();
+                        match completed.keep() {
+                            Ok(()) => {
+                                state.signed_in_name = Some(name);
+                                state.account_error = None;
+                            }
+                            Err(e) => {
+                                let secrets = collect_secrets(&data_dir, &api_secret);
+                                state.account_error = Some(redact_all(&e.to_string(), &secrets));
+                            }
+                        }
                     }
                     Ok(Err(SmugError::Cancelled)) => {}
                     Ok(Err(e)) => {
-                        state.account_error = Some(redact(&e.to_string(), &[&secret]));
+                        state.account_error = Some(redact_all(&e.to_string(), &secrets));
                     }
                     Err(_) => {
                         state.account_error = Some("sign-in stopped unexpectedly".into());
@@ -197,7 +231,7 @@ impl AccountPanel {
     }
 
     fn sign_out(&self, cx: &Context) -> Vec<Control> {
-        let secret = secret_from_settings(cx);
+        let secrets = collect_secrets(cx.data_dir(), &secret_from_settings(cx));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sign_in_gen += 1;
         if let Some(stop) = state.sign_in_stop.take() {
@@ -210,10 +244,155 @@ impl AccountPanel {
                 state.account_error = None;
             }
             Err(e) => {
-                state.account_error = Some(redact(&e.to_string(), &[&secret]));
+                state.account_error = Some(redact_all(&e.to_string(), &secrets));
             }
         }
         build_controls(&state)
+    }
+
+    fn start_settle_unconfirmed(&self, cx: &Context) -> Vec<Control> {
+        let api_key = match read_api_key(cx.settings()) {
+            Ok(key) => key,
+            Err(err) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.settle_status = Some(err.message);
+                return build_controls(&state);
+            }
+        };
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.settling {
+                return build_controls(&state);
+            }
+            state.settling = true;
+            state.settle_status = None;
+        }
+
+        let data_dir = cx.data_dir().to_path_buf();
+        let host = cx.host().clone();
+        let smugmug = self.smugmug.clone();
+        let ledger_factory = self.ledger.clone();
+        let image_locks = self.image_locks.clone();
+        let clock = self.clock.clone();
+        let quitting = self.quitting.clone();
+        let state_ref = self.state.clone();
+        let api_secret = api_key.secret.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("smugmug-settle".into())
+            .spawn(move || {
+                let secrets = collect_secrets(&data_dir, &api_secret);
+                let result: Result<(usize, Option<usize>, Option<String>), String> =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let ledger = ledger_factory(&data_dir)
+                            .map_err(|e| format!("Couldn't open ledger: {e}"))?;
+                        let client = smugmug(&data_dir, &api_key).map_err(|e| e.to_string())?;
+                        let pending = ledger
+                            .unsettled()
+                            .map_err(|e| format!("Couldn't read unconfirmed sends: {e}"))?;
+
+                        let need_albums = pending
+                            .iter()
+                            .any(|s| matches!(s.what, SendKind::Upload { .. }));
+                        let album_names: HashMap<String, String> = if need_albums {
+                            client
+                                .albums(&quitting)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|a| (a.uri, a.name))
+                                .collect()
+                        } else {
+                            HashMap::new()
+                        };
+
+                        let mut first_note: Option<String> = None;
+                        for sending in &pending {
+                            if quitting.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _guard = match &sending.what {
+                                SendKind::Replace { image, .. } => {
+                                    let Some(g) = image_locks.acquire(image, &quitting) else {
+                                        break;
+                                    };
+                                    Some(g)
+                                }
+                                SendKind::Upload { .. } => None,
+                            };
+                            let gallery_name = match &sending.what {
+                                SendKind::Upload { album } => {
+                                    album_names.get(album).map(String::as_str)
+                                }
+                                SendKind::Replace { .. } => None,
+                            };
+                            match settle_one(
+                                sending,
+                                &*client,
+                                &*ledger,
+                                (clock)(),
+                                gallery_name,
+                                &quitting,
+                            ) {
+                                SettleOutcome::Finished | SettleOutcome::Abandoned => {}
+                                SettleOutcome::Waiting { message }
+                                | SettleOutcome::Ambiguous { message }
+                                | SettleOutcome::LedgerError(message) => {
+                                    first_note.get_or_insert(message);
+                                }
+                                SettleOutcome::SmugError(SmugError::Auth(why)) => {
+                                    first_note = Some(SmugError::Auth(why).to_string());
+                                    break;
+                                }
+                                SettleOutcome::SmugError(e) => {
+                                    first_note.get_or_insert_with(|| e.to_string());
+                                }
+                            }
+                        }
+
+                        let remaining = ledger.unsettled().map(|v| v.len()).unwrap_or(0);
+                        let published = ledger.published_photos().ok();
+                        Ok((remaining, published, first_note))
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err("Checking unconfirmed sends stopped unexpectedly.".into())
+                    });
+
+                let mut state = state_ref.lock().unwrap_or_else(|e| e.into_inner());
+                state.settling = false;
+                match result {
+                    Ok((remaining, published, note)) => {
+                        state.unsettled_count = remaining;
+                        state.published = published;
+                        state.settle_status = note.map(|m| redact_all(&m, &secrets));
+                        if remaining == 0 {
+                            // Clear any stale "blocked by unconfirmed sends" import error.
+                            if state
+                                .import_error
+                                .as_deref()
+                                .is_some_and(is_unsettled_error)
+                            {
+                                state.import_error = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state.settle_status = Some(redact_all(&err, &secrets));
+                    }
+                }
+                let controls = build_controls(&state);
+                drop(state);
+                if !quitting.load(Ordering::Relaxed) {
+                    let _ = host.panel_update(PANEL_ID, controls);
+                }
+            });
+
+        if let Err(e) = spawned {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.settling = false;
+            state.settle_status = Some(format!("Couldn't start check: {e}"));
+        }
+        self.render_controls()
     }
 
     fn start_check(&self, cx: &Context) -> Vec<Control> {
@@ -237,17 +416,18 @@ impl AccountPanel {
 
         self.spawn_ledger_job(
             cx.data_dir().to_path_buf(),
+            secret_from_settings(cx),
             cx.host().clone(),
             lightroom,
             rawmakase,
-            false,
+            None,
             my_gen,
         );
         self.render_controls()
     }
 
     fn start_import(&self, cx: &Context) -> Vec<Control> {
-        let (lightroom, rawmakase, my_gen) = {
+        let (lightroom, rawmakase, plan, my_gen) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.job.is_some() || !can_import(&state) {
                 return build_controls(&state);
@@ -256,77 +436,133 @@ impl AccountPanel {
             else {
                 return build_controls(&state);
             };
+            let Some(plan) = state
+                .last_check
+                .as_ref()
+                .and_then(|c| c.report.as_ref().ok())
+                .map(|r| r.plan.clone())
+            else {
+                return build_controls(&state);
+            };
             state.job_gen += 1;
             state.job = Some(ImportJob::Importing);
             state.import_result = None;
             state.import_error = None;
-            (lr, rm, state.job_gen)
+            (lr, rm, plan, state.job_gen)
         };
 
         self.spawn_ledger_job(
             cx.data_dir().to_path_buf(),
+            secret_from_settings(cx),
             cx.host().clone(),
             lightroom,
             rawmakase,
-            true,
+            Some(plan),
             my_gen,
         );
         self.render_controls()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_ledger_job(
         &self,
         data_dir: PathBuf,
+        api_secret: String,
         host: Host,
         lightroom: PathBuf,
         rawmakase: PathBuf,
-        apply: bool,
+        approved_plan: Option<String>,
         my_gen: u64,
     ) {
         let ledger_factory = self.ledger.clone();
         let quitting = self.quitting.clone();
         let state_ref = self.state.clone();
+        let applying = approved_plan.is_some();
 
         let spawned = std::thread::Builder::new()
-            .name(if apply {
+            .name(if applying {
                 "smugmug-import".into()
             } else {
                 "smugmug-check".into()
             })
             .spawn(move || {
+                let secrets = collect_secrets(&data_dir, &api_secret);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let ledger = ledger_factory(&data_dir)
-                        .map_err(|e| format!("Couldn't open ledger: {e}"))?;
-                    let report = ledger
-                        .import(&lightroom, &rawmakase, apply)
-                        .map_err(|e| e.to_string())?;
-                    Ok((report, ledger.published_photos().ok()))
+                        .map_err(|e| (format!("Couldn't open ledger: {e}"), 0))?;
+                    let unsettled_before = ledger.unsettled().map(|v| v.len()).unwrap_or(0);
+                    match ledger.import(&lightroom, &rawmakase, approved_plan.as_deref()) {
+                        Ok(report) => {
+                            let published = ledger.published_photos().ok();
+                            let unsettled = ledger.unsettled().map(|v| v.len()).unwrap_or(0);
+                            Ok((report, published, unsettled))
+                        }
+                        Err(e) => {
+                            let unsettled = ledger
+                                .unsettled()
+                                .map(|v| v.len())
+                                .unwrap_or(unsettled_before);
+                            Err((e.to_string(), unsettled))
+                        }
+                    }
                 }))
-                .unwrap_or_else(|_| Err("Catalog operation stopped unexpectedly.".into()));
+                .unwrap_or_else(|_| {
+                    Err(("Catalog operation stopped unexpectedly.".into(), 0))
+                });
 
                 let mut state = state_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if state.job_gen != my_gen {
                     return;
                 }
                 state.job = None;
-                if apply {
+                if applying {
                     match outcome {
-                        Ok((report, published)) => {
+                        Ok((report, published, unsettled)) => {
                             state.published = published;
+                            state.unsettled_count = unsettled;
                             state.last_check = None;
                             state.import_result = Some(format_import_done(&report));
                             state.import_error = None;
                         }
-                        Err(err) => {
-                            state.import_error = Some(err);
+                        Err((err, unsettled)) => {
+                            state.unsettled_count = unsettled;
+                            let clean = redact_all(&err, &secrets);
+                            if is_plan_changed_error(&clean) {
+                                state.last_check = None;
+                                state.import_error = Some(
+                                    "The catalogs or record changed since Check — run Check again before importing."
+                                        .into(),
+                                );
+                            } else if is_unsettled_error(&clean) || unsettled > 0 {
+                                state.import_error = Some(
+                                    "Import is blocked by unconfirmed sends — settle them with Check now above."
+                                        .into(),
+                                );
+                            } else {
+                                state.import_error = Some(clean);
+                            }
                         }
                     }
                 } else {
-                    state.last_check = Some(CheckedPair {
-                        lightroom,
-                        rawmakase,
-                        report: outcome.map(|(report, _)| report),
-                    });
+                    match outcome {
+                        Ok((report, published, unsettled)) => {
+                            state.published = published;
+                            state.unsettled_count = unsettled;
+                            state.last_check = Some(CheckedPair {
+                                lightroom,
+                                rawmakase,
+                                report: Ok(report),
+                            });
+                        }
+                        Err((err, unsettled)) => {
+                            state.unsettled_count = unsettled;
+                            state.last_check = Some(CheckedPair {
+                                lightroom,
+                                rawmakase,
+                                report: Err(redact_all(&err, &secrets)),
+                            });
+                        }
+                    }
                 }
                 let controls = build_controls(&state);
                 drop(state);
@@ -347,12 +583,17 @@ impl AccountPanel {
 
 impl Panel for AccountPanel {
     fn open(&mut self, cx: &Context) -> Result<Vec<Control>, RemoteError> {
-        let secret = secret_from_settings(cx);
-        let published = (self.ledger)(cx.data_dir())
-            .and_then(|ledger| ledger.published_photos())
-            .ok();
+        let secrets = collect_secrets(cx.data_dir(), &secret_from_settings(cx));
+        let (published, unsettled_count) = match (self.ledger)(cx.data_dir()) {
+            Ok(ledger) => (
+                ledger.published_photos().ok(),
+                ledger.unsettled().map(|v| v.len()).unwrap_or(0),
+            ),
+            Err(_) => (None, 0),
+        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.published = published;
+        state.unsettled_count = unsettled_count;
         if !state.signing_in {
             match self.sign_in.signed_in(cx.data_dir()) {
                 Ok(name) => {
@@ -360,7 +601,7 @@ impl Panel for AccountPanel {
                     state.account_error = None;
                 }
                 Err(e) => {
-                    state.account_error = Some(redact(&e.to_string(), &[&secret]));
+                    state.account_error = Some(redact_all(&e.to_string(), &secrets));
                 }
             }
         }
@@ -415,6 +656,7 @@ impl Panel for AccountPanel {
             CTRL_SIGN_IN => self.start_sign_in(cx),
             CTRL_CANCEL_SIGN_IN => self.cancel_sign_in(),
             CTRL_SIGN_OUT => self.sign_out(cx),
+            CTRL_CHECK_UNCONFIRMED => self.start_settle_unconfirmed(cx),
             CTRL_CHECK => self.start_check(cx),
             CTRL_IMPORT => self.start_import(cx),
             _ => {
@@ -437,8 +679,18 @@ fn secret_from_settings(cx: &Context) -> String {
         .to_string()
 }
 
+fn is_plan_changed_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("plan changed")
+}
+
+fn is_unsettled_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unsettled") || lower.contains("unconfirmed")
+}
+
 fn can_import(state: &PanelState) -> bool {
-    if state.job.is_some() {
+    if state.job.is_some() || state.settling || state.unsettled_count > 0 {
         return false;
     }
     let (Some(lr), Some(rm), Some(checked)) = (
@@ -477,6 +729,30 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         &format_published(state.published),
     ));
 
+    let mut sections = vec![section_control("Account", account)];
+
+    if state.unsettled_count > 0 || state.settling {
+        let mut unconfirmed = vec![
+            label_control(
+                "Pending",
+                &format!(
+                    "{} unconfirmed {}",
+                    state.unsettled_count,
+                    plural(state.unsettled_count, "send", "sends")
+                ),
+            ),
+            button_control(CTRL_CHECK_UNCONFIRMED, "Check now", state.settling),
+        ];
+        if state.settling {
+            unconfirmed.push(label_control("Status", "Checking with SmugMug…"));
+            unconfirmed.push(progress_control());
+        }
+        if let Some(status) = &state.settle_status {
+            unconfirmed.push(help_control(status));
+        }
+        sections.push(section_control("Unconfirmed sends", unconfirmed));
+    }
+
     let busy = state.job.is_some();
     let have_both = state.lightroom_path.is_some() && state.rawmakase_path.is_some();
     let mut lightroom = vec![
@@ -511,6 +787,12 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         button_control(CTRL_CHECK, "Check", busy || !have_both),
         button_control(CTRL_IMPORT, "Import", !can_import(state)),
     ];
+
+    if state.unsettled_count > 0 {
+        lightroom.push(help_control(
+            "Import is blocked by unconfirmed sends — settle them with Check now above.",
+        ));
+    }
 
     match state.job {
         Some(ImportJob::Checking) => {
@@ -553,32 +835,23 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         }
     }
 
-    vec![
-        Control {
-            id: None,
-            label: None,
-            help: None,
-            visible_when: None,
-            disabled: false,
-            kind: ControlKind::Section {
-                title: "Account".into(),
-                controls: account,
-                collapsed: false,
-            },
+    sections.push(section_control("Bring in Lightroom galleries", lightroom));
+    sections
+}
+
+fn section_control(title: &str, controls: Vec<Control>) -> Control {
+    Control {
+        id: None,
+        label: None,
+        help: None,
+        visible_when: None,
+        disabled: false,
+        kind: ControlKind::Section {
+            title: title.into(),
+            controls,
+            collapsed: false,
         },
-        Control {
-            id: None,
-            label: None,
-            help: None,
-            visible_when: None,
-            disabled: false,
-            kind: ControlKind::Section {
-                title: "Bring in Lightroom galleries".into(),
-                controls: lightroom,
-                collapsed: false,
-            },
-        },
-    ]
+    }
 }
 
 fn format_published(count: Option<usize>) -> String {
@@ -603,6 +876,9 @@ fn format_check_report(report: &MatchReport) -> String {
     )];
     if report.already_known > 0 {
         parts.push(format!("{} already known", report.already_known));
+    }
+    if report.missing > 0 {
+        parts.push(format!("{} missing from this catalog", report.missing));
     }
     if report.other_services > 0 {
         parts.push(format!("{} on other services", report.other_services));

@@ -3,13 +3,17 @@
 pub mod account;
 mod delivery;
 mod panel;
+mod settle;
 #[cfg(test)]
 mod tests;
 
+use crate::settle::{Clock, system_clock};
 use contract::{ApiKey, Ledger, LedgerError, SmugError, SmugMug};
+use md5::{Digest, Md5};
 use rawmakase_extension::protocol::method::AppEvent;
 use rawmakase_extension::{ErrorCode, Extension, RemoteError};
 use serde_json::{Map, Value};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +36,34 @@ pub type LedgerFactory = Arc<dyn Fn(&Path) -> Result<Arc<dyn Ledger>, LedgerErro
 /// Browser launcher hook (defaults to `/usr/bin/open`; overridden in tests).
 pub(crate) type BrowserOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
-type SignInWait = Box<dyn FnOnce(&AtomicBool) -> Result<String, SmugError> + Send>;
+type SignInKeep = Box<dyn FnOnce() -> Result<(), SmugError> + Send>;
+type SignInWait = Box<dyn FnOnce(&AtomicBool) -> Result<CompletedSignIn, SmugError> + Send>;
+
+/// A completed OAuth sign-in, split into the member name and the save step so
+/// the panel persists it only while holding its generation lock.
+pub struct CompletedSignIn {
+    /// The signed-in member's display name.
+    pub name: String,
+    keep: SignInKeep,
+}
+
+impl CompletedSignIn {
+    /// Creates a completed sign-in from the display name and persistence step.
+    pub fn new(
+        name: impl Into<String>,
+        keep: impl FnOnce() -> Result<(), SmugError> + Send + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            keep: Box::new(keep),
+        }
+    }
+
+    /// Persists the sign-in credentials.
+    pub fn keep(self) -> Result<(), SmugError> {
+        (self.keep)()
+    }
+}
 
 /// An in-progress OAuth sign-in: the authorize URL to open in a browser and the
 /// blocking wait step that completes authorization.
@@ -46,7 +77,7 @@ impl PendingSignIn {
     /// Creates a pending sign-in with the URL to open and the completion wait closure.
     pub fn new(
         authorize_url: impl Into<String>,
-        wait: impl FnOnce(&AtomicBool) -> Result<String, SmugError> + Send + 'static,
+        wait: impl FnOnce(&AtomicBool) -> Result<CompletedSignIn, SmugError> + Send + 'static,
     ) -> Self {
         Self {
             authorize_url: authorize_url.into(),
@@ -55,8 +86,8 @@ impl PendingSignIn {
     }
 
     /// Waits until the user authorizes in the browser or `stop` is set, returning
-    /// the signed-in member's display name.
-    pub fn wait(self, stop: &AtomicBool) -> Result<String, SmugError> {
+    /// the completed sign-in ready to be persisted.
+    pub fn wait(self, stop: &AtomicBool) -> Result<CompletedSignIn, SmugError> {
         (self.wait)(stop)
     }
 }
@@ -94,23 +125,39 @@ pub fn extension(
     ledger: impl Fn(&Path) -> Result<Arc<dyn Ledger>, LedgerError> + Send + Sync + 'static,
     sign_in: impl SignIn + 'static,
 ) -> Extension {
-    extension_with_opener(
+    extension_with_hooks(
         Arc::new(smugmug),
         Arc::new(ledger),
         Arc::new(sign_in),
         Arc::new(open_in_browser),
+        Arc::new(system_clock),
     )
 }
 
-pub(crate) fn extension_with_opener(
+pub(crate) fn extension_with_hooks(
     smugmug: SmugFactory,
     ledger: LedgerFactory,
     sign_in: Arc<dyn SignIn>,
     opener: BrowserOpener,
+    clock: Clock,
 ) -> Extension {
     let quitting = Arc::new(AtomicBool::new(false));
-    let destination = delivery::Destination::new(smugmug, ledger.clone());
-    let account_panel = panel::AccountPanel::new(ledger, sign_in, opener, quitting.clone());
+    let image_locks = Arc::new(delivery::ImageLocks::default());
+    let destination = delivery::Destination::new(
+        smugmug.clone(),
+        ledger.clone(),
+        image_locks.clone(),
+        clock.clone(),
+    );
+    let account_panel = panel::AccountPanel::new(
+        smugmug,
+        ledger,
+        sign_in,
+        opener,
+        image_locks,
+        clock,
+        quitting.clone(),
+    );
     let panel_handle = account_panel.shutdown_handle();
     Extension::new()
         .export_destination(DESTINATION_ID, destination)
@@ -121,6 +168,27 @@ pub(crate) fn extension_with_opener(
                 panel_handle.cancel_sign_in();
             }
         })
+}
+
+/// Streams a file from disk and returns its lowercase hexadecimal MD5 digest.
+pub(crate) fn file_md5(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 /// Reads and validates the SmugMug API key and secret from extension settings.
@@ -154,12 +222,23 @@ pub(crate) fn read_api_key(settings: &Map<String, Value>) -> Result<ApiKey, Remo
     }
 }
 
-/// Strips any secret values from text so secrets never appear in errors or UI.
-pub(crate) fn redact(text: &str, secrets: &[&str]) -> String {
+/// Collects the API secret plus any saved OAuth access token and token secret
+/// so none of them can appear in shown or returned text.
+pub(crate) fn collect_secrets(data_dir: &Path, api_secret: &str) -> Vec<String> {
+    let mut secrets = account::secrets_in(data_dir);
+    let trimmed = api_secret.trim();
+    if !trimmed.is_empty() {
+        secrets.push(trimmed.to_string());
+    }
+    secrets
+}
+
+/// Strips every secret in `secrets` from `text`.
+pub(crate) fn redact_all(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         if !secret.is_empty() {
-            out = out.replace(secret, "[redacted]");
+            out = out.replace(secret.as_str(), "[redacted]");
         }
     }
     out
