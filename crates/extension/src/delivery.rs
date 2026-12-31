@@ -75,7 +75,7 @@ pub(crate) struct Destination {
 }
 
 enum Action {
-    Sync(Galleries),
+    Sync(Box<Galleries>),
     UpdatePublished,
     AddToGallery(Album),
 }
@@ -1045,7 +1045,7 @@ impl Destination {
         cx: &Context,
         client: &dyn SmugMug,
         ledger: &dyn Ledger,
-    ) -> Result<Galleries, RemoteError> {
+    ) -> Result<Box<Galleries>, RemoteError> {
         let unavailable = |why: String| RemoteError::new(ErrorCode::Unavailable, why);
         let setup = |why: String| RemoteError::new(ErrorCode::NeedsSetup, why);
         let catalog = (self.app)(cx.data_dir()).catalog().map_err(unavailable)?;
@@ -1067,14 +1067,14 @@ impl Destination {
             )));
         }
         let albums = client.albums(cx.cancel_flag()).map_err(smug_begin_error)?;
-        Ok(Galleries {
+        Ok(Box::new(Galleries {
             catalog,
             work: plan::work(&view),
             ids: view.uuids.iter().map(|(id, u)| (u.clone(), *id)).collect(),
             view,
             albums: albums.into_iter().map(|a| (a.uri.clone(), a)).collect(),
             created: Mutex::default(),
-        })
+        }))
     }
 }
 
