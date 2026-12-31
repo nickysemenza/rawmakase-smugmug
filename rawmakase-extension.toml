@@ -34,8 +34,8 @@ name = "SmugMug"
 [[export-destination.option]]
 id = "action"
 name = "Action"
-control = { segmented = ["Update published", "Add to gallery"] }
-default = "Update published"
+control = { segmented = ["Sync galleries", "Update published", "Add to gallery"] }
+default = "Sync galleries"
 
 [[export-destination.option]]
 id = "gallery"

@@ -2,14 +2,18 @@
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
 use crate::collections::{self, Refreshed};
+use crate::galleries::show;
 use crate::locks::{PhotoLocks, ProcessLock};
+use crate::plan;
 use crate::redact::Redactor;
 use crate::{
     AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SETTING_API_SECRET,
     SignIn, SmugFactory, read_api_key, setting,
 };
-use contract::{ApiKey, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
-use rawmakase_extension::protocol::controls::{Control, ControlKind};
+use contract::{ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
+use rawmakase_extension::protocol::controls::{
+    Choice as PageOption, Condition, Control, ControlKind,
+};
 use rawmakase_extension::protocol::method::Level;
 use rawmakase_extension::{Context, ErrorCode, Panel, RemoteError};
 use serde_json::Value;
@@ -27,6 +31,15 @@ const CTRL_RAWMAKASE: &str = "rawmakase-catalog";
 const CTRL_CHECK: &str = "check";
 const CTRL_IMPORT: &str = "import";
 const CTRL_REFRESH: &str = "refresh";
+const CTRL_PAGE: &str = "page";
+const PAGE_SYNC: &str = "sync";
+const PAGE_SETUP: &str = "setup";
+
+/// Links the collection whose id follows to the gallery of the same name.
+const LINK: &str = "link-";
+/// Settle the creation whose id follows.
+const CREATED: &str = "created-";
+const NOT_CREATED: &str = "not-created-";
 
 /// The longest message to the app, in bytes.
 const MAX_TOLD: usize = 512;
@@ -88,6 +101,9 @@ enum Choice {
 
 #[derive(Default)]
 pub(crate) struct PanelState {
+    /// The page the person chose; until then it depends on whether they are
+    /// signed in.
+    page: Option<&'static str>,
     signed_in_name: Option<String>,
     signing_in: bool,
     sign_in_gen: u64,
@@ -122,6 +138,7 @@ struct Record {
     /// Photos in the ledger; `None` if it couldn't be read.
     published: Option<usize>,
     unsettled: UnsettledState,
+    creations: Vec<Creation>,
 }
 
 impl Record {
@@ -132,6 +149,7 @@ impl Record {
                 Ok(list) => UnsettledState::Known(list),
                 Err(e) => UnsettledState::Unknown(e.to_string()),
             },
+            creations: ledger.unsettled_creations().unwrap_or_default(),
         }
     }
 
@@ -420,7 +438,7 @@ impl Inner {
                     };
                     Ok(Look { says, images })
                 }
-                SendKind::Replace { image, backup } => {
+                SendKind::Replace { image, before, .. } => {
                     let held = client
                         .held(image, &self.quitting)
                         .map_err(|e| e.to_string())?;
@@ -428,14 +446,10 @@ impl Inner {
                         "SmugMug is still processing this photo. Look again later.".into()
                     } else if held.md5.eq_ignore_ascii_case(&sending.file_md5) {
                         "SmugMug now holds the new file.".into()
-                    } else if held.md5.eq_ignore_ascii_case(&backup.md5) {
-                        let name = backup.path.file_name().unwrap_or_default();
-                        format!(
-                            "SmugMug now holds the file that was backed up before, {}.",
-                            name.to_string_lossy()
-                        )
+                    } else if held.md5.eq_ignore_ascii_case(before) {
+                        "SmugMug still holds the file from before.".into()
                     } else {
-                        "SmugMug now holds something else: not the new file, and not the one that was backed up.".into()
+                        "SmugMug now holds something else: not the new file, and not the one from before.".into()
                     };
                     let images = Vec::new();
                     Ok(Look { says, images })
@@ -463,13 +477,18 @@ impl Inner {
         drop(state);
 
         let data_dir = cx.data_dir().to_path_buf();
+        let api_key = read_api_key(cx.settings()).ok();
         let work = move |inner: &Self| {
             let app = (inner.app)(&data_dir);
             collections::wait_until_ready(&*app, &inner.quitting)?;
             let _process = inner.process_lock.acquire(&data_dir)?;
             let ledger =
                 (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
-            let done = collections::refresh(&*app, &*ledger)?;
+            let mut done = collections::refresh(&*app, &*ledger)?;
+            let client = api_key.and_then(|key| (inner.smugmug)(&data_dir, &key).ok());
+            if let Some(client) = client.filter(|_| !done.unknown.is_empty()) {
+                collections::find_unlinked(&*client, &mut done, &inner.quitting);
+            }
             done.save(&data_dir);
             Ok(done)
         };
@@ -493,6 +512,47 @@ impl Inner {
             state.refreshing = false;
             state.refreshed = Some(Err(why));
         }
+    }
+
+    /// Links a collection to the gallery the last refresh found for it.
+    fn link(&self, data_dir: &Path, collection: i64) -> Result<(), String> {
+        let mut state = self.lock();
+        let Some(Ok(done)) = &mut state.refreshed else {
+            return Ok(());
+        };
+        let Some(at) = done
+            .unlinked
+            .iter()
+            .position(|u| u.collection == collection)
+        else {
+            return Ok(());
+        };
+        let found = done.unlinked[at].clone();
+        let _process = self.process_lock.acquire(data_dir)?;
+        let ledger =
+            (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        let view = ledger.view(&found.catalog).map_err(|e| e.to_string())?;
+        if plan::work(&view).places.get(&collection) != Some(&found.path) {
+            return Err("That collection changed. Refresh and look again.".into());
+        }
+        ledger
+            .link(&view.id, collection, &found.album, &found.path)
+            .map_err(|e| e.to_string())?;
+        done.unlinked.remove(at);
+        done.save(data_dir);
+        Ok(())
+    }
+
+    fn settle_creation(&self, data_dir: &Path, id: i64, created: bool) -> Result<(), String> {
+        // A creation holds this lock until its reply is in.
+        let _process = self.process_lock.acquire_alone(data_dir)?;
+        let ledger =
+            (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        ledger
+            .settle_creation(id, created)
+            .map_err(|e| e.to_string())?;
+        self.lock().record = Record::read(&*ledger);
+        Ok(())
     }
 
     /// Checks the chosen catalogs, or imports what the last check showed.
@@ -589,6 +649,7 @@ impl Panel for AccountPanel {
             Err(e) => Record {
                 published: None,
                 unsettled: UnsettledState::Unknown(e.to_string()),
+                creations: Vec::new(),
             },
         };
         let mut state = self.0.lock();
@@ -624,6 +685,12 @@ impl Panel for AccountPanel {
         value: Value,
     ) -> Result<Vec<Control>, RemoteError> {
         self.learn(cx);
+        if control == CTRL_PAGE {
+            let page = [PAGE_SYNC, PAGE_SETUP].into_iter().find(|p| value == *p);
+            let mut state = self.0.lock();
+            state.page = Some(page.ok_or_else(|| invalid(format!("no page {value}")))?);
+            return Ok(self.0.render(&state));
+        }
         let path = match value {
             Value::Null => None,
             Value::String(s) if s.trim().is_empty() => None,
@@ -661,7 +728,20 @@ impl Panel for AccountPanel {
                     self.0.start_choice(cx, id, choice);
                 }
             }
-            _ => return Err(invalid(format!("{control} is not a button"))),
+            _ => {
+                let id = |verb: &str| control.strip_prefix(verb)?.parse().ok();
+                let data_dir = cx.data_dir();
+                let done = if let Some(collection) = id(LINK) {
+                    self.0.link(data_dir, collection)
+                } else if let Some(creation) = id(CREATED) {
+                    self.0.settle_creation(data_dir, creation, true)
+                } else if let Some(creation) = id(NOT_CREATED) {
+                    self.0.settle_creation(data_dir, creation, false)
+                } else {
+                    return Err(invalid(format!("{control} is not a button")));
+                };
+                self.0.lock().send_status = done.err();
+            }
         }
         Ok(self.0.render(&self.0.lock()))
     }
@@ -685,63 +765,111 @@ fn approved_plan(state: &PanelState) -> Option<&str> {
     ready.then_some(&report.plan)
 }
 
-fn format_refreshed(done: &Refreshed) -> String {
-    let mut says = match done.edited.len() {
-        0 => "Nothing needs republishing".to_string(),
-        n => format!(
-            "{n} {} republishing",
-            plural(n, "photo needs", "photos need")
-        ),
-    };
-    let n: usize = done.added.values().map(Vec::len).sum();
-    if n > 0 {
-        says += &format!(
-            " · {n} {} to galleries",
-            plural(n, "photo added", "photos added")
-        );
-    }
+/// Which galleries got no collection, and why.
+fn skipped(done: &Refreshed) -> Vec<String> {
+    let mut says = Vec::new();
+    let galleries = |n: usize| format!("{n} {}", plural(n, "gallery", "galleries"));
     if done.unplaced > 0 {
-        let n = done.unplaced;
-        let galleries = plural(n, "gallery", "galleries");
-        says += &format!(
-            " · {n} {galleries} skipped: run Check and Import once more to learn their folders"
-        );
+        says.push(format!(
+            "{} skipped: run Check and Import once more to learn their folders",
+            galleries(done.unplaced)
+        ));
     }
-    let n = done.blocked.len();
-    if n > 0 {
-        let galleries = plural(n, "gallery", "galleries");
-        says += &format!(" · {n} {galleries} skipped: something else has the name");
+    if !done.blocked.is_empty() {
+        says.push(format!(
+            "{} skipped: something else has the name",
+            galleries(done.blocked.len())
+        ));
     }
     says
+}
+
+fn format_refreshed(done: &Refreshed) -> String {
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", plural(n, one, many));
+    let mut says = Vec::new();
+    let new: usize = done.publish.values().map(Vec::len).sum();
+    if new > 0 {
+        says.push(count(new, "photo to publish", "photos to publish"));
+    }
+    match done.edited.len() {
+        0 if new > 0 => {}
+        0 => says.push("Nothing needs publishing".into()),
+        n => says.push(count(n, "photo to republish", "photos to republish")),
+    }
+    let added: usize = done.added.values().map(Vec::len).sum();
+    if added > 0 {
+        let added = count(added, "photo", "photos");
+        says.push(format!("{added} added to collections"));
+    }
+    says.extend(skipped(done));
+    says.join(" · ")
 }
 
 /// The most photos or galleries a list in the panel names.
 const MAX_ROWS: usize = 50;
 const MAX_NAMES: usize = 10;
 
-/// The photos and galleries behind [`format_refreshed`]'s counts.
-fn refreshed_details(done: &Refreshed) -> Vec<Control> {
-    let mut lists = Vec::new();
-    let mut list = |title: &str, count: usize, rows: Vec<Control>| {
-        let more = rows.len().saturating_sub(MAX_ROWS);
-        let mut rows: Vec<Control> = rows.into_iter().take(MAX_ROWS).collect();
+/// What waits for an export, and what the last refresh did. The app gives the
+/// labels on the left little room, so gallery names go on the right.
+fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
+    let mut out = Vec::new();
+    let mut row = |label: &str, total: String, lines: Vec<String>| {
+        let more = lines.len().saturating_sub(MAX_ROWS);
+        let mut text = std::iter::once(total)
+            .chain(lines.into_iter().take(MAX_ROWS))
+            .collect::<Vec<_>>();
         if more > 0 {
-            rows.push(help_control(&format!("and {more} more")));
+            text.push(format!("and {more} more"));
         }
-        if !rows.is_empty() {
-            lists.push(section_control(&format!("{title} ({count})"), rows));
-        }
+        out.push(label_control(label, &text.join("\n")));
     };
+    let photos = |n: usize| format!("{n} {}", plural(n, "photo", "photos"));
+    let by_gallery = |list: &BTreeMap<String, Vec<String>>| {
+        let total = photos(list.values().map(Vec::len).sum());
+        let line = |(gallery, names): (&String, &Vec<String>)| {
+            let new = if done.create.contains(gallery) {
+                " (new, unlisted)"
+            } else {
+                ""
+            };
+            format!("{gallery}{new}: {}", named(names))
+        };
+        (total, list.iter().map(line).collect::<Vec<_>>())
+    };
+
+    let (total, lines) = by_gallery(&done.publish);
+    row("To publish", total, lines);
     let edited = done.edited.iter();
-    let edited = edited.map(|(photo, galleries)| label_control(photo, &named(galleries)));
-    list("Needs republishing", done.edited.len(), edited.collect());
-    let added = done.added.iter();
-    let added = added.map(|(gallery, photos)| label_control(gallery, &named(photos)));
-    let count = done.added.values().map(Vec::len).sum();
-    list("Added to galleries", count, added.collect());
-    let blocked = done.blocked.iter().map(|gallery| help_control(gallery));
-    list("Skipped galleries", done.blocked.len(), blocked.collect());
-    lists
+    let edited = edited.map(|(photo, galleries)| format!("{photo}: {}", named(galleries)));
+    row("To republish", photos(done.edited.len()), edited.collect());
+    if done.aside > 0 {
+        let help = "In galleries' collections, but never on SmugMug. To publish one, take it out of Never published.";
+        row(plan::NEVER, photos(done.aside), vec![help.into()]);
+    }
+    if !done.added.is_empty() {
+        let (total, lines) = by_gallery(&done.added);
+        row("Added", total, lines);
+    }
+    let skipped = skipped(done);
+    if !skipped.is_empty() {
+        row("Skipped", skipped.join("\n"), done.blocked.clone());
+    }
+    for found in &done.unlinked {
+        let gallery = show(&found.path);
+        out.push(label_control(
+            "Same name",
+            &format!(
+                "SmugMug already has a gallery {gallery}, which is {}. Nothing is published there unless you link it.\n{}",
+                found.privacy, found.url
+            ),
+        ));
+        let id = format!("{LINK}{}", found.collection);
+        out.push(button_control(&id, "Link to this gallery", busy));
+    }
+    if done.at > 0 {
+        out.push(label_control("Refreshed", &format_time(done.at)));
+    }
+    out
 }
 
 fn named(names: &[String]) -> String {
@@ -850,8 +978,8 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         &format_published(state.record.published),
     ));
 
-    let mut sections = vec![section_control("Account", account)];
-
+    let mut sync = Vec::new();
+    let busy_sending = state.deciding || state.refreshing;
     if !state.record.all_settled() {
         let mut unconfirmed = Vec::new();
         match &state.record.unsettled {
@@ -887,30 +1015,47 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         if let Some(status) = &state.send_status {
             unconfirmed.push(help_control(status));
         }
-        sections.push(section_control("Unconfirmed sends", unconfirmed));
+        sync.push(section_control("Unconfirmed sends", unconfirmed));
+    }
+    if !state.record.creations.is_empty() {
+        let mut creations = vec![help_control(
+            "SmugMug never confirmed creating these. Look for them on your site first: saying it isn't there creates it once more. If it is there, refresh afterwards and link it.",
+        )];
+        for creation in &state.record.creations {
+            let what = if creation.folder { "Folder" } else { "Gallery" };
+            let time = format_time(creation.started);
+            creations.push(label_control(what, &format!("{} · {time}", creation.name)));
+            let id = creation.id;
+            creations.push(button_control(
+                &format!("{CREATED}{id}"),
+                "It's there",
+                busy_sending,
+            ));
+            creations.push(button_control(
+                &format!("{NOT_CREATED}{id}"),
+                "It isn't there",
+                busy_sending,
+            ));
+        }
+        sync.push(section_control("Unconfirmed galleries", creations));
+    }
+    if state.record.all_settled()
+        && let Some(status) = &state.send_status
+    {
+        sync.push(help_control(status));
     }
 
-    let mut collections = vec![help_control(
-        "Puts your galleries in the Library's Collections, under SmugMug, with the photos to publish again in Needs republishing.",
-    )];
-    collections.push(button_control(
-        CTRL_REFRESH,
-        "Refresh collections",
-        state.refreshing,
-    ));
-    if state.refreshing {
-        collections.push(help_control("Close Preferences and it goes ahead."));
-    }
     match &state.refreshed {
-        Some(Ok(done)) => {
-            collections.push(label_control("Last refresh", &format_refreshed(done)));
-            collections.extend(refreshed_details(done));
-        }
-        Some(Err(why)) => collections.push(help_control(why)),
+        Some(Ok(done)) => sync.extend(refreshed_controls(done, state.refreshing)),
+        Some(Err(why)) => sync.push(help_control(why)),
         None => {}
     }
-    sections.push(section_control("Collections", collections));
-
+    sync.push(button_control(CTRL_REFRESH, "Refresh", state.refreshing));
+    sync.push(help_control(if state.refreshing {
+        "Close Preferences and it goes ahead."
+    } else {
+        "Lists what changed in the Library's collections under SmugMug. Then select Needs publishing and Needs republishing there, and export with Sync galleries."
+    }));
     let busy = state.job.is_some();
     let have_both = state.lightroom_path.is_some() && state.rawmakase_path.is_some();
     let mut lightroom = vec![
@@ -1001,8 +1146,37 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         }
     }
 
-    sections.push(section_control("Bring in Lightroom galleries", lightroom));
-    sections
+    let setup = vec![
+        section_control("Account", account),
+        section_control("Bring in Lightroom galleries", lightroom),
+    ];
+    let first = match state.signed_in_name.is_some() {
+        true => PAGE_SYNC,
+        false => PAGE_SETUP,
+    };
+    let page = state.page.unwrap_or(first);
+    let option = |id: &str, title: &str| PageOption {
+        id: id.into(),
+        title: title.into(),
+    };
+    let mut controls = vec![Control {
+        id: Some(CTRL_PAGE.into()),
+        kind: ControlKind::Segmented {
+            options: vec![option(PAGE_SYNC, "Sync"), option(PAGE_SETUP, "Setup")],
+            value: page.into(),
+        },
+        ..help_control("")
+    }];
+    for (id, page) in [(PAGE_SYNC, sync), (PAGE_SETUP, setup)] {
+        controls.extend(page.into_iter().map(|control| Control {
+            visible_when: Some(Condition {
+                control: CTRL_PAGE.into(),
+                equals: id.into(),
+            }),
+            ..control
+        }));
+    }
+    controls
 }
 
 fn section_control(title: &str, controls: Vec<Control>) -> Control {

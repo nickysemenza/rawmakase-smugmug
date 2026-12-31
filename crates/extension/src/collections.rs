@@ -1,8 +1,11 @@
 //! Keeps a "SmugMug" collection set in the open catalog: a collection for each
-//! gallery, and one with the published photos edited since. Extensions can't
+//! gallery, and lists of the photos to publish and to publish again. Extensions can't
 //! reach collections, so this goes through RAWmakase's external control, as
 //! `rawmakase control` does. It only adds to the galleries' collections.
-use contract::{CatalogView, Ledger};
+use crate::delivery::unix_time;
+use crate::galleries::{self, Found, say, show};
+use crate::plan::{self, Work};
+use contract::{CatalogView, Ledger, SmugMug};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -10,10 +13,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-const ROOT: &str = "SmugMug";
-const EDITED: &str = "Needs republishing";
 const PROTOCOL: u64 = 1;
 /// The app refuses a request of more than 64 KiB.
 const PHOTOS_PER_REQUEST: usize = 1000;
@@ -94,17 +95,44 @@ impl App for Control {
     }
 }
 
-/// What a refresh did, kept until the next one.
+/// What a refresh did and found, kept until the next one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Refreshed {
-    /// Published photos edited since, each with its galleries.
+    /// Published photos to send again, each with its galleries.
     pub(crate) edited: Vec<(String, Vec<String>)>,
+    /// Photos to publish, by gallery.
+    pub(crate) publish: BTreeMap<String, Vec<String>>,
+    /// Which of those galleries are to be created.
+    pub(crate) create: Vec<String>,
+    /// Collections with a gallery's name that aren't linked to it.
+    pub(crate) unlinked: Vec<Unlinked>,
+    /// Photos left out because they were never published.
+    pub(crate) aside: usize,
     /// Photos added to galleries' collections, by gallery.
     pub(crate) added: BTreeMap<String, Vec<String>>,
     /// Galleries whose folders aren't known.
     pub(crate) unplaced: usize,
-    /// Galleries whose name is taken by something that isn't a collection.
+    /// Galleries whose name is taken by something else.
     pub(crate) blocked: Vec<String>,
+    /// When it finished, in seconds since 1970.
+    pub(crate) at: i64,
+    /// The collections behind `create`, to look for on SmugMug.
+    #[serde(skip)]
+    pub(crate) unknown: Vec<(i64, Vec<String>)>,
+    #[serde(skip)]
+    pub(crate) catalog: PathBuf,
+}
+
+/// A collection the person may link to the gallery of the same name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Unlinked {
+    pub(crate) catalog: PathBuf,
+    pub(crate) collection: i64,
+    pub(crate) path: Vec<String>,
+    pub(crate) album: String,
+    pub(crate) url: String,
+    pub(crate) privacy: String,
 }
 
 const LAST: &str = "last-refresh.json";
@@ -121,10 +149,6 @@ impl Refreshed {
     pub(crate) fn last(data_dir: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(data_dir.join(LAST)).ok()?).ok()
     }
-}
-
-fn gallery_name(path: &[String]) -> String {
-    path.join(" › ")
 }
 
 /// Waits until the app takes changes: it refuses them while Preferences, with
@@ -157,67 +181,192 @@ pub(crate) fn wait_until_ready(app: &dyn App, stop: &AtomicBool) -> Result<(), S
 /// Brings the collections up to date. Running it again finishes what an earlier
 /// run left undone.
 pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, String> {
+    let told = |e: contract::LedgerError| e.to_string();
     let path = app.catalog()?;
-    let view = ledger.view(&path).map_err(|e| e.to_string())?;
+    let read = || ledger.view(&path).map_err(told);
+    let mut view = read()?;
+    Tree::read(app, &path, &view)?;
+    // All of this comes first, so that what this run adds is never taken for
+    // something the person did.
+    if !view.remembered.seeded {
+        let (links, aside) = plan::seed(&view);
+        ledger.seed(&view.id, &links, &aside).map_err(told)?;
+        view = again(&view, read()?)?;
+    }
+    let (observed, unmarked) = plan::observe(&view);
+    ledger.observe(&view.id, &observed).map_err(told)?;
+    for uuid in unmarked.iter().filter_map(|id| view.uuids.get(id)) {
+        ledger.unmark(uuid).map_err(told)?;
+    }
+    let view = again(&view, read()?)?;
     let mut tree = Tree::read(app, &path, &view)?;
 
-    let name_of = |id: &i64| view.names.get(id).cloned().unwrap_or_default();
-    let mut done = Refreshed::default();
-    for id in &view.edited {
-        let galleries = view.galleries.iter().filter(|g| g.photos.contains(id));
-        let galleries = galleries.filter_map(|g| g.path.as_deref().map(gallery_name));
-        done.edited.push((name_of(id), galleries.collect()));
-    }
+    let work = plan::work(&view);
+    let mut done = summary(&view, &work);
     let root = tree
-        .set(ROOT, None)?
-        .ok_or_else(|| format!("There is already a collection named {ROOT}; rename it first."))?;
-    let edited = tree
-        .collection(EDITED, root)?
-        .ok_or_else(|| format!("There is already a set named {EDITED}; rename it first."))?;
-    let none = BTreeSet::new();
-    // Two galleries can share a name, and so a collection.
-    let mut added = BTreeSet::new();
-    let listed = view.members.get(&edited).unwrap_or(&none);
-    let stale: Vec<i64> = listed.difference(&view.edited).copied().collect();
-    let new: Vec<i64> = view.edited.difference(listed).copied().collect();
-    tree.change("remove_from_collection", edited, &stale)?;
-    tree.change("add_to_collection", edited, &new)?;
-
-    for gallery in view.galleries.iter().filter(|g| !g.photos.is_empty()) {
-        let path = gallery.path.as_deref().unwrap_or_default();
-        let Some((name, folders)) = path.split_last() else {
-            done.unplaced += 1;
+        .set(plan::ROOT, None)?
+        .ok_or_else(|| taken("collection", plan::ROOT))?;
+    let edited: BTreeSet<i64> = work.replace.keys().copied().collect();
+    let new: BTreeSet<i64> = work.publish.values().flatten().copied().collect();
+    let aside: BTreeSet<i64> = view.remembered.aside.values().flatten().copied().collect();
+    for (name, wanted) in [
+        (plan::EDITED, edited),
+        (plan::NEW, new),
+        (plan::NEVER, aside),
+    ] {
+        if wanted.is_empty() && name == plan::NEVER && plan::own_list(&view, name).is_none() {
             continue;
-        };
-        let mut parent = Some(root);
-        for folder in folders {
-            parent = match parent {
-                Some(set) => tree.set(folder, Some(set))?,
-                None => None,
-            };
         }
-        let collection = match parent {
-            Some(set) => tree.collection(name, set)?,
-            None => None,
+        let list = tree
+            .collection(name, root)?
+            .ok_or_else(|| taken("set", name))?;
+        let none = BTreeSet::new();
+        let listed = view.members.get(&list).unwrap_or(&none);
+        let stale: Vec<i64> = listed.difference(&wanted).copied().collect();
+        let missing: Vec<i64> = wanted.difference(listed).copied().collect();
+        tree.change("remove_from_collection", list, &stale)?;
+        tree.change("add_to_collection", list, &missing)?;
+    }
+
+    let linked: HashMap<&str, i64> = view
+        .remembered
+        .links
+        .iter()
+        .map(|(collection, album)| (album.as_str(), *collection))
+        .collect();
+    for gallery in view.galleries.iter().filter(|g| !g.photos.is_empty()) {
+        let path = plan::trimmed(gallery.path.as_deref().unwrap_or_default());
+        let collection = match linked.get(gallery.album.as_str()) {
+            Some(collection) => *collection,
+            None if path.is_empty() => {
+                done.unplaced += 1;
+                continue;
+            }
+            None => match place(&mut tree, &view, root, &path)? {
+                Some(collection) => {
+                    ledger
+                        .link(&view.id, collection, &gallery.album, &path)
+                        .map_err(told)?;
+                    collection
+                }
+                None => {
+                    done.blocked.push(show(&path));
+                    continue;
+                }
+            },
         };
-        let Some(collection) = collection.filter(|c| *c != edited) else {
-            done.blocked.push(gallery_name(path));
-            continue;
-        };
+        let none = BTreeSet::new();
         let members = view.members.get(&collection).unwrap_or(&none);
-        let new: Vec<i64> = gallery
-            .photos
-            .iter()
-            .copied()
-            .filter(|p| !members.contains(p) && added.insert((collection, *p)))
-            .collect();
-        tree.change("add_to_collection", collection, &new)?;
-        if !new.is_empty() {
-            let names = done.added.entry(gallery_name(path)).or_default();
-            names.extend(new.iter().map(name_of));
+        let photos: BTreeSet<i64> = gallery.photos.iter().copied().collect();
+        let missing: Vec<i64> = photos.difference(members).copied().collect();
+        tree.change("add_to_collection", collection, &missing)?;
+        if !missing.is_empty() {
+            let name = work.places.get(&collection).unwrap_or(&path);
+            done.added.insert(show(name), names(&view, &missing));
         }
     }
+    ledger.ready(&view.id).map_err(told)?;
+    done.at = unix_time(SystemTime::now());
     Ok(done)
+}
+
+/// The catalog read once more, if it is still the same.
+fn again(before: &CatalogView, now: CatalogView) -> Result<CatalogView, String> {
+    let same = before.id == now.id
+        && before.collections == now.collections
+        && before.members == now.members;
+    same.then_some(now).ok_or_else(|| OTHER_CATALOG.into())
+}
+
+fn taken(what: &str, name: &str) -> String {
+    format!("There is already a {what} named {name}; rename it first.")
+}
+
+fn names<'a>(view: &CatalogView, photos: impl IntoIterator<Item = &'a i64>) -> Vec<String> {
+    let name = |id| view.names.get(id).cloned().unwrap_or_default();
+    photos.into_iter().map(name).collect()
+}
+
+fn summary(view: &CatalogView, work: &Work) -> Refreshed {
+    let album_name = |album: &String| {
+        let links = &view.remembered.links;
+        let linked = links.iter().find(|(_, linked)| *linked == album);
+        let place = linked.and_then(|(collection, _)| work.places.get(collection));
+        let gallery = view.galleries.iter().find(|g| g.album == *album);
+        let path = place.or(gallery.and_then(|g| g.path.as_ref()));
+        path.map_or_else(|| "a gallery without a name".into(), |path| show(path))
+    };
+    let mut done = Refreshed {
+        catalog: view.id.path.clone(),
+        ..Default::default()
+    };
+    for (photo, albums) in &work.replace {
+        let name = view.names.get(photo).cloned().unwrap_or_default();
+        let galleries = albums.iter().map(album_name).collect();
+        done.edited.push((name, galleries));
+    }
+    for (collection, photos) in &work.publish {
+        let gallery = show(&work.places[collection]);
+        if !view.remembered.links.contains_key(collection) {
+            done.create.push(gallery.clone());
+            let path = work.places[collection].clone();
+            done.unknown.push((*collection, path));
+        }
+        done.publish.insert(gallery, names(view, photos));
+    }
+    let aside: BTreeSet<&i64> = view.remembered.aside.values().flatten().collect();
+    done.aside = aside.len();
+    done
+}
+
+/// Looks on SmugMug for galleries that new collections share a name with.
+pub(crate) fn find_unlinked(client: &dyn SmugMug, done: &mut Refreshed, stop: &AtomicBool) {
+    for (collection, path) in std::mem::take(&mut done.unknown) {
+        // A sync looks again before it creates one, so a failure only means
+        // that the panel can't offer the link yet.
+        let Ok(Found::There(album, privacy)) = galleries::find(client, &path, stop) else {
+            continue;
+        };
+        done.create.retain(|name| *name != show(&path));
+        done.unlinked.push(Unlinked {
+            catalog: done.catalog.clone(),
+            collection,
+            path,
+            album: album.uri,
+            url: album.url,
+            privacy: say(privacy).into(),
+        });
+    }
+}
+
+/// The collection for a gallery that has none, made if need be. `None` if the
+/// name is taken, also by a collection with photos: those may be meant for
+/// another gallery, so only the person can link it.
+fn place(
+    tree: &mut Tree<'_>,
+    view: &CatalogView,
+    root: i64,
+    path: &[String],
+) -> Result<Option<i64>, String> {
+    let Some((name, folders)) = path.split_last() else {
+        return Ok(None);
+    };
+    let mut parent = root;
+    for folder in folders {
+        match tree.set(folder, Some(parent))? {
+            Some(set) => parent = set,
+            None => return Ok(None),
+        }
+    }
+    let own = parent == root && [plan::EDITED, plan::NEW, plan::NEVER].contains(&name.as_str());
+    if own {
+        return Ok(None);
+    }
+    let found = tree.collection(name, parent)?;
+    Ok(
+        found
+            .filter(|id| !view.members.contains_key(id) && !view.remembered.links.contains_key(id)),
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -234,15 +383,17 @@ struct Tree<'a> {
     app: &'a dyn App,
     catalog: &'a Path,
     photos: usize,
-    /// The id and file name of a published photo.
+    /// The id and file name of a photo that is published or in a collection.
     sample: (i64, &'a str),
     entries: Entries,
 }
 
 impl<'a> Tree<'a> {
     fn read(app: &'a dyn App, catalog: &'a Path, view: &'a CatalogView) -> Result<Self, String> {
-        let sample = view.names.iter().next().ok_or(
-            "None of the published photos are in the open catalog. Run Check and Import first.",
+        // A virtual copy's name isn't its file's alone.
+        let is_file = |(_, name): &(&i64, &String)| !name.ends_with(')');
+        let sample = view.names.iter().find(is_file).ok_or(
+            "There is nothing to go by yet. Make a collection set named SmugMug with a collection for each gallery and put photos in, or bring in your Lightroom galleries first.",
         )?;
         let tree = Self {
             app,
@@ -252,7 +403,8 @@ impl<'a> Tree<'a> {
             entries: Self::entries(app)?,
         };
         let as_read = tree.entries.iter().all(|((parent, _), entry)| {
-            view.collections.get(&entry.id) == Some(&(entry.name.clone(), *parent))
+            let read = view.collections.get(&entry.id);
+            read.is_some_and(|c| c.name == entry.name && c.parent == *parent)
         });
         if !as_read {
             return Err(OTHER_CATALOG.into());

@@ -3,8 +3,10 @@
 pub mod account;
 mod collections;
 mod delivery;
+mod galleries;
 mod locks;
 mod panel;
+mod plan;
 mod redact;
 mod snapshot;
 #[cfg(test)]
@@ -158,7 +160,7 @@ pub(crate) fn extension_with_hooks(
         ledger: ledger.clone(),
         sign_in,
         opener,
-        app,
+        app: app.clone(),
         process_lock: process_lock.clone(),
         photo_locks: photo_locks.clone(),
         redactor: redactor.clone(),
@@ -168,6 +170,7 @@ pub(crate) fn extension_with_hooks(
     let destination = delivery::Destination {
         smugmug,
         ledger,
+        app,
         process_lock,
         photo_locks,
         redactor,

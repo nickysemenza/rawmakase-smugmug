@@ -1,5 +1,6 @@
 mod cases;
 mod collections;
+mod sync;
 
 use crate::collections::Control as AppControl;
 use crate::delivery::{FileOutcome, check_format, pack_results};
@@ -9,8 +10,9 @@ use crate::{
     CompletedSignIn, DESTINATION_ID, PANEL_ID, PendingSignIn, SignIn, extension_with_hooks,
 };
 use contract::{
-    Album, ApiKey, CatalogView, Claim, FoundImage, Held, Ledger, LedgerError, MatchReport,
-    PublishedCopy, RemoteImage, Saved, Sending, SmugError, SmugMug,
+    Album, ApiKey, CatalogId, CatalogView, Child, ChildKind, Claim, Creation, CreationClaim,
+    FoundImage, Held, Ledger, LedgerError, MatchReport, Observed, Privacy, PublishedCopy,
+    RemoteImage, Saved, Sending, SmugError, SmugMug,
 };
 use md5::{Digest, Md5};
 use rawmakase_extension::mock::{MockHost, Recorded};
@@ -25,7 +27,7 @@ use rawmakase_extension::protocol::method::{
 };
 use rawmakase_extension::{ErrorCode, RemoteError, ServeOptions};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -62,7 +64,6 @@ type UploadFn =
     Arc<dyn Fn(&str, &Path, &AtomicBool) -> Result<RemoteImage, SmugError> + Send + Sync>;
 type ReplaceFn =
     Arc<dyn Fn(&str, &Path, &AtomicBool) -> Result<RemoteImage, SmugError> + Send + Sync>;
-type BackupFn = Arc<dyn Fn(&str, &Path, &AtomicBool) -> Result<Saved, SmugError> + Send + Sync>;
 type HeldFn = Arc<dyn Fn(&str, &AtomicBool) -> Result<Held, SmugError> + Send + Sync>;
 type AlbumImagesFn =
     Arc<dyn Fn(&str, &AtomicBool) -> Result<Vec<FoundImage>, SmugError> + Send + Sync>;
@@ -79,7 +80,8 @@ struct FakeSmug {
     create_album_fn: Mutex<Option<CreateAlbumFn>>,
     upload_fn: Mutex<Option<UploadFn>>,
     replace_fn: Mutex<Option<ReplaceFn>>,
-    backup_fn: Mutex<Option<BackupFn>>,
+    /// What each folder holds, by its node. `/api/v2/node/top` is the top one.
+    folders: Mutex<HashMap<String, Vec<Child>>>,
     held_fn: Mutex<Option<HeldFn>>,
     album_images_fn: Mutex<Option<AlbumImagesFn>>,
     find_fn: Mutex<Option<FindFn>>,
@@ -89,7 +91,6 @@ struct FakeSmug {
     peak_per_image: Mutex<HashMap<String, usize>>,
     upload_calls: AtomicUsize,
     replace_calls: AtomicUsize,
-    backup_calls: AtomicUsize,
     create_calls: AtomicUsize,
     album_images_calls: AtomicUsize,
     held_calls: AtomicUsize,
@@ -105,7 +106,7 @@ impl FakeSmug {
             create_album_fn: Mutex::new(None),
             upload_fn: Mutex::new(None),
             replace_fn: Mutex::new(None),
-            backup_fn: Mutex::new(None),
+            folders: Mutex::default(),
             held_fn: Mutex::new(None),
             album_images_fn: Mutex::new(None),
             find_fn: Mutex::new(None),
@@ -115,7 +116,6 @@ impl FakeSmug {
             peak_per_image: Mutex::new(HashMap::new()),
             upload_calls: AtomicUsize::new(0),
             replace_calls: AtomicUsize::new(0),
-            backup_calls: AtomicUsize::new(0),
             create_calls: AtomicUsize::new(0),
             album_images_calls: AtomicUsize::new(0),
             held_calls: AtomicUsize::new(0),
@@ -152,13 +152,6 @@ impl FakeSmug {
         f: impl Fn(&str, &Path, &AtomicBool) -> Result<RemoteImage, SmugError> + Send + Sync + 'static,
     ) {
         *self.replace_fn.lock().unwrap() = Some(Arc::new(f));
-    }
-
-    fn on_backup(
-        &self,
-        f: impl Fn(&str, &Path, &AtomicBool) -> Result<Saved, SmugError> + Send + Sync + 'static,
-    ) {
-        *self.backup_fn.lock().unwrap() = Some(Arc::new(f));
     }
 
     fn on_held(
@@ -223,6 +216,23 @@ impl FakeSmug {
     }
 }
 
+const TOP: &str = "/api/v2/node/top";
+
+impl FakeSmug {
+    /// Puts something in a folder and answers its node.
+    fn add_child(&self, parent: &str, name: &str, what: ChildKind) -> String {
+        let node = format!("/api/v2/node/{}", name.replace(' ', ""));
+        let child = Child {
+            node: node.clone(),
+            name: name.into(),
+            what,
+        };
+        let mut folders = self.folders.lock().unwrap();
+        folders.entry(parent.into()).or_default().push(child);
+        node
+    }
+}
+
 impl SmugMug for FakeSmug {
     fn whoami(&self) -> Result<String, SmugError> {
         Ok("nicky".into())
@@ -237,9 +247,24 @@ impl SmugMug for FakeSmug {
         }
     }
 
-    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError> {
+    fn top_folder(&self, _: &AtomicBool) -> Result<String, SmugError> {
+        Ok(TOP.into())
+    }
+
+    fn children(&self, node: &str, _: &AtomicBool) -> Result<Vec<Child>, SmugError> {
+        let folders = self.folders.lock().unwrap();
+        Ok(folders.get(node).cloned().unwrap_or_default())
+    }
+
+    fn create_gallery(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<Album, SmugError> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
-        self.log.push(format!("smug.create_album:{name}"));
+        self.log
+            .push(format!("smug.create_gallery:{parent}:{name}"));
         let cb = self.create_album_fn.lock().unwrap().clone();
         if let Some(f) = cb {
             return f(name, stop);
@@ -251,7 +276,17 @@ impl SmugMug for FakeSmug {
             url: format!("https://nicky.smugmug.com/{name}"),
         };
         self.albums.lock().unwrap().push(album.clone());
+        let what = ChildKind::Gallery {
+            album: album.clone(),
+            privacy: Privacy::Unlisted,
+        };
+        self.add_child(parent, name, what);
         Ok(album)
+    }
+
+    fn create_folder(&self, parent: &str, name: &str, _: &AtomicBool) -> Result<String, SmugError> {
+        self.log.push(format!("smug.create_folder:{parent}:{name}"));
+        Ok(self.add_child(parent, name, ChildKind::Folder))
     }
 
     fn upload(
@@ -308,30 +343,9 @@ impl SmugMug for FakeSmug {
         &self,
         image: &str,
         folder: &Path,
-        stop: &AtomicBool,
+        _: &AtomicBool,
     ) -> Result<Saved, SmugError> {
-        self.backup_calls.fetch_add(1, Ordering::SeqCst);
-        self.log.push(format!(
-            "smug.save_original:{image}:{}",
-            folder.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        self.enter_image(image);
-        let cb = self.backup_fn.lock().unwrap().clone();
-        let result = match cb {
-            Some(f) => f(image, folder, stop),
-            None => {
-                std::fs::create_dir_all(folder).unwrap();
-                let safe = image.replace('/', "_");
-                let backup = folder.join(format!("{safe}.jpg"));
-                std::fs::write(&backup, b"original-on-smugmug").unwrap();
-                Ok(Saved {
-                    path: backup,
-                    md5: md5_bytes(b"original-on-smugmug"),
-                })
-            }
-        };
-        self.leave_image(image);
-        result
+        panic!("nothing saves {image} in {}", folder.display())
     }
 
     fn held(&self, image: &str, stop: &AtomicBool) -> Result<Held, SmugError> {
@@ -455,21 +469,18 @@ impl FakeLedger {
         )
     }
 
-    /// A pending replacement of a recorded image, whose backup is `backup`.
+    /// A pending replacement of a recorded image that held `before`.
     fn pending_replacement(
         &self,
         photo_uuid: &str,
         image: &str,
-        backup: &[u8],
+        before: &[u8],
         md5: &str,
     ) -> Sending {
-        let backup = Saved {
-            path: PathBuf::from("/tmp/originals/sunset.jpg"),
-            md5: md5_bytes(backup),
-        };
+        let before = md5_bytes(before);
         went(
             self.store
-                .begin_replacement(photo_uuid, image, None, &backup, "edit.jpg", md5),
+                .begin_replacement(photo_uuid, image, None, &before, "edit.jpg", md5),
         )
     }
 
@@ -528,7 +539,7 @@ impl Ledger for FakeLedger {
         photo_uuid: &str,
         image: &str,
         gallery: Option<&str>,
-        backup: &Saved,
+        before: &str,
         file_name: &str,
         file_md5: &str,
     ) -> Result<Claim, LedgerError> {
@@ -536,7 +547,7 @@ impl Ledger for FakeLedger {
         self.log.push(format!("ledger.begin_replacement:{image}"));
         failure(&self.begin_repl_err)?;
         self.store
-            .begin_replacement(photo_uuid, image, gallery, backup, file_name, file_md5)
+            .begin_replacement(photo_uuid, image, gallery, before, file_name, file_md5)
     }
 
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError> {
@@ -575,6 +586,67 @@ impl Ledger for FakeLedger {
 
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
         self.store.view(rawmakase)
+    }
+
+    fn seed(
+        &self,
+        catalog: &CatalogId,
+        links: &BTreeMap<i64, String>,
+        aside: &BTreeMap<i64, BTreeSet<i64>>,
+    ) -> Result<(), LedgerError> {
+        self.store.seed(catalog, links, aside)
+    }
+
+    fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError> {
+        self.store.observe(catalog, observed)
+    }
+
+    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError> {
+        self.store.ready(catalog)
+    }
+
+    fn link(
+        &self,
+        catalog: &CatalogId,
+        collection: i64,
+        album: &str,
+        path: &[String],
+    ) -> Result<(), LedgerError> {
+        self.store.link(catalog, collection, album, path)
+    }
+
+    fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
+        self.store.unmark(photo_uuid)
+    }
+
+    fn is_member(
+        &self,
+        rawmakase: &Path,
+        collection: i64,
+        photo_uuid: &str,
+    ) -> Result<bool, LedgerError> {
+        self.store.is_member(rawmakase, collection, photo_uuid)
+    }
+
+    fn owner(&self, member: &str) -> Result<String, LedgerError> {
+        self.store.owner(member)
+    }
+
+    fn begin_creation(
+        &self,
+        parent: &str,
+        name: &str,
+        folder: bool,
+    ) -> Result<CreationClaim, LedgerError> {
+        self.store.begin_creation(parent, name, folder)
+    }
+
+    fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
+        self.store.settle_creation(id, created)
+    }
+
+    fn unsettled_creations(&self) -> Result<Vec<Creation>, LedgerError> {
+        self.store.unsettled_creations()
     }
 
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError> {
@@ -930,7 +1002,7 @@ fn manifest_parses_and_matches_program() {
 
 #[test]
 fn point1_replace_order_md5_and_already_up_to_date() {
-    // 1. Happy path: exact order save_original -> begin_replacement (with real file MD5) -> replace -> finish_replacement.
+    // 1. Happy path: exact order held -> begin_replacement (with real file MD5) -> replace -> finish_replacement.
     let h = Harness::new();
     h.ledger.add_copy(PublishedCopy {
         photo_uuid: "uuid-1".into(),
@@ -943,7 +1015,7 @@ fn point1_replace_order_md5_and_already_up_to_date() {
     let ended = h.end(1, false).unwrap();
 
     assert_eq!(ended.files[0].result, Sent::Sent);
-    assert!(h.data_dir.path().join("originals").is_dir());
+    assert!(!h.data_dir.path().join("originals").exists());
     assert_eq!(
         *h.ledger.seen_md5s.lock().unwrap(),
         vec![md5_bytes(b"sunset.jpg")]
@@ -952,17 +1024,14 @@ fn point1_replace_order_md5_and_already_up_to_date() {
         h.log.snapshot(),
         vec![
             "smug.held:/api/v2/image/IMG1",
-            "smug.save_original:/api/v2/image/IMG1:originals",
             "ledger.begin_replacement:/api/v2/image/IMG1",
-            "smug.held:/api/v2/image/IMG1",
             "smug.replace:/api/v2/image/IMG1",
             "ledger.finish_replacement:2",
         ]
     );
     h.host.finish().unwrap();
 
-    // 2. When it only turns out to be the same file once saved: send nothing, report Sent ("already up to date").
-    // Also confirms delivery did NOT pre-create the originals folder (Point 9).
+    // 2. When SmugMug holds the same file: send nothing, report Sent ("already up to date").
     let h2 = Harness::new();
     h2.ledger.add_copy(PublishedCopy {
         photo_uuid: "uuid-same".into(),
@@ -971,17 +1040,10 @@ fn point1_replace_order_md5_and_already_up_to_date() {
         url: None,
     });
     let same_md5 = md5_bytes(b"same.jpg");
-    h2.smug.on_backup(move |_, folder, _| {
-        assert!(
-            !folder.exists(),
-            "delivery must not create originals dir itself; client creates it durably"
-        );
-        std::fs::create_dir_all(folder).unwrap();
-        let p = folder.join("backup.jpg");
-        std::fs::write(&p, b"same.jpg").unwrap();
-        Ok(Saved {
-            path: p,
+    h2.smug.on_held(move |_, _| {
+        Ok(Held {
             md5: same_md5.clone(),
+            processing: false,
         })
     });
     h2.begin(1, json!({"action": "Update published"})).unwrap();
@@ -995,13 +1057,7 @@ fn point1_replace_order_md5_and_already_up_to_date() {
         ended.files[0].message.as_deref(),
         Some("already up to date")
     );
-    assert_eq!(
-        h2.log.snapshot(),
-        vec![
-            "smug.held:/api/v2/image/SAME",
-            "smug.save_original:/api/v2/image/SAME:originals"
-        ]
-    );
+    assert_eq!(h2.log.snapshot(), vec!["smug.held:/api/v2/image/SAME"]);
     h2.host.finish().unwrap();
 }
 
@@ -1161,7 +1217,7 @@ fn point3_add_to_gallery_refuses_file_without_photo_uuid() {
 }
 
 // =========================================================================
-// Point 4: export.begin passes cx.cancel_flag() to albums() and create_album()
+// Point 4: export.begin passes cx.cancel_flag() to albums() and create_gallery()
 // and checks it between them; cancelled begin never creates a gallery
 // =========================================================================
 
@@ -1187,7 +1243,7 @@ fn point4_cancelled_export_begin_passes_cancel_flag_and_never_creates_gallery() 
             saw_stop_c.store(true, Ordering::SeqCst);
         }
         // Even if albums() returns Ok(vec![]) after stop is set, begin MUST check stop
-        // before calling create_album!
+        // before calling create_gallery!
         Ok(vec![])
     });
 
@@ -1218,7 +1274,7 @@ fn point4_cancelled_export_begin_passes_cancel_flag_and_never_creates_gallery() 
     );
     h.host.finish().unwrap();
 
-    // Also verify create_album() receives cx.cancel_flag().
+    // Also verify create_gallery() receives cx.cancel_flag().
     let h2 = Harness::new();
     let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
     let entered2_c = entered2.clone();
@@ -1749,32 +1805,7 @@ fn point8_redacts_api_secret_access_token_and_token_secret_everywhere() {
 // =========================================================================
 
 #[test]
-fn failed_backup_or_begin_replacement_prevents_replace() {
-    let h = Harness::new();
-    h.ledger.add_copy(PublishedCopy {
-        photo_uuid: "uuid-1".into(),
-        album: "/api/v2/album/A".into(),
-        image: "/api/v2/image/IMG1".into(),
-        url: None,
-    });
-    h.smug
-        .on_backup(|_, _, _| Err(SmugError::Refused("md5 mismatch".into())));
-
-    h.begin(1, json!({"action": "Update published"})).unwrap();
-    h.file(0, "a.jpg", Some("uuid-1")).unwrap();
-    let ended = h.end(1, false).unwrap();
-
-    assert_eq!(ended.files[0].result, Sent::Failed);
-    assert_eq!(h.smug.replace_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        h.log.snapshot(),
-        vec![
-            "smug.held:/api/v2/image/IMG1",
-            "smug.save_original:/api/v2/image/IMG1:originals"
-        ]
-    );
-    h.host.finish().unwrap();
-
+fn a_replacement_that_cant_be_written_down_isnt_sent() {
     let h2 = Harness::new();
     h2.ledger.add_copy(PublishedCopy {
         photo_uuid: "uuid-2".into(),
@@ -2161,6 +2192,7 @@ fn r2_point2_lists_the_gallery_once_and_refuses_bytes_already_there() {
             },
             md5: md5_bytes(b"already-there.jpg"),
             processing: false,
+            name: "already-there.jpg".into(),
         }])
     });
 
@@ -2294,51 +2326,6 @@ fn r2_point4_panel_lists_unconfirmed_sends_up_to_a_cap() {
 }
 
 #[test]
-fn r2_point5_replace_checks_held_before_sending() {
-    // Right before replace(), held() shows SmugMug changed since backup -> abandon claim, DO NOT replace!
-    let h = Harness::new();
-    h.ledger.add_copy(PublishedCopy {
-        photo_uuid: "u1".into(),
-        album: "/api/v2/album/A".into(),
-        image: "/api/v2/image/IMG1".into(),
-        url: None,
-    });
-    let looks = AtomicUsize::new(0);
-    h.smug.on_held(move |_, _| {
-        let first = looks.fetch_add(1, Ordering::SeqCst) == 0;
-        Ok(Held {
-            md5: md5_bytes(match first {
-                true => b"original-on-smugmug",
-                false => b"changed-externally-on-smugmug",
-            }),
-            processing: false,
-        })
-    });
-
-    h.begin(1, json!({"action": "Update published"})).unwrap();
-    h.file(0, "edit.jpg", Some("u1")).unwrap();
-    let ended = h.end(1, false).unwrap();
-
-    assert_eq!(
-        h.smug.held_calls.load(Ordering::SeqCst),
-        2,
-        "must check held() again right before replace"
-    );
-    assert_eq!(
-        h.smug.replace_calls.load(Ordering::SeqCst),
-        0,
-        "must NOT replace when held() MD5 differs from backed-up MD5"
-    );
-    assert_eq!(ended.files[0].result, Sent::Failed);
-    assert!(
-        h.ledger.unsettled_list().is_empty(),
-        "claim must be abandoned since nothing was sent"
-    );
-    assert_eq!(*h.ledger.abandoned_ids.lock().unwrap(), vec![2]);
-    h.host.finish().unwrap();
-}
-
-#[test]
 fn r2_point6_cross_uuid_unsettled_upload_blocks_new_upload_with_clear_message() {
     let h = Harness::new();
     h.smug.set_albums(vec![Album {
@@ -2391,7 +2378,6 @@ fn r2_point10_update_published_is_unconfirmed_when_photo_has_unsettled_upload_in
     let ended = h.end(1, false).unwrap();
 
     // IMGA isn't touched before the upload to Gallery B is settled.
-    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 0);
     assert_eq!(ended.files[0].result, Sent::Failed);
     let msg = ended.files[0]
         .message

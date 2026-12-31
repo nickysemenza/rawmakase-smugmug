@@ -5,19 +5,20 @@ use rusqlite::{Connection, params};
 use std::io::{BufRead, BufReader, Write};
 
 /// Answers as RAWmakase does, and writes what it is asked to in its catalog.
-struct FakeApp {
-    catalog: PathBuf,
+pub(super) struct FakeApp {
+    pub(super) catalog: PathBuf,
     db: Mutex<Connection>,
     changes: Mutex<Vec<String>>,
 }
 
 impl FakeApp {
-    fn new(dir: &Path) -> Self {
+    pub(super) fn new(dir: &Path) -> Self {
         let catalog = dir.join("Test.rawmakase");
         let db = Connection::open(&catalog).unwrap();
         db.execute_batch(
             "CREATE TABLE photos (id INTEGER PRIMARY KEY, filename TEXT, original_path TEXT,
-                 master_id INTEGER, edited_at TEXT);
+                 master_id INTEGER, copy_name TEXT NOT NULL DEFAULT '', edited_at TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE photo_uuids (photo INTEGER PRIMARY KEY, uuid TEXT);
              CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER, kind TEXT);
              CREATE TABLE collection_photos (collection INTEGER, photo INTEGER,
@@ -26,7 +27,7 @@ impl FakeApp {
         .unwrap();
         for id in 1..=4 {
             db.execute(
-                "INSERT INTO photos VALUES (?1, ?2, '', NULL, NULL)",
+                "INSERT INTO photos VALUES (?1, ?2, '', NULL, '', NULL)",
                 params![id, format!("{id}.NEF")],
             )
             .unwrap();
@@ -43,12 +44,12 @@ impl FakeApp {
         }
     }
 
-    fn sql(&self, sql: &str) {
+    pub(super) fn sql(&self, sql: &str) {
         self.db.lock().unwrap().execute_batch(sql).unwrap();
     }
 
     /// Every collection's place and photos.
-    fn tree(&self) -> BTreeMap<String, Vec<i64>> {
+    pub(super) fn tree(&self) -> BTreeMap<String, Vec<i64>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db
             .prepare(
@@ -75,7 +76,7 @@ impl FakeApp {
             .collect()
     }
 
-    fn take_changes(&self) -> Vec<String> {
+    pub(super) fn take_changes(&self) -> Vec<String> {
         std::mem::take(&mut self.changes.lock().unwrap())
     }
 }
@@ -161,10 +162,10 @@ impl App for FakeApp {
     }
 }
 
-const TRIP: &str = "/api/v2/album/Trip";
-const EDITED: &str = "SmugMug/Needs republishing";
+pub(super) const TRIP: &str = "/api/v2/album/Trip";
+pub(super) const EDITED: &str = "SmugMug/Needs republishing";
 
-fn upload(ledger: &FakeLedger, photo: &str, album: &str, image: &str) {
+pub(super) fn upload(ledger: &FakeLedger, photo: &str, album: &str, image: &str) {
     ledger.add_copy(PublishedCopy {
         photo_uuid: photo.into(),
         album: album.into(),
@@ -178,7 +179,7 @@ fn upload(ledger: &FakeLedger, photo: &str, album: &str, image: &str) {
 /// 2026-12-31 02:00:00 UTC.
 const AT: i64 = 1_798_682_400;
 
-fn setup() -> (tempfile::TempDir, FakeApp, Arc<FakeLedger>) {
+pub(super) fn setup() -> (tempfile::TempDir, FakeApp, Arc<FakeLedger>) {
     let dir = tempfile::tempdir().unwrap();
     let app = FakeApp::new(dir.path());
     let ledger = FakeLedger::new(Arc::default());
@@ -236,10 +237,14 @@ fn galleries_only_gain_photos_and_keep_what_the_person_added() {
         "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'), (51, 'Trip', 50, 'collection');
          INSERT INTO collection_photos VALUES (51, 1), (51, 4);",
     );
-    assert_eq!(refresh(&app, &*ledger).unwrap().added["Trip"], ["2.NEF"]);
+    let done = refresh(&app, &*ledger).unwrap();
+    assert_eq!(done.added["Trip"], ["2.NEF"]);
+    // Photo 4 was there before anything was synced.
+    assert_eq!((done.aside, done.publish.len()), (1, 0));
     let tree = app.tree();
     assert_eq!(tree["SmugMug/Trip"], [1, 2, 4]);
-    assert_eq!(tree.len(), 2);
+    assert_eq!(tree["SmugMug/Never published"], [4]);
+    assert_eq!(tree.len(), 4);
 }
 
 #[test]
@@ -288,7 +293,7 @@ fn a_taken_name_is_reported_and_nothing_goes_there() {
 }
 
 /// Answers on a control socket, as `app_dir` then says.
-fn serve(app: &Arc<FakeApp>, app_dir: &Path) {
+pub(super) fn serve(app: &Arc<FakeApp>, app_dir: &Path) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let write = |name: &str, value: Value| {
@@ -335,12 +340,9 @@ fn the_command_asks_the_app_over_its_control_socket() {
     assert!(why.contains("busy"), "{why}");
     wait_until_ready(&control, &AtomicBool::new(false)).unwrap();
     let done = refresh(&control, &*ledger).unwrap();
-    let expected = Refreshed {
-        added: BTreeMap::from([("Trip".into(), vec!["1.NEF".into(), "2.NEF".into()])]),
-        ..Default::default()
-    };
-    assert_eq!(done, expected);
-    assert_eq!(app.tree().len(), 2);
+    let added = vec!["1.NEF".into(), "2.NEF".into()];
+    assert_eq!(done.added, BTreeMap::from([("Trip".into(), added)]));
+    assert_eq!(app.tree().len(), 3);
 
     std::fs::remove_file(dir.path().join("control.json")).unwrap();
     let why = refresh(&control, &*ledger).unwrap_err();
@@ -352,7 +354,7 @@ fn a_big_change_goes_in_pieces_the_app_accepts() {
     let (_dir, app, ledger) = setup();
     app.sql(
         "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 2509)
-         INSERT INTO photos SELECT i, i || '.NEF', '', NULL, NULL FROM n;
+         INSERT INTO photos SELECT i, i || '.NEF', '', NULL, '', NULL FROM n;
          INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'),
              (51, 'Needs republishing', 50, 'collection');
          INSERT INTO collection_photos SELECT 51, id FROM photos WHERE id >= 10;",
@@ -542,8 +544,11 @@ fn the_panel_breaks_the_last_refresh_down_even_after_a_restart() {
     let done = Refreshed {
         edited: many.collect(),
         added: BTreeMap::from([("Best".into(), photos)]),
-        unplaced: 0,
         blocked: vec!["Taken".into()],
+        aside: 3,
+        publish: BTreeMap::from([("Lisbon".into(), vec!["L1.NEF".into()])]),
+        create: vec!["Lisbon".into()],
+        ..Default::default()
     };
     // As the run of this program before left it.
     done.save(h.data_dir.path());
@@ -551,14 +556,12 @@ fn the_panel_breaks_the_last_refresh_down_even_after_a_restart() {
     validate_controls(&panel).unwrap();
     let shown = serde_json::to_string(&panel).unwrap();
     for text in [
-        "60 photos need republishing · 12 photos added to galleries · 1 gallery skipped",
-        "Needs republishing (60)",
-        "P0.NEF",
-        "Travel › Rome",
+        r"1 photo\nLisbon (new, unlisted): L1.NEF",
+        r"60 photos\nP0.NEF: Travel › Rome\n",
         "and 10 more",
-        "Added to galleries (12)",
         "A9.NEF and 2 more",
-        "Skipped galleries (1)",
+        r"1 gallery skipped: something else has the name\nTaken",
+        "3 photos",
     ] {
         assert!(shown.contains(text), "{text}: {shown}");
     }

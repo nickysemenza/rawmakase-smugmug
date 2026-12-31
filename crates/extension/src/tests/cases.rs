@@ -89,6 +89,7 @@ fn found(key: &str, bytes: &[u8]) -> FoundImage {
         image: image(key),
         md5: md5_bytes(bytes),
         processing: false,
+        name: format!("{key}.jpg"),
     }
 }
 
@@ -155,12 +156,11 @@ fn b_a_restored_original_is_not_replaced_again() {
     assert_eq!(replaces(&h), 1);
 
     // The replacement had arrived, and the owner put the original back: SmugMug
-    // holds the backed-up MD5 again, as the fake's held() always says.
+    // holds the MD5 from before again, as the fake's held() always says.
     for options in [update(), add_to("Trip")] {
         assert_unconfirmed(&export(&h, options, "a.jpg", b"edit", "u1"));
     }
     assert_eq!(replaces(&h), 1);
-    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 1);
     assert_eq!(h.ledger.unsettled_list().len(), 1);
     h.host.finish().unwrap();
 }
@@ -448,11 +448,11 @@ fn an_update_reads_pending_sends_again_before_it_reports_success() {
     let h = harness();
     h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
     let ledger = h.ledger.clone();
-    h.smug.on_backup(move |_, folder, _| {
+    h.smug.on_held(move |_, _| {
         ledger.pending_upload("u1", "/api/v2/album/B", "b.jpg", "0123");
-        Ok(Saved {
-            path: folder.join("a.jpg"),
+        Ok(Held {
             md5: md5_bytes(b"same"),
+            processing: false,
         })
     });
     assert_unconfirmed(&export(&h, update(), "a.jpg", b"same", "u1"));
@@ -531,13 +531,12 @@ fn nothing_is_uploaded_beside_an_image_that_cannot_be_compared_yet() {
 }
 
 #[test]
-fn a_photo_that_is_up_to_date_is_not_downloaded() {
+fn a_photo_that_is_up_to_date_is_not_sent() {
     let h = harness();
     h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
     let result = export(&h, update(), "a.jpg", b"original-on-smugmug", "u1");
     assert_eq!(result.result, Sent::Sent);
     assert_eq!(message(&result), "already up to date");
-    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 0);
     assert_eq!(replaces(&h), 0);
     h.host.finish().unwrap();
 }
@@ -618,12 +617,12 @@ fn nothing_is_imported_while_a_photo_is_being_replaced() {
     let (entered_tx, entered) = mpsc::channel();
     let (release, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
-    h.smug.on_backup(move |_, folder, _| {
+    h.smug.on_held(move |_, _| {
         entered_tx.send(()).unwrap();
         wait.lock().unwrap().recv().unwrap();
-        Ok(Saved {
-            path: folder.join("a.jpg"),
+        Ok(Held {
             md5: md5_bytes(b"original-on-smugmug"),
+            processing: false,
         })
     });
     let press = |button: &str| {
@@ -668,17 +667,19 @@ fn listed_as_edited(h: &Harness, edited: &str) -> bool {
     let db = rusqlite::Connection::open(&catalog).unwrap();
     db.execute_batch(
         "CREATE TABLE photos (id INTEGER PRIMARY KEY, filename TEXT, original_path TEXT,
-             master_id INTEGER, edited_at TEXT);
+             master_id INTEGER, copy_name TEXT NOT NULL DEFAULT '', edited_at TEXT);
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE photo_uuids (photo INTEGER PRIMARY KEY, uuid TEXT);
-         CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
+         CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER, kind TEXT);
          CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);
          INSERT INTO photo_uuids VALUES (1, 'u1');",
     )
     .unwrap();
-    let photo = format!("INSERT INTO photos VALUES (1, 'a.NEF', '', NULL, {edited})");
+    let photo = format!("INSERT INTO photos VALUES (1, 'a.NEF', '', NULL, '', {edited})");
     db.execute_batch(&photo).unwrap();
     assert!(!h.ledger.copies_of("u1").unwrap().is_empty());
-    !h.ledger.view(&catalog).unwrap().edited.is_empty()
+    let view = h.ledger.view(&catalog).unwrap();
+    view.galleries.iter().any(|g| !g.edited.is_empty())
 }
 
 #[test]
