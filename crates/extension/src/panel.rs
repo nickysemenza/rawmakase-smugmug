@@ -2,7 +2,7 @@
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
 use crate::collections::{self, Refreshed, Unlinked};
-use crate::delivery::{claim_account, not_theirs, same_account};
+use crate::delivery::{not_theirs, same_account};
 use crate::galleries::{self, Found, Problem, say, show};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::plan;
@@ -11,7 +11,9 @@ use crate::{
     AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SignIn, SmugFactory,
     read_api_key,
 };
-use contract::{ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
+use contract::{
+    ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError, StaleRevision,
+};
 use rawmakase_extension::protocol::controls::{
     Choice as PageOption, Condition, Control, ControlKind,
 };
@@ -432,9 +434,9 @@ impl Inner {
         Ok((look, Record::read(&*ledger)))
     }
 
-    /// Fails if somebody else than the record's owner is signed in. If that
-    /// can't be told, the person's word is all there is, as when they are
-    /// signed out.
+    /// Fails if somebody else than the record's owner is signed in. Explicitly
+    /// signed out means the person's word is enough; signed in but the account
+    /// check failed means refuse and say to try again.
     fn no_other_account(
         &self,
         data_dir: &Path,
@@ -445,12 +447,27 @@ impl Inner {
         let Some(owner) = owner.map_err(|e| format!("Couldn't read the record: {e}"))? else {
             return Ok(());
         };
-        let Ok(api_key) = api_key else { return Ok(()) };
-        let member = (self.smugmug)(data_dir, api_key).and_then(|c| c.whoami(&self.quitting));
-        match member {
-            Ok(member) if member != owner => Err(not_theirs(&owner, &member).message),
-            _ => Ok(()),
+        let signed_in = self.sign_in.signed_in(data_dir).map_err(|e| {
+            format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
+        })?;
+        if signed_in.is_none() {
+            return Ok(());
         }
+        let api_key = api_key.as_ref().map_err(|e| {
+            format!(
+                "Couldn't check which SmugMug account is signed in ({}). Try again.",
+                e.message
+            )
+        })?;
+        let member = (self.smugmug)(data_dir, api_key)
+            .and_then(|c| c.whoami(&self.quitting))
+            .map_err(|e| {
+                format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
+            })?;
+        if member != owner {
+            return Err(not_theirs(&owner, &member).message);
+        }
+        Ok(())
     }
 
     fn look(
@@ -668,7 +685,9 @@ impl Inner {
                 return Err("SmugMug has no such gallery any more. Refresh again.".into());
             }
             Err(Problem::Smug(e)) => return Err(e.to_string()),
-            Err(Problem::Person(why) | Problem::Unconfirmed(why)) => return Err(why),
+            Err(Problem::Person(why) | Problem::Gated(why) | Problem::Unconfirmed(why)) => {
+                return Err(why);
+            }
         };
         if album.uri != seen.album || privacy != seen.privacy {
             return Ok(Some(Unlinked {
@@ -678,19 +697,34 @@ impl Inner {
                 ..seen.clone()
             }));
         }
-        if (self.app)(data_dir).catalog()? != seen.catalog {
-            return Err(CHANGED.into());
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            if (self.app)(data_dir).catalog()? != seen.catalog {
+                return Err(CHANGED.into());
+            }
+            let view = ledger.view(&seen.catalog).map_err(|e| e.to_string())?;
+            let work = plan::work(&view);
+            if !view.remembered.known || work.places.get(&seen.collection) != Some(&seen.path) {
+                return Err(CHANGED.into());
+            }
+            match ledger.link(
+                &view.id,
+                view.remembered.revision,
+                seen.collection,
+                &album.uri,
+                &seen.path,
+                None,
+                Some(&member),
+            ) {
+                Ok(_) => return Ok(None),
+                Err(e)
+                    if e.is::<StaleRevision>() && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        let view = ledger.view(&seen.catalog).map_err(|e| e.to_string())?;
-        let work = plan::work(&view);
-        if !view.remembered.known || work.places.get(&seen.collection) != Some(&seen.path) {
-            return Err(CHANGED.into());
-        }
-        claim_account(&*ledger, &member).map_err(|e| e.message)?;
-        ledger
-            .link(&view.id, seen.collection, &album.uri, &seen.path, None)
-            .map_err(|e| e.to_string())?;
-        Ok(None)
+        Err(CHANGED.into())
     }
 
     /// Settles a creation as the person said.

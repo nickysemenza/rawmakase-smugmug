@@ -3,6 +3,7 @@ mod collections;
 mod decisions;
 mod guards;
 mod rechecks;
+mod redesign;
 mod sync;
 
 use crate::collections::Control as AppControl;
@@ -63,6 +64,8 @@ impl CallLog {
 
 type AlbumsFn = Arc<dyn Fn(&AtomicBool) -> Result<Vec<Album>, SmugError> + Send + Sync>;
 type CreateAlbumFn = Arc<dyn Fn(&str, &AtomicBool) -> Result<Album, SmugError> + Send + Sync>;
+type CreateFolderFn =
+    Arc<dyn Fn(&str, &str, &AtomicBool) -> Result<String, SmugError> + Send + Sync>;
 type UploadFn =
     Arc<dyn Fn(&str, &Path, &AtomicBool) -> Result<RemoteImage, SmugError> + Send + Sync>;
 type ReplaceFn =
@@ -81,6 +84,7 @@ struct FakeSmug {
     next_id: AtomicUsize,
     albums_fn: Mutex<Option<AlbumsFn>>,
     create_album_fn: Mutex<Option<CreateAlbumFn>>,
+    create_folder_fn: Mutex<Option<CreateFolderFn>>,
     upload_fn: Mutex<Option<UploadFn>>,
     replace_fn: Mutex<Option<ReplaceFn>>,
     /// What each folder holds, by its node. `/api/v2/node/top` is the top one.
@@ -108,6 +112,7 @@ impl FakeSmug {
             next_id: AtomicUsize::new(1),
             albums_fn: Mutex::new(None),
             create_album_fn: Mutex::new(None),
+            create_folder_fn: Mutex::new(None),
             upload_fn: Mutex::new(None),
             replace_fn: Mutex::new(None),
             folders: Mutex::default(),
@@ -143,6 +148,13 @@ impl FakeSmug {
         f: impl Fn(&str, &AtomicBool) -> Result<Album, SmugError> + Send + Sync + 'static,
     ) {
         *self.create_album_fn.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn on_create_folder(
+        &self,
+        f: impl Fn(&str, &str, &AtomicBool) -> Result<String, SmugError> + Send + Sync + 'static,
+    ) {
+        *self.create_folder_fn.lock().unwrap() = Some(Arc::new(f));
     }
 
     fn on_upload(
@@ -293,8 +305,17 @@ impl SmugMug for FakeSmug {
         Ok(album)
     }
 
-    fn create_folder(&self, parent: &str, name: &str, _: &AtomicBool) -> Result<String, SmugError> {
+    fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<String, SmugError> {
         self.log.push(format!("smug.create_folder:{parent}:{name}"));
+        let cb = self.create_folder_fn.lock().unwrap().clone();
+        if let Some(f) = cb {
+            return f(parent, name, stop);
+        }
         Ok(self.add_child(parent, name, ChildKind::Folder))
     }
 
@@ -461,6 +482,7 @@ impl FakeLedger {
     }
 
     fn add_copy(&self, copy: PublishedCopy) {
+        let had_owner = self.store.owner().unwrap().is_some();
         let seed = md5_bytes(copy.image.as_bytes());
         let sending = self.pending_upload(&copy.photo_uuid, &copy.album, "seed.jpg", &seed);
         let image = RemoteImage {
@@ -468,13 +490,22 @@ impl FakeLedger {
             url: copy.url,
         };
         self.store.finish_upload(sending.id, &image).unwrap();
+        if !had_owner {
+            let db = rusqlite::Connection::open(self._dir.path().join("published.sqlite")).unwrap();
+            db.execute("DELETE FROM owner", []).unwrap();
+        }
     }
 
     fn pending_upload(&self, photo_uuid: &str, album: &str, name: &str, md5: &str) -> Sending {
         let mark = self.store.mark().unwrap();
+        let owner = self
+            .store
+            .owner()
+            .unwrap()
+            .unwrap_or_else(|| "nicky".into());
         went(
             self.store
-                .begin_upload(photo_uuid, &album_at(album), name, md5, mark),
+                .begin_upload(photo_uuid, &album_at(album), name, md5, mark, &owner),
         )
     }
 
@@ -487,9 +518,14 @@ impl FakeLedger {
         md5: &str,
     ) -> Sending {
         let before = md5_bytes(before);
+        let owner = self
+            .store
+            .owner()
+            .unwrap()
+            .unwrap_or_else(|| "nicky".into());
         went(
             self.store
-                .begin_replacement(photo_uuid, image, None, &before, "edit.jpg", md5),
+                .begin_replacement(photo_uuid, image, None, &before, "edit.jpg", md5, &owner),
         )
     }
 
@@ -533,6 +569,7 @@ impl Ledger for FakeLedger {
         file_name: &str,
         file_md5: &str,
         listed: i64,
+        owner: &str,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
         self.log.push(format!("ledger.begin_upload:{}", album.uri));
@@ -540,7 +577,7 @@ impl Ledger for FakeLedger {
             return Ok(Claim::Changed);
         }
         self.store
-            .begin_upload(photo_uuid, album, file_name, file_md5, listed)
+            .begin_upload(photo_uuid, album, file_name, file_md5, listed, owner)
     }
 
     fn begin_replacement(
@@ -551,12 +588,14 @@ impl Ledger for FakeLedger {
         before: &str,
         file_name: &str,
         file_md5: &str,
+        owner: &str,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
         self.log.push(format!("ledger.begin_replacement:{image}"));
         failure(&self.begin_repl_err)?;
-        self.store
-            .begin_replacement(photo_uuid, image, gallery, before, file_name, file_md5)
+        self.store.begin_replacement(
+            photo_uuid, image, gallery, before, file_name, file_md5, owner,
+        )
     }
 
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError> {
@@ -600,43 +639,75 @@ impl Ledger for FakeLedger {
     fn seed(
         &self,
         catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
         aside: &BTreeMap<i64, BTreeSet<i64>>,
         lists: &BTreeMap<String, i64>,
-    ) -> Result<(), LedgerError> {
-        self.store.seed(catalog, links, aside, lists)
+        list_known: &BTreeMap<i64, BTreeSet<i64>>,
+    ) -> Result<i64, LedgerError> {
+        self.store.seed(
+            catalog,
+            revision,
+            fingerprint,
+            links,
+            aside,
+            lists,
+            list_known,
+        )
     }
 
-    fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError> {
-        self.store.observe(catalog, observed)
+    fn observe(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        observed: &Observed,
+    ) -> Result<i64, LedgerError> {
+        self.store.observe(catalog, revision, fingerprint, observed)
     }
 
-    fn own(&self, catalog: &CatalogId, name: &str, collection: i64) -> Result<(), LedgerError> {
-        self.store.own(catalog, name, collection)
+    fn own(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        name: &str,
+        collection: i64,
+    ) -> Result<i64, LedgerError> {
+        self.store.own(catalog, revision, name, collection)
     }
 
-    fn ready(&self, catalog: &CatalogId, finished: Option<&Placed>) -> Result<(), LedgerError> {
-        self.store.ready(catalog, finished)
+    fn ready(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        finished: Option<&Placed>,
+    ) -> Result<i64, LedgerError> {
+        self.store.ready(catalog, revision, finished)
     }
 
     fn placing(
         &self,
         catalog: &CatalogId,
+        revision: i64,
         list: i64,
         photos: &BTreeSet<i64>,
-    ) -> Result<(), LedgerError> {
-        self.store.placing(catalog, list, photos)
+    ) -> Result<i64, LedgerError> {
+        self.store.placing(catalog, revision, list, photos)
     }
 
     fn link(
         &self,
         catalog: &CatalogId,
+        revision: i64,
         collection: i64,
         album: &str,
         path: &[String],
         creation: Option<i64>,
-    ) -> Result<(), LedgerError> {
-        self.store.link(catalog, collection, album, path, creation)
+        owner: Option<&str>,
+    ) -> Result<i64, LedgerError> {
+        self.store
+            .link(catalog, revision, collection, album, path, creation, owner)
     }
 
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
@@ -657,8 +728,10 @@ impl Ledger for FakeLedger {
         name: &str,
         folder: bool,
         shown: &str,
+        owner: &str,
     ) -> Result<CreationClaim, LedgerError> {
-        self.store.begin_creation(parent, name, folder, shown)
+        self.store
+            .begin_creation(parent, name, folder, shown, owner)
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {

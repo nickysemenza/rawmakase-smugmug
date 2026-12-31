@@ -1,8 +1,55 @@
 //! What the plugin's parts agree on: SmugMug as the delivery sees it, and the
 //! record of which photo is published where.
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// A page's address without its query or fragment, which it doesn't need.
+pub fn safe_url(url: &str) -> Option<&str> {
+    let page = url.split(['?', '#']).next().unwrap_or_default();
+    (!page.is_empty()).then_some(page)
+}
+
+/// The remembered state moved since it was read; reread and try again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleRevision;
+
+impl fmt::Display for StaleRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the record changed while reading it; try again")
+    }
+}
+impl std::error::Error for StaleRevision {}
+
+/// The catalog changed between reading it and committing to the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleCatalog;
+
+impl fmt::Display for StaleCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The open catalog isn't the one that was read, or it just changed. Try again.")
+    }
+}
+impl std::error::Error for StaleCatalog {}
+
+/// The record belongs to another SmugMug member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongOwner {
+    pub owner: String,
+    pub member: String,
+}
+
+impl fmt::Display for WrongOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "these galleries belong to {}, but {} is signed in",
+            self.owner, self.member
+        )
+    }
+}
+impl std::error::Error for WrongOwner {}
 
 /// The API key and secret SmugMug issued for this plugin.
 #[derive(Clone, PartialEq, Eq)]
@@ -316,9 +363,12 @@ pub struct Remembered {
     pub known: bool,
     /// The last refresh finished, so a sync may send.
     pub ready: bool,
-    /// The record comes from a build that kept Needs republishing without
-    /// remembering which collection it is, and no refresh has finished since.
+    /// The record was version 4 when it was opened (kept Needs republishing
+    /// without remembering which collection it is), and no refresh has finished
+    /// since.
     pub legacy: bool,
+    /// Monotonic revision bumped by every change to remembered state.
+    pub revision: i64,
     /// The plugin's own lists, by the names it gave them. Also there if the
     /// catalog's counts went back, when nothing else is.
     pub lists: BTreeMap<String, i64>,
@@ -326,16 +376,15 @@ pub struct Remembered {
     pub links: BTreeMap<i64, String>,
     /// Photos left out of syncs, by the collection they are in.
     pub aside: BTreeMap<i64, BTreeSet<i64>>,
-    /// Photos an earlier refresh found in a collection when it began, and what
-    /// it put in the plugin's own lists: only others there are the person's.
-    pub seen: BTreeMap<i64, BTreeSet<i64>>,
-    /// Photos the last refresh listed as edited.
-    pub listed: BTreeSet<i64>,
+    /// What the plugin knows to be in each of its own lists (what it put there,
+    /// plus what it has already taken in as the person's). An addition is news
+    /// exactly when it isn't here.
+    pub list_known: BTreeMap<i64, BTreeSet<i64>>,
     /// Photos the person wants published again, edited or not.
     pub marked: BTreeSet<i64>,
 }
 
-/// What a refresh found when it began, recorded together. Photos and
+/// What a refresh or sync found when it began, recorded together. Photos and
 /// collections are the catalog's ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
@@ -347,20 +396,19 @@ pub struct Observed {
     pub aside: BTreeMap<i64, BTreeSet<i64>>,
     /// Photos no longer set aside.
     pub released: BTreeMap<i64, BTreeSet<i64>>,
+    /// Photos newly marked for republishing.
     pub marked: BTreeSet<i64>,
-    /// Takes the place of all that was seen before.
-    pub seen: BTreeMap<i64, BTreeSet<i64>>,
-    /// Takes the place of what was listed before.
-    pub listed: BTreeSet<i64>,
+    /// Photos whose manual mark was taken back.
+    pub unmarked: BTreeSet<i64>,
+    /// Takes the place of what was known to be in the plugin's own lists.
+    pub list_known: BTreeMap<i64, BTreeSet<i64>>,
 }
 
 /// What a finished refresh left in the plugin's own lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placed {
-    /// By the list's collection. Takes the place of what was seen there.
+    /// By the list's collection. Takes the place of what was known there.
     pub lists: BTreeMap<i64, BTreeSet<i64>>,
-    /// Takes the place of what was listed before.
-    pub listed: BTreeSet<i64>,
 }
 
 /// A folder or gallery to create, written down before the request goes out.
@@ -404,6 +452,9 @@ pub struct CatalogView {
     /// The UUID of each photo that is in a collection or published.
     pub uuids: BTreeMap<i64, String>,
     pub id: CatalogId,
+    /// Digest of `id`, `collections`, and `members`, checked before committing
+    /// a seed or observation.
+    pub fingerprint: String,
     pub remembered: Remembered,
 }
 
@@ -419,10 +470,12 @@ pub trait Ledger: Send + Sync {
     /// How far the record is. Read it before listing an album, and hand it to
     /// `begin_upload` with what the listing showed.
     fn mark(&self) -> Result<i64, LedgerError>;
-    /// Claims a new image for the photo in this album, in one transaction.
-    /// `Unsettled` if any send for the photo, or of these bytes to this album,
-    /// is unsettled; `AlreadyThere` if these bytes were sent there since `listed`
-    /// or within the last hour, as SmugMug's listing can be behind.
+    /// Claims a new image for the photo in this album, in one transaction, and
+    /// claims the record for `owner` if it has none. Fails with `WrongOwner` if
+    /// another member owns it; `Unsettled` if any send for the photo, or of
+    /// these bytes to this album, is unsettled; `AlreadyThere` if these bytes
+    /// were sent there since `listed` or within the last hour, as SmugMug's
+    /// listing can be behind.
     fn begin_upload(
         &self,
         photo_uuid: &str,
@@ -430,11 +483,14 @@ pub trait Ledger: Send + Sync {
         file_name: &str,
         file_md5: &str,
         listed: i64,
+        owner: &str,
     ) -> Result<Claim, LedgerError>;
-    /// Claims the replacement of an image that must still be this photo's.
-    /// `Unsettled` if any send for the photo or the image, or of these bytes to
-    /// the image's album, is unsettled; `AlreadyThere` if they went there as
-    /// another image within the last hour.
+    /// Claims the replacement of an image that must still be this photo's, and
+    /// claims the record for `owner` if it has none. Fails with `WrongOwner` if
+    /// another member owns it; `Unsettled` if any send for the photo or the
+    /// image, or of these bytes to the image's album, is unsettled;
+    /// `AlreadyThere` if they went there for another photo within the last hour.
+    #[allow(clippy::too_many_arguments)]
     fn begin_replacement(
         &self,
         photo_uuid: &str,
@@ -443,6 +499,7 @@ pub trait Ledger: Send + Sync {
         before: &str,
         file_name: &str,
         file_md5: &str,
+        owner: &str,
     ) -> Result<Claim, LedgerError>;
     /// SmugMug took the upload, by its reply or by the person's word: settles
     /// it and records the copy together. An image already recorded for another
@@ -460,43 +517,77 @@ pub trait Ledger: Send + Sync {
     fn note_exported(&self, photo_uuid: &str, image: &str, at: i64) -> Result<(), LedgerError>;
     /// Reads a RAWmakase catalog file, which may be open in the app. What was
     /// remembered is left out if the file is another one or its counts went
-    /// back.
+    /// back, except its `revision` and `legacy`.
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
     /// Starts remembering a catalog, in place of whatever was remembered:
-    /// `links`, the photos to set aside by collection, and the plugin's lists.
+    /// `links`, the photos to set aside by collection, the plugin's lists, and
+    /// what is already known to be in those kept lists. Refused with
+    /// `StaleRevision` if the remembered revision moved, or `StaleCatalog` if
+    /// `fingerprint` is given and the catalog changed before commit. Returns
+    /// the new revision.
+    #[allow(clippy::too_many_arguments)]
     fn seed(
         &self,
         catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
         aside: &BTreeMap<i64, BTreeSet<i64>>,
         lists: &BTreeMap<String, i64>,
-    ) -> Result<(), LedgerError>;
-    /// The rest are errors unless `catalog` is the one that was seeded and its
-    /// counts haven't gone back. They record its new counts.
-    fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError>;
+        list_known: &BTreeMap<i64, BTreeSet<i64>>,
+    ) -> Result<i64, LedgerError>;
+    /// The rest are errors unless `catalog` is the one that was seeded, its
+    /// counts haven't gone back, and its remembered revision matches
+    /// `revision`. They record its new counts and return the new revision.
+    fn observe(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        observed: &Observed,
+    ) -> Result<i64, LedgerError>;
     /// `None` before a refresh of `catalog` changes any collection, and what it
-    /// left in the plugin's lists once all are changed.
-    fn ready(&self, catalog: &CatalogId, finished: Option<&Placed>) -> Result<(), LedgerError>;
+    /// left in the plugin's lists once all are changed. Returns the new
+    /// revision.
+    fn ready(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        finished: Option<&Placed>,
+    ) -> Result<i64, LedgerError>;
     /// These photos are about to be put in the plugin's own list, so finding
-    /// them there won't mean that the person did.
+    /// them there won't mean that the person did. Returns the new revision.
     fn placing(
         &self,
         catalog: &CatalogId,
+        revision: i64,
         list: i64,
         photos: &BTreeSet<i64>,
-    ) -> Result<(), LedgerError>;
+    ) -> Result<i64, LedgerError>;
     /// Remembers the plugin's own list `name`, whatever it is called later.
-    fn own(&self, catalog: &CatalogId, name: &str, collection: i64) -> Result<(), LedgerError>;
+    /// Returns the new revision.
+    fn own(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        name: &str,
+        collection: i64,
+    ) -> Result<i64, LedgerError>;
     /// Links a collection to a gallery and records the gallery's path. With
-    /// `creation`, that is settled together with it.
+    /// `creation`, that is settled together with it. With `owner`, checks and
+    /// claims the record for that member in the same transaction. Returns the
+    /// new revision.
+    #[allow(clippy::too_many_arguments)]
     fn link(
         &self,
         catalog: &CatalogId,
+        revision: i64,
         collection: i64,
         album: &str,
         path: &[String],
         creation: Option<i64>,
-    ) -> Result<(), LedgerError>;
+        owner: Option<&str>,
+    ) -> Result<i64, LedgerError>;
     /// The photo went out again to all its galleries.
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError>;
     /// The SmugMug member whose galleries these are, once anything was sent,
@@ -504,14 +595,16 @@ pub trait Ledger: Send + Sync {
     fn owner(&self) -> Result<Option<String>, LedgerError>;
     /// Makes `member` the owner if there is none, and answers who is.
     fn claim_owner(&self, member: &str) -> Result<String, LedgerError>;
-    /// Claims a creation. `Unsettled` if one of the same kind, name and parent
-    /// is, whichever export or run it came from.
+    /// Claims a creation and claims the record for `owner` if it has none.
+    /// Fails with `WrongOwner` if another member owns it; `Unsettled` if one of
+    /// the same kind, name and parent is, whichever export or run it came from.
     fn begin_creation(
         &self,
         parent: &str,
         name: &str,
         folder: bool,
         shown: &str,
+        owner: &str,
     ) -> Result<CreationClaim, LedgerError>;
     /// It was created, or never was and may be tried again. By SmugMug's direct
     /// reply or the person's word.

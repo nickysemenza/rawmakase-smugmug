@@ -48,8 +48,8 @@ impl Redactor {
     /// A page's address without its query, which it doesn't need. `None` if
     /// there is a secret in the rest.
     pub(crate) fn url(&self, url: &str) -> Option<String> {
-        let page = url.split(['?', '#']).next().unwrap_or_default();
-        (!page.is_empty() && self.text(page) == page).then(|| page.to_string())
+        let page = contract::safe_url(url)?;
+        (self.text(page) == page).then(|| page.to_string())
     }
 
     pub(crate) fn text(&self, text: &str) -> String {

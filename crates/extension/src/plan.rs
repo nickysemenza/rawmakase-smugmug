@@ -163,16 +163,24 @@ pub(crate) fn forget(view: &mut CatalogView) {
     view.remembered = Remembered {
         lists,
         legacy: view.remembered.legacy,
+        revision: view.remembered.revision,
         ..Default::default()
     };
 }
 
 /// What to remember of a catalog seen for the first time: which collections
-/// stand for the galleries of the same name, and every photo in them that isn't
-/// published. Those have been there without being published, so a first sync
-/// must not send them. A name alone doesn't link a collection: it has to have a
-/// photo that is in the gallery, or come from a build that went by the names.
-pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, BTreeMap<i64, Photos>) {
+/// stand for the galleries of the same name, every photo in them that isn't
+/// published, and the present membership of any kept own lists (never as news).
+/// Those have been there without being published, so a first sync must not send
+/// them. A name alone doesn't link a collection: it has to have a photo that is
+/// in the gallery, or come from a build that went by the names.
+pub(crate) fn seed(
+    view: &CatalogView,
+) -> (
+    BTreeMap<i64, String>,
+    BTreeMap<i64, Photos>,
+    BTreeMap<i64, Photos>,
+) {
     let ambiguous = ambiguous(view);
     let (mut links, mut aside) = (BTreeMap::new(), BTreeMap::new());
     for (collection, path) in places(view) {
@@ -191,7 +199,13 @@ pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, BTreeMap<i64, 
         }
         links.extend(album.map(|album| (collection, album)));
     }
-    (links, aside)
+    let mut list_known = BTreeMap::new();
+    for &list in view.remembered.lists.values() {
+        if let Some(photos) = view.members.get(&list).filter(|m| !m.is_empty()) {
+            list_known.insert(list, photos.clone());
+        }
+    }
+    (links, aside, list_known)
 }
 
 /// Whether this is another catalog than the remembered one, although its path
@@ -215,102 +229,98 @@ pub(crate) fn is_other(view: &CatalogView) -> bool {
     })
 }
 
-/// The catalog with what the person changed since the last refresh, as the next
-/// one will record it.
-pub(crate) fn current(mut view: CatalogView) -> CatalogView {
-    let (now, unmarked) = observe(&view);
-    let known = &mut view.remembered;
+/// Applies `now` to the remembered state in memory, matching `Ledger::observe`.
+pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     known.links.retain(|id, _| !now.gone.contains(id));
     known.aside.retain(|id, _| !now.gone.contains(id));
-    for (id, photos) in now.aside {
-        known.aside.entry(id).or_default().extend(photos);
-    }
+    known.lists.retain(|_, id| !now.gone.contains(id));
     for (id, photos) in &now.released {
         if let Some(aside) = known.aside.get_mut(id) {
             aside.retain(|p| !photos.contains(p));
         }
     }
+    known.aside.retain(|_, photos| !photos.is_empty());
+    for (id, photos) in now.aside {
+        known.aside.entry(id).or_default().extend(photos);
+    }
+    known.links.extend(now.links);
     known.marked.extend(now.marked);
-    known.marked.retain(|p| !unmarked.contains(p));
+    known.marked.retain(|p| !now.unmarked.contains(p));
+    known.list_known = now.list_known;
+}
+
+/// The catalog with what the person changed since the last refresh, as the next
+/// one will record it.
+pub(crate) fn current(mut view: CatalogView) -> CatalogView {
+    let now = observe(&view);
+    apply_observed(&mut view.remembered, now);
     view
 }
 
-/// What the person changed since the last refresh, and the photos whose mark
-/// they took back.
-pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
+/// What the person changed since the last refresh.
+pub(crate) fn observe(view: &CatalogView) -> Observed {
     let known = &view.remembered;
     let none = Photos::new();
     let members = |id: Option<i64>| id.and_then(|id| view.members.get(&id)).unwrap_or(&none);
-    let seen = |id: Option<i64>| id.and_then(|id| known.seen.get(&id)).unwrap_or(&none);
+    let known_in = |id: Option<i64>| id.and_then(|id| known.list_known.get(&id)).unwrap_or(&none);
     let mut now = Observed::default();
 
-    let remembered = known.links.keys().chain(known.aside.keys());
-    for id in remembered.chain(known.seen.keys()) {
+    let remembered = known
+        .links
+        .keys()
+        .chain(known.aside.keys())
+        .chain(known.list_known.keys())
+        .chain(known.lists.values());
+    for id in remembered {
         if !view.collections.contains_key(id) {
             now.gone.insert(*id);
         }
     }
 
-    let is_aside = |p: &i64| known.aside.values().any(|a| a.contains(p));
-    // The person says so by putting a photo in a list, never by taking it out:
-    // Undo takes out what a refresh put in, and that would look the same. What
-    // the last refresh found there or put there is no news either.
-    let (new, never) = (own_list(view, NEW), own_list(view, NEVER));
-    let wanted: Photos = members(new)
-        .iter()
-        .filter(|p| is_aside(p) && !seen(new).contains(p))
-        .copied()
-        .collect();
-    let unwanted: Photos = members(never)
-        .iter()
-        .filter(|p| !is_aside(p))
-        .copied()
-        .collect();
+    // An addition to an own list is news exactly when it isn't in that list's
+    // known membership. If a photo is newly in both lists, Never published wins.
+    let (new, never, edited) = (
+        own_list(view, NEW),
+        own_list(view, NEVER),
+        own_list(view, EDITED),
+    );
+    let fresh_never = members(never) - known_in(never);
+    let fresh_new = members(new) - known_in(new);
+    let released = &fresh_new - &fresh_never;
+
     for (&collection, aside) in &known.aside {
-        let released = aside & &wanted;
-        if !released.is_empty() && !now.gone.contains(&collection) {
-            now.released.insert(collection, released);
+        let drop_aside = aside & &released;
+        if !drop_aside.is_empty() && !now.gone.contains(&collection) {
+            now.released.insert(collection, drop_aside);
         }
     }
     let places = places(view);
     for &collection in places.keys() {
         let photos = unpublished(view, collection, known.links.get(&collection));
-        let aside = &photos & &unwanted;
+        let aside = &photos & &fresh_never;
         if !aside.is_empty() {
             now.aside.insert(collection, aside);
         }
     }
 
-    let edited: Photos = view
-        .galleries
-        .iter()
-        .flat_map(|g| g.edited.keys().copied())
-        .collect();
     let published: Photos = view
         .galleries
         .iter()
         .flat_map(|g| g.images.keys().copied())
         .collect();
-    let list = own_list(view, EDITED);
-    for photo in members(list) {
-        let by_hand = !known.listed.contains(photo) && !edited.contains(photo);
-        if by_hand && published.contains(photo) {
-            now.marked.insert(*photo);
+    let fresh_edited = members(edited) - known_in(edited);
+    for photo in fresh_edited {
+        if published.contains(&photo) {
+            now.marked.insert(photo);
         }
     }
-    let taken_back = seen(list) - members(list);
-    let unmarked = &taken_back & &known.marked;
+    let taken_back = known_in(edited) - members(edited);
+    now.unmarked = &taken_back & &known.marked;
 
-    // One that no longer has to be sent stays known until it is off the list, or
-    // it would pass for one added by hand.
-    let listed = &(&known.listed | &known.marked) | &now.marked;
-    now.listed = &edited | &(&listed & members(list));
-
-    let own = OWN.map(|name| own_list(view, name));
-    for id in places.into_keys().chain(own.into_iter().flatten()) {
+    for id in [edited, new, never].into_iter().flatten() {
         if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
-            now.seen.insert(id, photos.clone());
+            now.list_known.insert(id, photos.clone());
         }
     }
-    (now, unmarked)
+    now
 }

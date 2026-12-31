@@ -151,7 +151,7 @@ fn a_stored_link_shows_no_secret() {
     album.url = "https://example.org/Trip?token=old-fake-secret".into();
     h.ledger
         .store
-        .begin_upload("u1", &album, "1.jpg", "bytes", 0)
+        .begin_upload("u1", &album, "1.jpg", "bytes", 0, "nicky")
         .unwrap();
     let panel = h.host.open_panel(PANEL_ID).unwrap();
     let mut texts = vec![];
@@ -296,7 +296,9 @@ fn an_export_that_read_too_early_leaves_the_history_alone() {
 fn a_decision_waits_until_the_account_can_be_told() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
-    h.ledger.begin_creation(TOP, "Trip", false, "Trip").unwrap();
+    h.ledger
+        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
     h.smug.offline.store(true, Ordering::SeqCst);
@@ -310,7 +312,9 @@ fn a_decision_waits_until_the_account_can_be_told() {
 fn somebody_elses_creation_isnt_settled() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
-    h.ledger.begin_creation(TOP, "Trip", false, "Trip").unwrap();
+    h.ledger
+        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
     h.host
@@ -517,6 +521,7 @@ fn a_mark_by_hand_counts_for_a_photo_that_is_behind_too() {
         "1.jpg",
         "k9",
         h.ledger.store.mark().unwrap(),
+        "nicky",
     ))
     .id;
     h.ledger

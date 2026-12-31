@@ -158,9 +158,16 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
              SELECT ?1 FROM marked WHERE photo_uuid = ?2",
         )?;
         let mut mark_delete = tx.prepare("DELETE FROM marked WHERE photo_uuid = ?1")?;
+        let mut moved_marks = false;
         for (old_uuid, new_uuid) in moved_uuids {
             mark_insert.execute(params![new_uuid, old_uuid])?;
-            mark_delete.execute([old_uuid])?;
+            moved_marks |= mark_delete.execute([old_uuid])? > 0;
+        }
+        if moved_marks {
+            tx.execute(
+                "UPDATE remembered_catalog SET revision = revision + 1 WHERE id = 1",
+                [],
+            )?;
         }
     }
 
@@ -282,7 +289,7 @@ fn compute_plan(
 
         let url = group
             .iter()
-            .find_map(|r| r.url.as_deref().filter(|u| !u.is_empty()))
+            .find_map(|r| r.url.as_deref().and_then(contract::safe_url))
             .map(str::to_owned);
         let row = &group[0];
 

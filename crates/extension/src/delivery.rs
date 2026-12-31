@@ -13,7 +13,7 @@ use crate::snapshot::{self, Snapshot};
 use crate::{AppFactory, LedgerFactory, SmugFactory, read_api_key};
 use contract::{
     Album, CatalogView, Claim, FoundImage, Ledger, LedgerError, PublishedCopy, RemoteImage,
-    SendKind, Sending, SmugError, SmugMug,
+    SendKind, Sending, SmugError, SmugMug, StaleRevision, WrongOwner,
 };
 use rawmakase_extension::protocol::MAX_LINE;
 use rawmakase_extension::protocol::method::{
@@ -110,6 +110,24 @@ struct Galleries {
 enum Job {
     Replace(PublishedCopy),
     Publish(i64),
+}
+
+/// Every upload, replacement, creation and automatic link passes through
+/// `Shared::gate` immediately before its claim is written.
+enum Effect<'a> {
+    Upload {
+        album: &'a Album,
+        collection: Option<i64>,
+    },
+    Replace {
+        image: &'a str,
+    },
+    Create {
+        collection: i64,
+    },
+    Link {
+        collection: i64,
+    },
 }
 
 /// The last export: its `began`, and when it was last heard of.
@@ -382,7 +400,7 @@ impl Shared {
         let file = self.snapshot(file)?;
         match gallery {
             Some(album) if copies.is_empty() => Ok(FileOutcome {
-                remote: Some(self.upload(photo_uuid, album, &file, || Ok(()))?),
+                remote: Some(self.upload(photo_uuid, album, None, &file)?),
                 ..FileOutcome::new(Sent::Sent, None)
             }),
             _ => {
@@ -451,16 +469,8 @@ impl Shared {
         collection: i64,
         file: &Snapshot,
     ) -> Result<RemoteImage, Stop> {
-        // Before a gallery is created for it, and again right before it is sent.
         let album = self.gallery_of(sync, photo_uuid, collection)?;
-        self.upload(photo_uuid, &album, file, || {
-            match self.still_new(sync, photo_uuid, collection, Some(&album))? {
-                Some(link) if link == album.uri => Ok(()),
-                _ => Err(Stop::failed(
-                    "its collection doesn't stand for that gallery any more, nothing was sent",
-                )),
-            }
-        })
+        self.upload(photo_uuid, &album, Some(collection), file)
     }
 
     /// Reads the collections again. What the export was to send is only sent if
@@ -484,42 +494,87 @@ impl Shared {
         Ok((view, work))
     }
 
-    /// Fails unless the photo is still to be published from the collection, and
-    /// that would still go to the same place. Answers its gallery, if it has one;
-    /// `made` is the one this export made for it.
-    fn still_new(
-        &self,
-        sync: &Galleries,
-        photo_uuid: &str,
-        collection: i64,
-        made: Option<&Album>,
-    ) -> Result<Option<String>, Stop> {
+    /// One gate run immediately before every upload, replacement, creation or
+    /// automatic link claim: not cancelled, right account, not older than what
+    /// already went, and (for Sync) still wanted at the same destination now.
+    /// Reads the catalog at most once.
+    fn gate(&self, photo_uuid: &str, effect: Effect<'_>) -> Result<Option<CatalogView>, Stop> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled.into());
+        }
+        check_account(&*self.ledger, &self.member)
+            .map_err(|e| Stop::new(StopKind::Auth, e.message))?;
+        if let Effect::Replace { image } = effect {
+            self.check_order(image)?;
+        }
+        let Action::Sync(sync) = &self.action else {
+            return Ok(None);
+        };
         let (view, work) = self.now(sync)?;
-        let gone = |what: &str| {
-            let why = format!("{what} since the export began, nothing was sent");
-            Err(Stop::failed(why))
-        };
-        let id = view.uuids.iter().find(|(_, uuid)| *uuid == photo_uuid);
-        let among = |photos: Option<&BTreeSet<i64>>| {
-            id.is_some_and(|(id, _)| photos.is_some_and(|p| p.contains(id)))
-        };
-        if !among(view.members.get(&collection)) {
-            return gone("taken out of its collection");
+        match effect {
+            Effect::Upload {
+                album,
+                collection: Some(collection),
+            } => {
+                let link = still_new(sync, &view, &work, photo_uuid, collection, Some(album))?;
+                if link.as_deref() != Some(album.uri.as_str()) {
+                    return Err(Stop::failed(
+                        "its collection doesn't stand for that gallery any more, nothing was sent",
+                    ));
+                }
+            }
+            Effect::Upload {
+                collection: None, ..
+            } => {}
+            Effect::Create { collection } => {
+                if still_new(sync, &view, &work, photo_uuid, collection, None)?.is_some() {
+                    return Err(Stop::failed(
+                        "its collection was renamed, moved or linked since the export began, nothing was sent",
+                    ));
+                }
+            }
+            Effect::Link { collection } => {
+                let path = sync.work.places.get(&collection);
+                let same_place = !view.remembered.links.contains_key(&collection)
+                    && work.places.get(&collection) == path;
+                let still_wanted = work.publish.get(&collection).is_some_and(|p| !p.is_empty());
+                if !same_place || !still_wanted {
+                    return Err(Stop::failed(
+                        "its collection changed since the export began, nothing was linked",
+                    ));
+                }
+            }
+            Effect::Replace { image } => {
+                let id = view.uuids.iter().find(|(_, uuid)| **uuid == photo_uuid);
+                let images = id.and_then(|(id, _)| work.replace.get(id));
+                if !images.is_some_and(|images| images.contains(image)) {
+                    return Err(Stop::failed(
+                        "taken out of its collection, or already replaced, since the export began; nothing was sent",
+                    ));
+                }
+            }
         }
-        let link = view.remembered.links.get(&collection).cloned();
-        let was = sync.view.remembered.links.get(&collection);
-        let moved = match (was, &link) {
-            (Some(was), now) => now.as_ref() != Some(was),
-            (None, Some(now)) => made.is_none_or(|album| album.uri != *now),
-            (None, None) => work.places.get(&collection) != sync.work.places.get(&collection),
-        };
-        if moved {
-            return gone("its collection was renamed, moved or linked");
+        Ok(Some(view))
+    }
+
+    /// Fails if a later export already succeeded for `image`.
+    fn check_order(&self, image: &str) -> Result<(), Stop> {
+        let newest = self.lock_of(&self.newest).get(image).copied();
+        if newest.is_some_and(|newest| newest > self.order) {
+            return Err(Stop::failed(
+                "a later export already replaced it, nothing was sent",
+            ));
         }
-        if !among(work.publish.get(&collection)) {
-            return gone("set aside in Never published, or already published,");
-        }
-        Ok(link)
+        Ok(())
+    }
+
+    /// Records that this export succeeded for `image` (called under the photo lock).
+    fn record_order(&self, image: &str) {
+        let mut newest = self.lock_of(&self.newest);
+        newest
+            .entry(image.to_owned())
+            .and_modify(|n| *n = (*n).max(self.order))
+            .or_insert(self.order);
     }
 
     /// The collection's gallery, created if it is a new collection.
@@ -531,47 +586,70 @@ impl Shared {
     ) -> Result<Album, Stop> {
         let path = &sync.work.places[&collection];
         let mut created = self.lock_of(&sync.created);
-        let made = created.get(&collection).cloned().transpose();
-        let made = made.map_err(Stop::failed)?;
-        let link = self.still_new(sync, photo_uuid, collection, made.as_ref())?;
-        if let Some(album) = made {
-            return Ok(album);
+        if let Some(made) = created.get(&collection).cloned() {
+            return made.map_err(Stop::failed);
         }
-        if let Some(uri) = link {
-            let album = sync.albums.get(&uri).cloned();
+        if let Some(uri) = sync.view.remembered.links.get(&collection) {
+            let album = sync.albums.get(uri).cloned();
             return album.ok_or_else(|| {
                 Stop::failed(format!("the gallery {} isn't on SmugMug", show(path)))
             });
         }
-        self.claim_account()?;
-        let keep = |album: &Album, creation| {
-            // It was created, but may not be what the collection is now.
-            match self.now(sync) {
-                Ok((view, work)) if work.places.get(&collection) == Some(path) => {
-                    let id = &view.id;
-                    self.ledger
-                        .link(id, collection, &album.uri, path, Some(creation))
-                }
-                _ => self.ledger.settle_creation(creation, true),
-            }
+        let gate = || {
+            self.gate(photo_uuid, Effect::Create { collection })
+                .map(|_| ())
+                .map_err(stop_to_problem)
         };
-        let made = galleries::create(&*self.client, &*self.ledger, path, &self.stop, keep);
+        let keep = |album: &Album, creation| {
+            for attempt in 0..collections::MAX_STALE_RETRIES {
+                match self.gate(photo_uuid, Effect::Link { collection }) {
+                    Ok(Some(view)) => {
+                        match self.ledger.link(
+                            &view.id,
+                            view.remembered.revision,
+                            collection,
+                            &album.uri,
+                            path,
+                            Some(creation),
+                            Some(&self.member),
+                        ) {
+                            Ok(_) => return Ok(()),
+                            Err(e)
+                                if e.is::<StaleRevision>()
+                                    && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                            {
+                                continue;
+                            }
+                            Err(_) => return self.ledger.settle_creation(creation, true),
+                        }
+                    }
+                    _ => return self.ledger.settle_creation(creation, true),
+                }
+            }
+            self.ledger.settle_creation(creation, true)
+        };
+        let made = galleries::create(
+            &*self.client,
+            &*self.ledger,
+            path,
+            &self.member,
+            &self.stop,
+            gate,
+            keep,
+        );
         let (result, stop) = match made {
             Ok(album) => (Ok(album.clone()), Ok(album)),
             // Another photo may have more luck.
             Err(Problem::Smug(
                 e @ (SmugError::Cancelled | SmugError::Auth(_) | SmugError::Unreachable(_)),
             )) => return Err(e.into()),
+            Err(Problem::Gated(why)) => return Err(Stop::failed(why)),
             Err(Problem::Smug(e)) => (Err(e.to_string()), Err(e.into())),
             Err(Problem::Person(why)) => (Err(why.clone()), Err(Stop::failed(why))),
             Err(Problem::Unconfirmed(why)) => (Err(why.clone()), Err(Stop::unconfirmed(why))),
         };
         created.insert(collection, result);
         stop
-    }
-
-    fn claim_account(&self) -> Result<(), Stop> {
-        claim_account(&*self.ledger, &self.member).map_err(|e| Stop::failed(e.message))
     }
 
     fn lock_of<'a, T>(&self, of: &'a Mutex<T>) -> MutexGuard<'a, T> {
@@ -606,29 +684,41 @@ impl Shared {
         &self,
         photo_uuid: &str,
         album: &Album,
+        collection: Option<i64>,
         file: &Snapshot,
-        still_wanted: impl FnOnce() -> Result<(), Stop>,
     ) -> Result<RemoteImage, Stop> {
-        let listed = self.check_gallery(photo_uuid, album, file)?;
-        still_wanted()?;
-        self.claim_account()?;
+        let listed = self.check_gallery(photo_uuid, album, file, None)?;
+        self.gate(photo_uuid, Effect::Upload { album, collection })?;
         let shown = Album {
             name: self.redactor.text(&album.name),
             ..album.clone()
         };
-        let claim = self
-            .ledger
-            .begin_upload(photo_uuid, &shown, &file.name, &file.md5, listed);
+        let claim = self.ledger.begin_upload(
+            photo_uuid,
+            &shown,
+            &file.name,
+            &file.md5,
+            listed,
+            &self.member,
+        );
         let sending = self.claimed(claim, photo_uuid, &album.name)?;
         let reply = self.client.upload(&album.uri, &file.path, &self.stop);
         let remote = self.settle(&sending, reply)?;
+        self.record_order(&remote.uri);
         self.note(photo_uuid, &remote.uri);
         Ok(remote)
     }
 
-    /// Refuses bytes the gallery already holds, whoever's they are. Otherwise
+    /// Refuses bytes the gallery already holds, whoever's they are (except
+    /// another recorded image of the same photo when replacing). Otherwise
     /// answers the ledger's mark from before the gallery was listed.
-    fn check_gallery(&self, photo_uuid: &str, album: &Album, file: &Snapshot) -> Result<i64, Stop> {
+    fn check_gallery(
+        &self,
+        photo_uuid: &str,
+        album: &Album,
+        file: &Snapshot,
+        replacing: Option<&str>,
+    ) -> Result<i64, Stop> {
         let mut listings = self.lock_of(&self.listings);
         let (mark, images) = match listings.entry(album.uri.clone()) {
             Entry::Occupied(listed) => listed.into_mut(),
@@ -637,31 +727,46 @@ impl Shared {
                 new.insert((mark, self.client.album_images(&album.uri, &self.stop)?))
             }
         };
-        let same = |i: &&FoundImage| i.md5.eq_ignore_ascii_case(&file.md5);
-        let Some(there) = images.iter().find(same) else {
-            // One that can't be compared yet might be this very file.
-            if images.iter().any(|i| i.processing || i.md5.is_empty()) {
-                return Err(Stop::failed(format!(
-                    "SmugMug hasn't finished processing a photo in {}, which could be this one; nothing was sent, export again later",
-                    album.name
-                )));
+        for there in images
+            .iter()
+            .filter(|i| replacing != Some(i.image.uri.as_str()))
+        {
+            if !there.md5.eq_ignore_ascii_case(&file.md5) {
+                continue;
             }
-            if matches!(self.action, Action::Sync(_)) {
-                self.not_known_by_name(images, album, &file.name)?;
+            let image = &there.image;
+            let owner = self
+                .ledger
+                .copy_of_image(&image.uri)
+                .map_err(Stop::unread)?;
+            if replacing.is_some()
+                && owner
+                    .as_ref()
+                    .is_some_and(|copy| copy.photo_uuid == photo_uuid)
+            {
+                continue;
             }
-            return Ok(*mark);
-        };
-        let image = &there.image;
-        let owner = self
-            .ledger
-            .copy_of_image(&image.uri)
-            .map_err(Stop::unread)?;
-        Err(already_there(
-            photo_uuid,
-            owner.as_ref(),
-            image,
-            &album.name,
-        ))
+            return Err(already_there(
+                photo_uuid,
+                owner.as_ref(),
+                image,
+                &album.name,
+            ));
+        }
+        // One that can't be compared yet might be this very file.
+        if images
+            .iter()
+            .any(|i| replacing != Some(i.image.uri.as_str()) && (i.processing || i.md5.is_empty()))
+        {
+            return Err(Stop::failed(format!(
+                "SmugMug hasn't finished processing a photo in {}, which could be this one; nothing was sent, export again later",
+                album.name
+            )));
+        }
+        if replacing.is_none() && matches!(self.action, Action::Sync(_)) {
+            self.not_known_by_name(images, album, &file.name)?;
+        }
+        Ok(*mark)
     }
 
     /// A photo published some other way comes back as different bytes when it is
@@ -711,12 +816,8 @@ impl Shared {
                 }
                 (Job::Publish(_), _) => continue,
                 (Job::Replace(copy), _) => {
-                    let sent = self.replace(copy, gallery, file);
-                    if sent.is_ok() {
-                        self.note(photo_uuid, &copy.image);
-                    }
                     copies.push(copy.clone());
-                    sent
+                    self.replace(copy, gallery, file)
                 }
             };
             match sent {
@@ -771,27 +872,15 @@ impl Shared {
             return Err(Stop::failed(PROCESSING));
         }
         if held.md5.eq_ignore_ascii_case(&file.md5) {
+            self.check_order(&copy.image)?;
+            self.record_order(&copy.image);
+            self.note(&copy.photo_uuid, &copy.image);
             return Ok(None);
         }
-        if let Action::Sync(sync) = &self.action {
-            let (view, work) = self.now(sync)?;
-            let mut ids = view.uuids.iter();
-            let id = ids.find(|(_, uuid)| **uuid == copy.photo_uuid);
-            let images = id.and_then(|(id, _)| work.replace.get(id));
-            if !images.is_some_and(|images| images.contains(&copy.image)) {
-                return Err(Stop::failed(
-                    "taken out of its collection, or already replaced, since the export began; nothing was sent",
-                ));
-            }
+        if let Action::AddToGallery(album) = &self.action {
+            self.check_gallery(&copy.photo_uuid, album, file, Some(&copy.image))?;
         }
-        // The photo's lock is held, so no other export can come in between.
-        let newest = self.lock_of(&self.newest).get(&copy.image).copied();
-        if newest.is_some_and(|newest| newest > self.order) {
-            return Err(Stop::failed(
-                "a later export already replaced it, nothing was sent",
-            ));
-        }
-        self.claim_account()?;
+        self.gate(&copy.photo_uuid, Effect::Replace { image: &copy.image })?;
         let gallery = gallery.map(|album| self.redactor.text(&album.name));
         let claim = self.ledger.begin_replacement(
             &copy.photo_uuid,
@@ -800,15 +889,17 @@ impl Shared {
             &held.md5,
             &file.name,
             &file.md5,
+            &self.member,
         );
         let shown = gallery.as_deref().unwrap_or("the same gallery");
         let sending = self.claimed(claim, &copy.photo_uuid, shown)?;
-        // Even if it isn't confirmed: an older file must not follow it.
-        let mut newest = self.lock_of(&self.newest);
-        newest.insert(copy.image.clone(), self.order);
-        drop(newest);
         let reply = self.client.replace(&copy.image, &file.path, &self.stop);
-        self.settle(&sending, reply).map(Some)
+        if matches!(reply, Ok(_) | Err(SmugError::Uncertain(_))) {
+            self.record_order(&copy.image);
+        }
+        let remote = self.settle(&sending, reply)?;
+        self.note(&copy.photo_uuid, &copy.image);
+        Ok(Some(remote))
     }
 
     fn claimed(
@@ -832,6 +923,7 @@ impl Shared {
                 };
                 already_there(photo_uuid, Some(&copy), &image, gallery)
             }
+            Err(e) if e.is::<WrongOwner>() => Stop::new(StopKind::Auth, e.to_string()),
             Err(e) => Stop::failed(format!("nothing was sent, couldn't write it down: {e}")),
         })
     }
@@ -1204,16 +1296,31 @@ impl Destination {
         let setup = |why: String| RemoteError::new(ErrorCode::NeedsSetup, why);
         let app = (self.app)(cx.data_dir());
         let catalog = app.catalog().map_err(unavailable)?;
-        // The refresh after the last export may be changing the collections.
-        let view = collections::settled(ledger, &catalog, REFRESH_TIME, cx.cancel_flag())
-            .map_err(|e| unavailable(format!("couldn't read the catalog: {e}")))?;
-        if cx.is_cancelled() {
-            return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
+        let mut observed = None;
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            // The refresh after the last export may be changing the collections.
+            let view = collections::settled(ledger, &catalog, REFRESH_TIME, cx.cancel_flag())
+                .map_err(|e| unavailable(format!("couldn't read the catalog: {e}")))?;
+            if cx.is_cancelled() {
+                return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
+            }
+            let view = view.ok_or_else(|| {
+                setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
+            })?;
+            match collections::observe_once(ledger, view) {
+                Ok(view) => {
+                    observed = Some(view);
+                    break;
+                }
+                Err(collections::ObserveError::Stale(_))
+                    if attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(unavailable(e.into_message())),
+            }
         }
-        let view = view.ok_or_else(|| {
-            setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
-        })?;
-        let view = collections::observe(ledger, &catalog, view).map_err(unavailable)?;
+        let view = observed.ok_or_else(|| unavailable(collections::OTHER_CATALOG.into()))?;
         let albums = client.albums(cx.cancel_flag()).map_err(smug_begin_error)?;
         Ok(Box::new(Galleries {
             app,
@@ -1227,6 +1334,62 @@ impl Destination {
     }
 }
 
+/// Fails unless the photo is still to be published from the collection, and
+/// that would still go to the same place. Answers its gallery, if it has one;
+/// `made` is the one this export made for it.
+fn still_new(
+    sync: &Galleries,
+    view: &CatalogView,
+    work: &Work,
+    photo_uuid: &str,
+    collection: i64,
+    made: Option<&Album>,
+) -> Result<Option<String>, Stop> {
+    let gone = |what: &str| {
+        let why = format!("{what} since the export began, nothing was sent");
+        Err(Stop::failed(why))
+    };
+    let id = view.uuids.iter().find(|(_, uuid)| *uuid == photo_uuid);
+    let among = |photos: Option<&BTreeSet<i64>>| {
+        id.is_some_and(|(id, _)| photos.is_some_and(|p| p.contains(id)))
+    };
+    if !among(view.members.get(&collection)) {
+        return gone("taken out of its collection");
+    }
+    let link = view.remembered.links.get(&collection).cloned();
+    let was = sync.view.remembered.links.get(&collection);
+    let moved = match (was, &link) {
+        (Some(was), now) => now.as_ref() != Some(was),
+        (None, Some(now)) => made.is_none_or(|album| album.uri != *now),
+        (None, None) => work.places.get(&collection) != sync.work.places.get(&collection),
+    };
+    if moved {
+        return gone("its collection was renamed, moved or linked");
+    }
+    if !among(work.publish.get(&collection)) {
+        return gone("set aside in Never published, or already published,");
+    }
+    Ok(link)
+}
+
+fn stop_to_problem(stop: Stop) -> Problem {
+    match stop.kind {
+        StopKind::Cancelled => Problem::Smug(SmugError::Cancelled),
+        StopKind::Auth => Problem::Smug(SmugError::Auth(stop.why)),
+        StopKind::Unreachable => Problem::Smug(SmugError::Unreachable(stop.why)),
+        StopKind::Unconfirmed => Problem::Unconfirmed(stop.why),
+        StopKind::Failed => Problem::Gated(stop.why),
+    }
+}
+
+/// Fails if the record is of another member's galleries, without claiming it.
+pub(crate) fn check_account(ledger: &dyn Ledger, member: &str) -> Result<(), RemoteError> {
+    match ledger.owner().map_err(unread)? {
+        Some(owner) if owner != member => Err(not_theirs(&owner, member)),
+        _ => Ok(()),
+    }
+}
+
 /// Fails if the record is of another member's galleries, or answers who is
 /// signed in. That alone doesn't make them the owner.
 pub(crate) fn same_account(
@@ -1235,19 +1398,8 @@ pub(crate) fn same_account(
     stop: &AtomicBool,
 ) -> Result<String, RemoteError> {
     let member = client.whoami(stop).map_err(smug_begin_error)?;
-    match ledger.owner().map_err(unread)? {
-        Some(owner) if owner != member => Err(not_theirs(&owner, &member)),
-        _ => Ok(member),
-    }
-}
-
-/// The record is of this member's galleries from the first send, creation or
-/// link on.
-pub(crate) fn claim_account(ledger: &dyn Ledger, member: &str) -> Result<(), RemoteError> {
-    match ledger.claim_owner(member).map_err(unread)? {
-        owner if owner == member => Ok(()),
-        owner => Err(not_theirs(&owner, member)),
-    }
+    check_account(ledger, &member)?;
+    Ok(member)
 }
 
 fn unread(e: LedgerError) -> RemoteError {
@@ -1263,7 +1415,7 @@ pub(crate) fn not_theirs(owner: &str, member: &str) -> RemoteError {
 fn begin_error(problem: Problem) -> RemoteError {
     match problem {
         Problem::Smug(e) => smug_begin_error(e),
-        Problem::Person(why) | Problem::Unconfirmed(why) => {
+        Problem::Person(why) | Problem::Gated(why) | Problem::Unconfirmed(why) => {
             RemoteError::new(ErrorCode::Unavailable, why)
         }
     }
@@ -1316,10 +1468,6 @@ fn match_or_create_album(
         ));
     }
     if create {
-        if stop.load(Ordering::SeqCst) {
-            return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
-        }
-        claim_account(ledger, member)?;
         let top = client.top_folder(stop).map_err(smug_begin_error)?;
         let make = || client.create_gallery(&top, gallery, stop);
         let place = Place {
@@ -1328,8 +1476,14 @@ fn match_or_create_album(
             folder: false,
             shown: gallery,
         };
+        let gate = || {
+            if stop.load(Ordering::SeqCst) {
+                return Err(Problem::Smug(SmugError::Cancelled));
+            }
+            check_account(ledger, member).map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
+        };
         let keep = |_: &Album, id| ledger.settle_creation(id, true);
-        return galleries::claimed(ledger, place, make, keep).map_err(begin_error);
+        return galleries::claimed(ledger, place, member, gate, make, keep).map_err(begin_error);
     }
     Err(RemoteError::new(
         ErrorCode::InvalidRequest,

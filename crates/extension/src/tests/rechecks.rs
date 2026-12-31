@@ -28,6 +28,7 @@ fn an_empty_collection_isnt_linked_by_its_name_at_first() {
 #[test]
 fn publishing_to_one_gallery_doesnt_release_a_photo_in_another() {
     let (h, app) = start();
+    put(&app, "Trip", 1);
     put(&app, "Trip", 3);
     let first = refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(first.aside, 1);
@@ -36,10 +37,14 @@ fn publishing_to_one_gallery_doesnt_release_a_photo_in_another() {
     let two = refresh(&*app, &*h.ledger).unwrap();
     let tree = app.tree();
     let result = sync(&h, &[3]);
+    let uploaded = sends(&h);
     assert!(
-        !sends(&h).iter().any(|s| s.contains(TRIP)),
-        "{:?} {two:?} {tree:?} {result:?}",
-        sends(&h)
+        !uploaded.iter().any(|s| s.contains(TRIP))
+            && uploaded
+                .iter()
+                .any(|s| s.contains("smug.create_gallery") && s.contains("Friends"))
+            && uploaded.iter().any(|s| s.starts_with("smug.upload:")),
+        "{uploaded:?} {two:?} {tree:?} {result:?}",
     );
 }
 
@@ -58,14 +63,7 @@ fn a_gallery_without_a_link_gets_no_replacements() {
     let mut done = refresh(&*app, &*h.ledger).unwrap();
     crate::collections::find_unlinked(&*h.smug, &*h.ledger, &mut done, &AtomicBool::new(false));
     assert_eq!(done.unlinked.len(), 1);
-    h.begin(1, json!({"action":"Sync galleries"})).unwrap();
-    std::fs::write(
-        h.data_dir.path().join("session.json"),
-        r#"{"last_path":"Other.rawmakase"}"#,
-    )
-    .unwrap();
-    h.file(0, "1.jpg", Some("u1")).unwrap();
-    let result = h.end(1, false).unwrap();
+    let result = sync(&h, &[1]);
     assert!(sends(&h).is_empty(), "{:?} {done:?} {result:?}", sends(&h));
 }
 
@@ -188,14 +186,17 @@ fn a_collection_renamed_while_its_gallery_is_made_isnt_linked() {
     let (h, app) = synced();
     collection(&app, "collection", "New", "SmugMug");
     put(&app, "New", 3);
+    let moved = app.clone();
     h.smug.on_create_album(move |_, _| {
-        app.sql("UPDATE collections SET name='Secret' WHERE name='New'");
+        moved.sql("UPDATE collections SET name='Secret' WHERE name='New'");
         Ok(album_at("/api/v2/album/New"))
     });
     let result = sync(&h, &[3]);
+    let links = h.ledger.view(&app.catalog).unwrap().remembered.links;
     assert!(
-        h.smug.upload_calls.load(Ordering::SeqCst) == 0,
-        "{:?} {result:?}",
+        h.smug.upload_calls.load(Ordering::SeqCst) == 0
+            && !links.values().any(|album| album == "/api/v2/album/New"),
+        "{:?} {result:?} {links:?}",
         sends(&h)
     );
 }
@@ -449,12 +450,15 @@ fn an_older_export_doesnt_replace_a_newer_one() {
 fn another_member_cant_settle_a_creation() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
-    h.ledger.begin_creation(TOP, "Trip", false, "Trip").unwrap();
+    h.ledger
+        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
     h.host
         .click(PANEL_ID, &format!("not-created-{id}"))
         .unwrap();
+    h.host.wait_for(|r| count_panel_updates(r) >= 1);
     assert_eq!(h.ledger.unsettled_creations().unwrap().len(), 1);
 }
 

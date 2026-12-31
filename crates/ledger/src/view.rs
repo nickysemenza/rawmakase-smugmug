@@ -9,6 +9,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use crate::err;
 use crate::import::{map_catalog_err, open_catalog_readonly, validate_rawmakase_catalog};
+use crate::plan_hash::PlanHash;
 
 /// The app writes in short bursts, during which its journal bars a reader.
 const TRIES: u32 = 10;
@@ -22,8 +23,15 @@ struct Photo {
 }
 
 pub(crate) struct CatalogRead {
-    view: CatalogView,
+    pub(crate) view: CatalogView,
     by_uuid: HashMap<String, Photo>,
+    by_id: HashMap<i64, String>,
+}
+
+impl CatalogRead {
+    pub(crate) fn uuid_of(&self, photo_id: i64) -> Option<&str> {
+        self.by_id.get(&photo_id).map(String::as_str)
+    }
 }
 
 fn retry_catalog<T>(
@@ -51,7 +59,9 @@ pub(crate) fn read_ledger(
     ledger: &Transaction<'_>,
     catalog: CatalogRead,
 ) -> Result<CatalogView, LedgerError> {
-    let CatalogRead { mut view, by_uuid } = catalog;
+    let CatalogRead {
+        mut view, by_uuid, ..
+    } = catalog;
 
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut stmt = ledger.prepare("SELECT album, path FROM galleries")?;
@@ -133,24 +143,37 @@ fn read_remembered(
     id: &CatalogId,
     by_uuid: &HashMap<String, Photo>,
 ) -> Result<Remembered, LedgerError> {
-    let saved: Option<(String, i64, i64, i64, i64)> = ledger
+    let saved: Option<(String, i64, i64, i64, i64, i64)> = ledger
         .query_row(
-            "SELECT path, collections, photos, ready, known FROM remembered_catalog WHERE id = 1",
+            "SELECT path, collections, photos, ready, known, revision
+             FROM remembered_catalog WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((saved_path, saved_cols, saved_photos, ready, known)) = saved else {
+    let Some((saved_path, saved_cols, saved_photos, ready, known, revision)) = saved else {
         return Ok(Remembered::default());
+    };
+    let mut rem = Remembered {
+        revision,
+        ..Default::default()
     };
     let Some(path_str) = id.path.to_str() else {
-        return Ok(Remembered::default());
+        return Ok(rem);
     };
     if saved_path != path_str {
-        return Ok(Remembered::default());
+        return Ok(rem);
     }
 
-    let mut rem = Remembered::default();
     let mut stmt = ledger.prepare("SELECT name, collection FROM own_lists")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
         let (name, collection) = row?;
@@ -173,15 +196,10 @@ fn read_remembered(
         rem.aside.entry(col).or_default().insert(photo);
     }
 
-    let mut stmt = ledger.prepare("SELECT collection, photo FROM seen")?;
+    let mut stmt = ledger.prepare("SELECT collection, photo FROM list_known")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
         let (col, photo) = row?;
-        rem.seen.entry(col).or_default().insert(photo);
-    }
-
-    let mut stmt = ledger.prepare("SELECT photo FROM listed")?;
-    for row in stmt.query_map([], |r| r.get(0))? {
-        rem.listed.insert(row?);
+        rem.list_known.entry(col).or_default().insert(photo);
     }
 
     let mut stmt = ledger.prepare("SELECT photo_uuid FROM marked")?;
@@ -199,7 +217,7 @@ fn read_remembered(
 pub(crate) fn resolve_photo_uuids(
     rawmakase: &Path,
     photo_ids: &BTreeSet<i64>,
-) -> Result<Vec<String>, LedgerError> {
+) -> Result<BTreeMap<i64, String>, LedgerError> {
     retry_catalog(rawmakase, || {
         let mut conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
         validate_rawmakase_catalog(&conn)?;
@@ -209,7 +227,7 @@ pub(crate) fn resolve_photo_uuids(
         let mut stmt = tx
             .prepare("SELECT uuid FROM photo_uuids WHERE photo = ?1")
             .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-        let mut out = Vec::with_capacity(photo_ids.len());
+        let mut out = BTreeMap::new();
         for &id in photo_ids {
             let uuid: Option<String> = stmt
                 .query_row([id], |r| r.get(0))
@@ -221,7 +239,7 @@ pub(crate) fn resolve_photo_uuids(
                     rawmakase.display()
                 )));
             };
-            out.push(uuid);
+            out.insert(id, uuid);
         }
         Ok(out)
     })
@@ -317,9 +335,43 @@ fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
         drop(rows);
         drop(stmt);
 
-        Ok(CatalogRead { view, by_uuid })
+        view.fingerprint = catalog_fingerprint(&view);
+        let by_id = by_id
+            .into_iter()
+            .map(|(id, (uuid, _))| (id, uuid))
+            .collect();
+        Ok(CatalogRead {
+            view,
+            by_uuid,
+            by_id,
+        })
     };
     read().map_err(|e| map_catalog_err(e, "RAWmakase"))
+}
+
+fn catalog_fingerprint(view: &CatalogView) -> String {
+    let mut h = PlanHash::new();
+    h.update(&view.id.collections.to_be_bytes());
+    h.update(&view.id.photos.to_be_bytes());
+    h.update(&(view.collections.len() as u64).to_be_bytes());
+    for (&id, c) in &view.collections {
+        h.update(&id.to_be_bytes());
+        h.update_str(&c.name);
+        h.update(&[u8::from(c.parent.is_some())]);
+        if let Some(p) = c.parent {
+            h.update(&p.to_be_bytes());
+        }
+        h.update_str(&c.kind);
+    }
+    h.update(&(view.members.len() as u64).to_be_bytes());
+    for (&col, photos) in &view.members {
+        h.update(&col.to_be_bytes());
+        h.update(&(photos.len() as u64).to_be_bytes());
+        for &p in photos {
+            h.update(&p.to_be_bytes());
+        }
+    }
+    h.finish_hex()
 }
 
 fn catalog_id(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<CatalogId> {

@@ -87,7 +87,9 @@ fn nothing_goes_in_a_folder_that_was_never_confirmed() {
     collection(&app, "set", "Travel", "SmugMug");
     collection(&app, "collection", "Lisbon", "Travel");
     put(&app, "Lisbon", 3);
-    h.ledger.begin_creation(TOP, "Travel", true, "New").unwrap();
+    h.ledger
+        .begin_creation(TOP, "Travel", true, "New", "nicky")
+        .unwrap();
     h.smug.add_child(TOP, "Travel", ChildKind::Folder);
     let outcome = sync(&h, &[3]);
     assert!(sends(&h).is_empty(), "{:?} {outcome:?}", sends(&h));
@@ -123,6 +125,7 @@ fn the_record_knows_the_last_collection_a_refresh_made() {
         "4.jpg",
         &md5_bytes(b"zulu"),
         ledger.store.mark().unwrap(),
+        "nicky",
     ));
     ledger
         .store
@@ -161,7 +164,9 @@ fn photos_of_two_galleries_of_one_name_are_not_published() {
 #[test]
 fn nothing_is_added_to_a_gallery_that_was_never_confirmed() {
     let (h, _app) = synced();
-    h.ledger.begin_creation(TOP, "Trip", false, "New").unwrap();
+    h.ledger
+        .begin_creation(TOP, "Trip", false, "New", "nicky")
+        .unwrap();
     let add = json!({"action": "Add to gallery", "gallery": "Trip", "create-gallery": true});
     let err = h.begin(1, add).unwrap_err();
     assert!(err.message.contains("never confirmed"), "{err:?}");
@@ -313,8 +318,14 @@ fn the_same_bytes_dont_go_out_as_an_upload_and_a_replacement() {
     let (h, _app) = synced();
     let md5 = md5_bytes(b"identical");
     let ledger = &h.ledger.store;
-    let _pending =
-        went(ledger.begin_upload("u3", &album_at(TRIP), "3.jpg", &md5, ledger.mark().unwrap()));
+    let _pending = went(ledger.begin_upload(
+        "u3",
+        &album_at(TRIP),
+        "3.jpg",
+        &md5,
+        ledger.mark().unwrap(),
+        "nicky",
+    ));
     let result = ledger
         .begin_replacement(
             "u1",
@@ -323,6 +334,7 @@ fn the_same_bytes_dont_go_out_as_an_upload_and_a_replacement() {
             &md5_bytes(b"old"),
             "1.jpg",
             &md5,
+            "nicky",
         )
         .unwrap();
     assert!(!matches!(result, Claim::Go(_)), "{result:?}");
@@ -393,7 +405,7 @@ fn a_gallery_the_person_found_isnt_created_again() {
     collection(&app, "collection", "Lisbon", "SmugMug");
     put(&app, "Lisbon", 3);
     h.ledger
-        .begin_creation(TOP, "Lisbon", false, "New")
+        .begin_creation(TOP, "Lisbon", false, "New", "nicky")
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();

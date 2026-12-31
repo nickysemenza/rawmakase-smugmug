@@ -23,7 +23,7 @@ Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever delet
 | Needs republishing | Published photos you've edited since. Add one yourself to send it again. |
 | Never published | Photos that Sync leaves out: those already in the collections, unpublished, at the first refresh, and any you add. To publish one after all, add it to Needs publishing. |
 
-These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same.
+These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it.
 
 Select the photos in the first two lists and export with **Sync galleries**. A refresh runs by itself after each export that sent something.
 

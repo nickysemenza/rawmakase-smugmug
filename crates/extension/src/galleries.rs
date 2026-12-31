@@ -3,6 +3,7 @@
 //! creation is written down first and one that went unanswered isn't repeated.
 use contract::{
     Album, ChildKind, Creation, CreationClaim, Ledger, LedgerError, Privacy, SmugError, SmugMug,
+    WrongOwner,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -18,6 +19,8 @@ pub(crate) enum Problem {
     Smug(SmugError),
     /// Nothing was sent, and trying again won't help before the person acts.
     Person(String),
+    /// Refused by the pre-claim gate for this photo; other photos may still go.
+    Gated(String),
     /// A creation is pending.
     Unconfirmed(String),
 }
@@ -89,11 +92,14 @@ pub(crate) fn find(
 
 /// Creates the gallery at `path` with the folders it needs, all unlisted. One
 /// that is there already is left alone: only the person can say it is meant.
+/// `gate` runs after the lookup and immediately before each creation claim.
 pub(crate) fn create(
     client: &dyn SmugMug,
     ledger: &dyn Ledger,
     path: &[String],
+    owner: &str,
     stop: &AtomicBool,
+    mut gate: impl FnMut() -> Result<(), Problem>,
     keep: impl FnOnce(&Album, i64) -> Result<(), LedgerError>,
 ) -> Result<Album, Problem> {
     let (mut folder, missing) = match find(client, ledger, path, stop)? {
@@ -119,7 +125,7 @@ pub(crate) fn create(
         };
         let make = || client.create_folder(&folder, name, stop);
         let keep = |_: &String, id| ledger.settle_creation(id, true);
-        folder = claimed(ledger, place, make, keep)?;
+        folder = claimed(ledger, place, owner, &mut gate, make, keep)?;
     }
     let place = Place {
         parent: &folder,
@@ -130,6 +136,8 @@ pub(crate) fn create(
     claimed(
         ledger,
         place,
+        owner,
+        gate,
         || client.create_gallery(&folder, name, stop),
         keep,
     )
@@ -151,11 +159,14 @@ pub(crate) fn unsettled(creation: &Creation) -> Problem {
     ))
 }
 
-/// Sends one creation. `keep` settles it, together with whatever else is to be
-/// recorded, so a crash can't leave one without the other.
+/// Sends one creation. `gate` runs immediately before the claim is written,
+/// and `keep` settles it together with whatever else is to be recorded, so a
+/// crash can't leave one without the other.
 pub(crate) fn claimed<T>(
     ledger: &dyn Ledger,
     place: Place<'_>,
+    owner: &str,
+    gate: impl FnOnce() -> Result<(), Problem>,
     make: impl FnOnce() -> Result<T, SmugError>,
     keep: impl FnOnce(&T, i64) -> Result<(), LedgerError>,
 ) -> Result<T, Problem> {
@@ -164,7 +175,8 @@ pub(crate) fn claimed<T>(
     let unrecorded = |e: LedgerError| {
         Problem::Unconfirmed(format!("the {what} {shown} couldn't be written down: {e}"))
     };
-    let claim = ledger.begin_creation(place.parent, place.name, place.folder, shown);
+    gate()?;
+    let claim = ledger.begin_creation(place.parent, place.name, place.folder, shown, owner);
     let creation = match claim {
         Ok(CreationClaim::Go(creation)) => creation,
         Ok(CreationClaim::Unsettled(creation)) => return Err(unsettled(&creation)),
@@ -172,6 +184,9 @@ pub(crate) fn claimed<T>(
             return Err(Problem::Person(format!(
                 "the {what} {shown} was created a moment ago, but SmugMug doesn't list it yet; try again later"
             )));
+        }
+        Err(e) if e.is::<WrongOwner>() => {
+            return Err(Problem::Smug(SmugError::Auth(e.to_string())));
         }
         Err(e) => {
             return Err(Problem::Person(format!(

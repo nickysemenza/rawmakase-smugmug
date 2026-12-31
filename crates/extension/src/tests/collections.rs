@@ -380,11 +380,12 @@ fn a_name_the_app_trims_is_found_again() {
     let mut album = album_at("/api/v2/album/Spaced");
     album.name = " Spaced ".into();
     let mark = ledger.store.mark().unwrap();
-    let sending = went(
-        ledger
-            .store
-            .begin_upload("u3", &album, "c.jpg", &md5_bytes(b"c"), mark),
-    );
+    let sending =
+        went(
+            ledger
+                .store
+                .begin_upload("u3", &album, "c.jpg", &md5_bytes(b"c"), mark, "nicky"),
+        );
     let image = RemoteImage {
         uri: "/api/v2/image/K3".into(),
         url: None,

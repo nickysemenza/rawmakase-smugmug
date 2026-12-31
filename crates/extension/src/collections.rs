@@ -6,7 +6,10 @@ use crate::delivery::unix_time;
 use crate::galleries::{self, Found, say, show};
 use crate::plan::{self, Work};
 use crate::redact::Redactor;
-use contract::{CatalogId, CatalogView, Ledger, LedgerError, Placed, SmugMug};
+use contract::{
+    CatalogId, CatalogView, Ledger, LedgerError, Placed, Remembered, SmugMug, StaleCatalog,
+    StaleRevision, safe_url,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +30,10 @@ const MAX_REPLY: u64 = 64 * 1024 * 1024;
 /// Shorter than the 5 minutes after which the app stops an idle extension.
 const LONGEST_WAIT: Duration = Duration::from_secs(4 * 60);
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
+/// How many times a caller rereads and retries after a concurrent revision or
+/// catalog change.
+pub(crate) const MAX_STALE_RETRIES: usize = 8;
+const STALE_BACKOFF: Duration = Duration::from_millis(10);
 
 /// The running app.
 pub trait App: Send + Sync {
@@ -148,7 +155,12 @@ impl Refreshed {
     }
 
     pub(crate) fn last(data_dir: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(data_dir.join(LAST)).ok()?).ok()
+        let mut done: Self =
+            serde_json::from_slice(&std::fs::read(data_dir.join(LAST)).ok()?).ok()?;
+        for u in &mut done.unlinked {
+            u.url = safe_url(&u.url).unwrap_or_default().to_owned();
+        }
+        Some(done)
     }
 }
 
@@ -201,69 +213,153 @@ pub(crate) fn settled(
     }
 }
 
-/// Records what the person changed in the collections since the last look, and
-/// reads the catalog again with it.
+pub(crate) fn is_retryable(err: &LedgerError) -> bool {
+    err.is::<StaleRevision>() || err.is::<StaleCatalog>()
+}
+
+pub(crate) enum ObserveError {
+    Stale(String),
+    Other(String),
+}
+
+impl ObserveError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Stale(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+/// Records what the person changed in the collections since the last look,
+/// refusing in the same transaction if the remembered revision or catalog moved.
+pub(crate) fn observe_once(
+    ledger: &dyn Ledger,
+    mut view: CatalogView,
+) -> Result<CatalogView, ObserveError> {
+    let now = plan::observe(&view);
+    let rev = ledger
+        .observe(
+            &view.id,
+            view.remembered.revision,
+            Some(&view.fingerprint),
+            &now,
+        )
+        .map_err(|e| {
+            if is_retryable(&e) {
+                ObserveError::Stale(e.to_string())
+            } else {
+                ObserveError::Other(e.to_string())
+            }
+        })?;
+    plan::apply_observed(&mut view.remembered, now);
+    view.remembered.revision = rev;
+    Ok(view)
+}
+
+/// Records what the person changed in the collections since the last look.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn observe(
     ledger: &dyn Ledger,
-    path: &Path,
+    _path: &Path,
     view: CatalogView,
 ) -> Result<CatalogView, String> {
-    let told = |e: contract::LedgerError| e.to_string();
-    let (observed, unmarked) = plan::observe(&view);
-    ledger.observe(&view.id, &observed).map_err(told)?;
-    for uuid in unmarked.iter().filter_map(|id| view.uuids.get(id)) {
-        ledger.unmark(uuid).map_err(told)?;
-    }
-    again(&view, ledger.view(path).map_err(told)?)
+    observe_once(ledger, view).map_err(ObserveError::into_message)
 }
 
 /// Brings the collections up to date. Running it again finishes what an earlier
 /// run left undone.
 pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, String> {
-    let told = |e: contract::LedgerError| e.to_string();
-    let path = app.catalog()?;
-    let read = || ledger.view(&path).map_err(told);
+    for attempt in 0..MAX_STALE_RETRIES {
+        match refresh_once(app, ledger) {
+            Ok(done) => return Ok(done),
+            Err(ObserveError::Stale(_)) if attempt + 1 < MAX_STALE_RETRIES => {
+                std::thread::sleep(STALE_BACKOFF * (attempt as u32 + 1));
+            }
+            Err(e) => return Err(e.into_message()),
+        }
+    }
+    Err(OTHER_CATALOG.into())
+}
+
+fn ledger_err(e: LedgerError) -> ObserveError {
+    if is_retryable(&e) {
+        ObserveError::Stale(e.to_string())
+    } else {
+        ObserveError::Other(e.to_string())
+    }
+}
+
+fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, ObserveError> {
+    let path = app.catalog().map_err(ObserveError::Other)?;
+    let read = || {
+        ledger
+            .view(&path)
+            .map_err(|e| ObserveError::Other(e.to_string()))
+    };
     let mut view = read()?;
-    Tree::read(app, &path, &view)?;
+    Tree::read(app, &path, &view).map_err(ObserveError::Other)?;
     // All of this comes first, so that what this run adds is never taken for
     // something the person did.
     if !view.remembered.known || plan::is_other(&view) {
         plan::forget(&mut view);
-        let (links, aside) = plan::seed(&view);
-        let lists = &view.remembered.lists;
-        ledger.seed(&view.id, &links, &aside, lists).map_err(told)?;
-        view = again(&view, read()?)?;
+        let (links, aside, list_known) = plan::seed(&view);
+        let lists = view.remembered.lists.clone();
+        let rev = ledger
+            .seed(
+                &view.id,
+                view.remembered.revision,
+                Some(&view.fingerprint),
+                &links,
+                &aside,
+                &lists,
+                &list_known,
+            )
+            .map_err(ledger_err)?;
+        view.remembered = Remembered {
+            known: false,
+            ready: false,
+            legacy: view.remembered.legacy,
+            revision: rev,
+            lists,
+            links,
+            aside,
+            list_known,
+            marked: BTreeSet::new(),
+        };
     }
-    let view = observe(ledger, &path, view)?;
-    ledger.ready(&view.id, None).map_err(told)?;
-    let mut tree = Tree::read(app, &path, &view)?;
+    let view = observe_once(ledger, view)?;
+    let mut rev = ledger
+        .ready(&view.id, view.remembered.revision, None)
+        .map_err(ledger_err)?;
+    let mut tree = Tree::read(app, &path, &view).map_err(ObserveError::Other)?;
 
     let work = plan::work(&view);
     let mut done = summary(&view, &work);
     let root = tree
-        .set(plan::ROOT, None)?
-        .ok_or_else(|| taken("collection", plan::ROOT))?;
+        .set(plan::ROOT, None)
+        .map_err(ObserveError::Other)?
+        .ok_or_else(|| ObserveError::Other(taken("collection", plan::ROOT)))?;
     let edited: BTreeSet<i64> = work.albums.keys().copied().collect();
     let new: BTreeSet<i64> = work.publish.values().flatten().copied().collect();
-    let mut placed = Placed {
-        listed: edited.clone(),
-        ..Default::default()
-    };
+    let mut placed = Placed::default();
     for (name, wanted) in [
         (plan::EDITED, &edited),
         (plan::NEW, &new),
         (plan::NEVER, &work.aside),
     ] {
-        let list = own(&mut tree, &view, ledger, name, root)?;
+        let list = own(&mut tree, &view, ledger, &mut rev, name, root)?;
         let none = BTreeSet::new();
         let listed = view.members.get(&list).unwrap_or(&none);
         let stale: Vec<i64> = listed.difference(wanted).copied().collect();
         let missing: Vec<i64> = wanted.difference(listed).copied().collect();
-        ledger
-            .placing(&tree.id(&view), list, wanted)
-            .map_err(told)?;
-        tree.change("remove_from_collection", list, &stale)?;
-        tree.change("add_to_collection", list, &missing)?;
+        let known_during: BTreeSet<i64> = listed | wanted;
+        rev = ledger
+            .placing(&tree.id(&view), rev, list, &known_during)
+            .map_err(ledger_err)?;
+        tree.change("remove_from_collection", list, &stale)
+            .map_err(ObserveError::Other)?;
+        tree.change("add_to_collection", list, &missing)
+            .map_err(ObserveError::Other)?;
         placed.lists.insert(list, wanted.clone());
     }
 
@@ -286,12 +382,12 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
                 }
                 continue;
             }
-            None => match place(&mut tree, root, &path)? {
+            None => match place(&mut tree, root, &path).map_err(ObserveError::Other)? {
                 // Only one made just now is surely nobody else's.
                 Some(id) if tree.made.contains(&id) && !linked.values().any(|l| *l == id) => {
-                    ledger
-                        .link(&tree.id(&view), id, &gallery.album, &path, None)
-                        .map_err(told)?;
+                    rev = ledger
+                        .link(&tree.id(&view), rev, id, &gallery.album, &path, None, None)
+                        .map_err(ledger_err)?;
                     linked.insert(gallery.album.clone(), id);
                     id
                 }
@@ -312,13 +408,16 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
         let members = view.members.get(&collection).unwrap_or(&none);
         let photos: BTreeSet<i64> = gallery.images.keys().copied().collect();
         let missing: Vec<i64> = photos.difference(members).copied().collect();
-        tree.change("add_to_collection", collection, &missing)?;
+        tree.change("add_to_collection", collection, &missing)
+            .map_err(ObserveError::Other)?;
         if !missing.is_empty() {
             let name = work.places.get(&collection).unwrap_or(&path);
             done.added.insert(show(name), names(&view, &missing));
         }
     }
-    ledger.ready(&tree.id(&view), Some(&placed)).map_err(told)?;
+    ledger
+        .ready(&tree.id(&view), rev, Some(&placed))
+        .map_err(ledger_err)?;
     done.at = unix_time(SystemTime::now());
     Ok(done)
 }
@@ -329,33 +428,27 @@ fn own(
     tree: &mut Tree<'_>,
     view: &CatalogView,
     ledger: &dyn Ledger,
+    rev: &mut i64,
     name: &str,
     root: i64,
-) -> Result<i64, String> {
+) -> Result<i64, ObserveError> {
     if let Some(list) = plan::own_list(view, name) {
         return Ok(list);
     }
     let list = tree
-        .collection(name, root)?
-        .ok_or_else(|| taken("set", name))?;
+        .collection(name, root)
+        .map_err(ObserveError::Other)?
+        .ok_or_else(|| ObserveError::Other(taken("set", name)))?;
     // Earlier builds had this list and no record of it.
     let earlier = name == plan::EDITED && view.remembered.legacy;
     let free = !view.members.contains_key(&list) || earlier;
     if !free || view.remembered.links.contains_key(&list) {
-        return Err(taken("collection", name));
+        return Err(ObserveError::Other(taken("collection", name)));
     }
-    ledger
-        .own(&tree.id(view), name, list)
-        .map_err(|e| e.to_string())?;
+    *rev = ledger
+        .own(&tree.id(view), *rev, name, list)
+        .map_err(ledger_err)?;
     Ok(list)
-}
-
-/// The catalog read once more, if it is still the same.
-fn again(before: &CatalogView, now: CatalogView) -> Result<CatalogView, String> {
-    let same = before.id == now.id
-        && before.collections == now.collections
-        && before.members == now.members;
-    same.then_some(now).ok_or_else(|| OTHER_CATALOG.into())
 }
 
 fn taken(what: &str, name: &str) -> String {
@@ -598,7 +691,7 @@ impl<'a> Tree<'a> {
     }
 }
 
-const OTHER_CATALOG: &str =
+pub(crate) const OTHER_CATALOG: &str =
     "The open catalog isn't the one that was read, or it just changed. Try again.";
 const UNREADABLE: &str = "RAWmakase's answer couldn't be read.";
 

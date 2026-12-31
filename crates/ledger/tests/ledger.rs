@@ -26,7 +26,7 @@ trait ClaimNow {
 
 impl ClaimNow for Store {
     fn claim_upload(&self, uuid: &str, album: &str, md5: &str) -> Result<Claim, LedgerError> {
-        self.begin_upload(uuid, &album_at(album), "a.jpg", md5, self.mark()?)
+        self.begin_upload(uuid, &album_at(album), "a.jpg", md5, self.mark()?, "nicky")
     }
 
     fn claim_replacement(
@@ -36,7 +36,7 @@ impl ClaimNow for Store {
         before: &str,
         md5: &str,
     ) -> Result<Claim, LedgerError> {
-        self.begin_replacement(uuid, image, None, before, "a.jpg", md5)
+        self.begin_replacement(uuid, image, None, before, "a.jpg", md5, "nicky")
     }
 }
 
@@ -1980,7 +1980,7 @@ fn bytes_that_reached_the_album_after_it_was_listed_are_already_there() {
     let album = album_at("/api/v2/album/ALB1");
     let upload = |uuid: &str, md5: &str, listed: i64| {
         store
-            .begin_upload(uuid, &album, "a.jpg", md5, listed)
+            .begin_upload(uuid, &album, "a.jpg", md5, listed, "nicky")
             .unwrap()
     };
     let image = |key: &str| RemoteImage {
@@ -2041,7 +2041,7 @@ fn bytes_sent_lately_are_there_though_a_listing_misses_them() {
     let album = album_at("/api/v2/album/ALB1");
     let upload = || {
         let mark = store.mark().unwrap();
-        store.begin_upload("u3", &album, "a.jpg", "aaaa", mark)
+        store.begin_upload("u3", &album, "a.jpg", "aaaa", mark, "nicky")
     };
     let replace = |uuid, image| store.claim_replacement(uuid, image, "bbbb", "aaaa");
     assert!(matches!(upload().unwrap(), Claim::AlreadyThere(_)));
@@ -2053,8 +2053,10 @@ fn bytes_sent_lately_are_there_though_a_listing_misses_them() {
     };
     store.abandon(same.id).unwrap();
 
-    // Later on the listing is right, and the image may be gone.
+    // Lag counts from when it settled, not when it started.
     set("UPDATE sends SET started = started - 3601");
+    assert!(matches!(upload().unwrap(), Claim::AlreadyThere(_)));
+    set("UPDATE sends SET settled_at = settled_at - 3601");
     assert!(matches!(upload().unwrap(), Claim::Go(_)));
 }
 
@@ -2297,6 +2299,7 @@ fn a_version_4_ledger_upgrades_and_preserves_unsettled_replacement_with_backup()
             "ABCDEF0123456789ABCDEF0123456789",
             "v5.jpg",
             "11111111111111111111111111111111",
+            "nicky",
         )
         .unwrap()
     else {
@@ -2498,16 +2501,22 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         }
     );
     assert_eq!(v0.remembered, Remembered::default());
-    assert!(store.observe(&v0.id, &Observed::default()).is_err());
-    assert!(store.ready(&v0.id, Some(&Placed::default())).is_err());
+    assert!(
+        store
+            .observe(&v0.id, 0, None, &Observed::default())
+            .is_err()
+    );
+    assert!(store.ready(&v0.id, 0, Some(&Placed::default())).is_err());
     assert!(
         store
             .link(
                 &v0.id,
+                0,
                 10,
                 "/api/v2/album/A1",
                 &["Gallery One".into()],
-                None
+                None,
+                None,
             )
             .is_err()
     );
@@ -2519,7 +2528,15 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     ]);
     assert!(
         store
-            .seed(&v0.id, &dup_links, &BTreeMap::new(), &BTreeMap::new())
+            .seed(
+                &v0.id,
+                0,
+                None,
+                &dup_links,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
             .is_err()
     );
     assert!(!store.view(&rmk).unwrap().remembered.known);
@@ -2531,26 +2548,37 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     ]);
     let lists = BTreeMap::from([("Needs publishing".to_string(), 12)]);
     let initial_aside = BTreeMap::from([(10, BTreeSet::from([1, 2])), (11, BTreeSet::from([3]))]);
-    store
-        .seed(&v0.id, &initial_links, &initial_aside, &lists)
+    let mut rev = store
+        .seed(
+            &v0.id,
+            v0.remembered.revision,
+            None,
+            &initial_links,
+            &initial_aside,
+            &lists,
+            &BTreeMap::new(),
+        )
         .unwrap();
 
     let v1 = store.view(&rmk).unwrap();
     assert!(!v1.remembered.known, "no refresh has finished");
     assert!(!v1.remembered.ready);
+    assert_eq!(v1.remembered.revision, rev);
     assert_eq!(v1.remembered.links, initial_links);
     assert_eq!(v1.remembered.aside, initial_aside);
-    assert!(v1.remembered.seen.is_empty());
-    assert!(v1.remembered.listed.is_empty());
+    assert!(v1.remembered.list_known.is_empty());
     assert!(v1.remembered.marked.is_empty());
 
-    // View of another catalog path leaves remembered at default.
+    // View of another catalog path leaves remembered empty except its revision.
     assert_eq!(
         store.view(&other_rmk).unwrap().remembered,
-        Remembered::default()
+        Remembered {
+            revision: rev,
+            ..Default::default()
+        }
     );
 
-    // Refusals for wrong path and backwards counts on observe, ready, link.
+    // Refusals for wrong path, backwards counts, and stale revision on observe, ready, link.
     let wrong_path = CatalogId {
         path: other_rmk.clone(),
         collections: 20,
@@ -2567,16 +2595,24 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         photos: 29,
     };
     for bad in [&wrong_path, &lower_cols, &lower_photos] {
-        assert!(store.observe(bad, &Observed::default()).is_err());
-        assert!(store.ready(bad, None).is_err());
+        assert!(store.observe(bad, rev, None, &Observed::default()).is_err());
+        assert!(store.ready(bad, rev, None).is_err());
         assert!(
             store
-                .link(bad, 12, "/api/v2/album/A3", &["Gallery Three".into()], None)
+                .link(
+                    bad,
+                    rev,
+                    12,
+                    "/api/v2/album/A3",
+                    &["Gallery Three".into()],
+                    None,
+                    None,
+                )
                 .is_err()
         );
     }
 
-    // Observe advances counts, releases one aside photo, adds mark, sets seen & listed.
+    // Observe advances counts, releases one aside photo, adds mark, sets list_known.
     let cat_adv = CatalogId {
         path: rmk.clone(),
         collections: 21,
@@ -2588,14 +2624,15 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         links: BTreeMap::new(),
         released: BTreeMap::from([(10, BTreeSet::from([1]))]),
         marked: BTreeSet::from([2]),
-        seen: BTreeMap::from([(10, BTreeSet::from([1, 2])), (11, BTreeSet::from([3]))]),
-        listed: BTreeSet::from([1, 2]),
+        unmarked: BTreeSet::new(),
+        list_known: BTreeMap::from([(10, BTreeSet::from([1, 2])), (11, BTreeSet::from([3]))]),
     };
-    store.observe(&cat_adv, &obs1).unwrap();
+    rev = store.observe(&cat_adv, rev, None, &obs1).unwrap();
 
     // Catalog's own counts (20, 30) are now below recorded (21, 31): only the
-    // plugin's own lists are still told.
+    // plugin's own lists and revision are still told.
     let only_lists = Remembered {
+        revision: rev,
         lists,
         ..Default::default()
     };
@@ -2615,22 +2652,21 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         v2.remembered.aside,
         BTreeMap::from([(10, BTreeSet::from([2])), (11, BTreeSet::from([3]))])
     );
-    assert_eq!(v2.remembered.seen, obs1.seen);
-    assert_eq!(v2.remembered.listed, BTreeSet::from([1, 2]));
+    assert_eq!(v2.remembered.list_known, obs1.list_known);
     assert_eq!(v2.remembered.marked, BTreeSet::from([2]));
 
     // A second observe with marked adds to marks rather than replacing them,
-    // and gone wipes links, aside, and seen before links are inserted (freeing A1 for col 12).
+    // and gone wipes links, aside, and list_known before links are inserted (freeing A1 for col 12).
     let obs2 = Observed {
         aside: BTreeMap::new(),
         gone: BTreeSet::from([10]),
         links: BTreeMap::from([(12, "/api/v2/album/A1".into())]),
         released: BTreeMap::new(),
         marked: BTreeSet::from([3]),
-        seen: BTreeMap::from([(11, BTreeSet::from([3]))]),
-        listed: BTreeSet::from([3]),
+        unmarked: BTreeSet::new(),
+        list_known: BTreeMap::from([(11, BTreeSet::from([3]))]),
     };
-    store.observe(&cat_adv, &obs2).unwrap();
+    rev = store.observe(&cat_adv, rev, None, &obs2).unwrap();
     let v3 = store.view(&rmk).unwrap();
     assert_eq!(
         v3.remembered.links,
@@ -2644,21 +2680,20 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         BTreeMap::from([(11, BTreeSet::from([3]))])
     );
     assert_eq!(
-        v3.remembered.seen,
+        v3.remembered.list_known,
         BTreeMap::from([(11, BTreeSet::from([3]))])
     );
-    assert_eq!(v3.remembered.listed, BTreeSet::from([3]));
     assert_eq!(v3.remembered.marked, BTreeSet::from([2, 3]));
 
-    // unmark clears a photo by UUID.
+    // unmark clears a photo by UUID and bumps the revision.
     store.unmark("u2").unwrap();
-    assert_eq!(
-        store.view(&rmk).unwrap().remembered.marked,
-        BTreeSet::from([3])
-    );
+    let v_unmarked = store.view(&rmk).unwrap();
+    assert_eq!(v_unmarked.remembered.marked, BTreeSet::from([3]));
+    assert!(v_unmarked.remembered.revision > rev);
+    rev = v_unmarked.remembered.revision;
 
     // Failed observe (album already linked to another collection, or collection already linked
-    // to another album) changes NOTHING at all (counts, gone, links, released, marked, seen, listed).
+    // to another album) changes NOTHING at all (counts, gone, links, released, marked, list_known).
     let cat_bumped = CatalogId {
         path: rmk.clone(),
         collections: 25,
@@ -2670,64 +2705,87 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         links: BTreeMap::from([(13, "/api/v2/album/A1".into())]), // A1 taken by col 12!
         released: BTreeMap::from([(11, BTreeSet::from([3]))]),
         marked: BTreeSet::from([1]),
-        seen: BTreeMap::new(),
-        listed: BTreeSet::new(),
+        unmarked: BTreeSet::new(),
+        list_known: BTreeMap::new(),
     };
-    assert!(store.observe(&cat_bumped, &bad_album_taken).is_err());
+    assert!(
+        store
+            .observe(&cat_bumped, rev, None, &bad_album_taken)
+            .is_err()
+    );
 
     let bad_col_taken = Observed {
         links: BTreeMap::from([(11, "/api/v2/album/NEW".into())]), // col 11 taken by A2!
         marked: BTreeSet::from([1]),
         ..Default::default()
     };
-    assert!(store.observe(&cat_bumped, &bad_col_taken).is_err());
+    assert!(
+        store
+            .observe(&cat_bumped, rev, None, &bad_col_taken)
+            .is_err()
+    );
 
     // State and recorded counts remain exactly as before the failed observes.
     let v_after_fail = store.view(&rmk).unwrap();
     assert_eq!(v_after_fail.remembered.links.len(), 2);
     assert_eq!(v_after_fail.remembered.links, v3.remembered.links);
     assert_eq!(v_after_fail.remembered.aside, v3.remembered.aside);
-    assert_eq!(v_after_fail.remembered.seen, v3.remembered.seen);
-    assert_eq!(v_after_fail.remembered.listed, v3.remembered.listed);
+    assert_eq!(v_after_fail.remembered.list_known, v3.remembered.list_known);
     assert_eq!(v_after_fail.remembered.marked, BTreeSet::from([3]));
 
     // link refusals on both sides (collection taken, album taken), then valid link & ready.
     assert!(
         store
-            .link(&cat_adv, 11, "/api/v2/album/OTHER", &["Other".into()], None)
+            .link(
+                &cat_adv,
+                rev,
+                11,
+                "/api/v2/album/OTHER",
+                &["Other".into()],
+                None,
+                None,
+            )
             .is_err()
     );
     assert!(
         store
-            .link(&cat_adv, 99, "/api/v2/album/A1", &["Dup".into()], None)
+            .link(
+                &cat_adv,
+                rev,
+                99,
+                "/api/v2/album/A1",
+                &["Dup".into()],
+                None,
+                None,
+            )
             .is_err()
     );
-    store
+    rev = store
         .link(
             &cat_adv,
+            rev,
             13,
             "/api/v2/album/EMPTY",
             &["Trips".into(), "Empty Gallery".into()],
             None,
+            None,
         )
         .unwrap();
-    // What a refresh is about to put in a list counts as seen, and what it
+    // What a refresh is about to put in a list counts as known, and what it
     // leaves there takes the place of that once it is done.
-    store
-        .placing(&cat_adv, 12, &BTreeSet::from([1, 2]))
+    rev = store
+        .placing(&cat_adv, rev, 12, &BTreeSet::from([1, 2]))
         .unwrap();
-    let seen = |list| store.view(&rmk).unwrap().remembered.seen[&list].clone();
-    assert_eq!((seen(12), seen(11)), ([1, 2].into(), [3].into()));
+    let known = |list| store.view(&rmk).unwrap().remembered.list_known[&list].clone();
+    assert_eq!((known(12), known(11)), ([1, 2].into(), [3].into()));
     let placed = Placed {
         lists: BTreeMap::from([(12, BTreeSet::from([2]))]),
-        listed: BTreeSet::from([2]),
     };
-    store.ready(&cat_adv, Some(&placed)).unwrap();
-    assert_eq!((seen(12), seen(11)), ([2].into(), [3].into()));
+    rev = store.ready(&cat_adv, rev, Some(&placed)).unwrap();
+    assert_eq!((known(12), known(11)), ([2].into(), [3].into()));
 
     let v4 = store.view(&rmk).unwrap();
     assert!(v4.remembered.ready);
-    assert_eq!(v4.remembered.listed, placed.listed);
     assert_eq!(
         v4.remembered.links.get(&13).map(String::as_str),
         Some("/api/v2/album/EMPTY")
@@ -2749,6 +2807,9 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     store
         .seed(
             &cat_adv,
+            rev,
+            None,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2759,8 +2820,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     assert!(!v5.remembered.ready);
     assert!(v5.remembered.links.is_empty());
     assert!(v5.remembered.aside.is_empty());
-    assert!(v5.remembered.seen.is_empty());
-    assert!(v5.remembered.listed.is_empty());
+    assert!(v5.remembered.list_known.is_empty());
     assert!(v5.remembered.marked.is_empty());
 }
 
@@ -2810,7 +2870,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
         };
         handles.push(thread::spawn(move || {
             store
-                .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring")
+                .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring", "nicky")
                 .unwrap()
         }));
     }
@@ -2832,7 +2892,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
 
     // Same parent & name with a different kind (folder = true) is independent.
     let CreationClaim::Go(folder_creation) = store_a
-        .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring")
+        .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring", "nicky")
         .unwrap()
     else {
         panic!("expected Go for folder with same parent/name as gallery");
@@ -2858,7 +2918,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
     );
     assert_eq!(
         reopened
-            .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring")
+            .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring", "nicky")
             .unwrap(),
         CreationClaim::Unsettled(gallery_creation.clone())
     );
@@ -2882,7 +2942,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
     // After settling, a new creation for the same (parent, folder, name) succeeds.
     assert!(matches!(
         reopened
-            .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring")
+            .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring", "nicky")
             .unwrap(),
         CreationClaim::Go(_)
     ));
@@ -3181,12 +3241,22 @@ fn approved_import_moves_marks_with_remapped_uuids() {
 
     // Seed v1 and mark photo 1 (old-1).
     let v1 = store.view(&rmk_v1).unwrap();
-    store
-        .seed(&v1.id, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
+    let rev = store
+        .seed(
+            &v1.id,
+            v1.remembered.revision,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
         .unwrap();
     store
         .observe(
             &v1.id,
+            rev,
+            None,
             &Observed {
                 marked: BTreeSet::from([1]),
                 ..Default::default()
@@ -3247,35 +3317,236 @@ fn a_link_settles_its_creation_and_a_catalog_from_before_is_refused() {
         collections,
         photos: 9,
     };
-    store
-        .seed(&id(5), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
+    let rev = store
+        .seed(
+            &id(5),
+            0,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
         .unwrap();
-    store.own(&id(6), "Needs publishing", 6).unwrap();
-    let go = |folder| match store.begin_creation("/api/v2/node/P", "Lisbon", folder, "Lisbon") {
+    let rev = store.own(&id(6), rev, "Needs publishing", 6).unwrap();
+    let go = |folder| match store.begin_creation(
+        "/api/v2/node/P",
+        "Lisbon",
+        folder,
+        "Lisbon",
+        "nicky",
+    ) {
         Ok(CreationClaim::Go(creation)) => creation.id,
         other => panic!("{other:?}"),
     };
     let gallery = go(false);
-    let link = |at, collection, album| {
+    let link = |at, rev, collection, album| {
         store.link(
             &id(at),
+            rev,
             collection,
             album,
             &["Lisbon".into()],
             Some(gallery),
+            Some("nicky"),
         )
     };
     // From before the last collection was made, and already another's.
-    assert!(link(5, 7, "/api/v2/album/L").is_err());
+    assert!(link(5, rev, 7, "/api/v2/album/L").is_err());
     assert_eq!(store.unsettled_creations().unwrap().len(), 1);
-    link(7, 7, "/api/v2/album/L").unwrap();
+    let rev = link(7, rev, 7, "/api/v2/album/L").unwrap();
     assert!(store.unsettled_creations().unwrap().is_empty());
-    assert!(link(7, 8, "/api/v2/album/L").is_err());
+    assert!(link(7, rev, 8, "/api/v2/album/L").is_err());
 
     // SmugMug may not list it yet, so it isn't created again.
-    let again = store.begin_creation("/api/v2/node/P", "Lisbon", false, "Lisbon");
+    let again = store.begin_creation("/api/v2/node/P", "Lisbon", false, "Lisbon", "nicky");
     assert_eq!(again.unwrap(), CreationClaim::Recent);
     // One that was never made may be tried at once.
     store.settle_creation(go(true), false).unwrap();
     go(true);
+}
+
+#[test]
+fn stale_revision_changed_catalog_and_atomic_owner_claims() {
+    let dir = TempDir::new().unwrap();
+    let rmk = dir.path().join("cat.rawmakase");
+    create_rawmakase_catalog(&rmk, true, &[RmkPhoto::simple(1, "/p/", "", "A.NEF", "u1")]);
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute_batch(VIEW_TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO collections (id, name, parent, kind) VALUES
+                (10, 'Trip', NULL, 'com.adobe.ag.library.collection'),
+                (11, 'Needs publishing', NULL, 'com.adobe.ag.library.collection');",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let v0 = store.view(&rmk).unwrap();
+
+    // Mutate catalog after v0 was read: seed with v0's fingerprint must fail before committing.
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute("INSERT INTO collection_photos VALUES (10, 1)", [])
+            .unwrap();
+    }
+    let err = store
+        .seed(
+            &v0.id,
+            v0.remembered.revision,
+            Some(&v0.fingerprint),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(err.is::<contract::StaleCatalog>(), "{err}");
+    assert_eq!(store.view(&rmk).unwrap().remembered.revision, 0);
+
+    // Fresh view seeds cleanly (rev 0 -> 1).
+    let v1 = store.view(&rmk).unwrap();
+    let rev1 = store
+        .seed(
+            &v1.id,
+            v1.remembered.revision,
+            Some(&v1.fingerprint),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(rev1, 1);
+
+    // Stale revision (0) is refused by seed, observe, own, placing, link, and ready.
+    assert!(
+        store
+            .seed(
+                &v1.id,
+                0,
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+    assert!(
+        store
+            .observe(&v1.id, 0, None, &Observed::default())
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+    assert!(
+        store
+            .own(&v1.id, 0, "Needs publishing", 11)
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+    assert!(
+        store
+            .placing(&v1.id, 0, 11, &BTreeSet::from([1]))
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+    assert!(
+        store
+            .link(
+                &v1.id,
+                0,
+                10,
+                "/api/v2/album/A1",
+                &["Trip".into()],
+                None,
+                None,
+            )
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+    assert!(
+        store
+            .ready(&v1.id, 0, None)
+            .unwrap_err()
+            .is::<contract::StaleRevision>()
+    );
+
+    // Mutate catalog after v1: observe with v1's fingerprint must fail before committing.
+    {
+        let conn = Connection::open(&rmk).unwrap();
+        conn.execute("INSERT INTO collection_photos VALUES (11, 1)", [])
+            .unwrap();
+    }
+    let err = store
+        .observe(
+            &v1.id,
+            rev1,
+            Some(&v1.fingerprint),
+            &Observed {
+                aside: BTreeMap::from([(10, BTreeSet::from([1]))]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(err.is::<contract::StaleCatalog>(), "{err}");
+    let after = store.view(&rmk).unwrap();
+    assert_eq!(after.remembered.revision, rev1);
+    assert!(after.remembered.aside.is_empty());
+
+    // Refused replacement (image missing) must NOT claim owner.
+    assert_eq!(
+        store
+            .begin_replacement(
+                "u1",
+                "/api/v2/image/NOPE",
+                None,
+                "aa",
+                "a.jpg",
+                "bb",
+                "alice"
+            )
+            .unwrap(),
+        Claim::Changed
+    );
+    assert_eq!(store.owner().unwrap(), None);
+
+    // First actual claim (begin_upload -> Go) claims owner atomically; wrong owner is refused.
+    let Claim::Go(send) = store
+        .begin_upload(
+            "u1",
+            &album_at("/api/v2/album/A1"),
+            "a.jpg",
+            "aa",
+            0,
+            "alice",
+        )
+        .unwrap()
+    else {
+        panic!("expected Go");
+    };
+    assert_eq!(store.owner().unwrap().as_deref(), Some("alice"));
+    assert!(
+        store
+            .begin_creation("/api/v2/node/P", "Trip", false, "Trip", "bob")
+            .unwrap_err()
+            .is::<contract::WrongOwner>()
+    );
+    assert!(
+        store
+            .link(
+                &after.id,
+                after.remembered.revision,
+                10,
+                "/api/v2/album/A1",
+                &["Trip".into()],
+                None,
+                Some("bob"),
+            )
+            .unwrap_err()
+            .is::<contract::WrongOwner>()
+    );
+    store.abandon(send.id).unwrap();
 }
