@@ -478,7 +478,7 @@ impl Inner {
                 Ok(done) => (Level::Info, done),
                 Err(why) => (Level::Error, why),
             };
-            let text = inner.redactor.line(&format!("SmugMug: {text}"), MAX_TOLD);
+            let text = inner.redactor.line(text, MAX_TOLD);
             // Sent apart: the app may answer only once the state is free.
             if !inner.quitting.load(Ordering::Relaxed) {
                 std::thread::spawn(move || host.notify(level, &text));
