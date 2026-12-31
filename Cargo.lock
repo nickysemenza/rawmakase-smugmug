@@ -905,6 +905,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1565,7 +1571,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "smugmug"
 version = "0.11.0"
-source = "git+https://github.com/nickysemenza/smugmug_rs?rev=f309db8a487bc2065c7e210d86d1a90a41d76fc4#f309db8a487bc2065c7e210d86d1a90a41d76fc4"
+source = "git+https://github.com/nickysemenza/smugmug_rs?rev=5d502c150b548c2e1c3c2917b8c2049f9c884bf4#5d502c150b548c2e1c3c2917b8c2049f9c884bf4"
 dependencies = [
  "async-stream",
  "base64",
@@ -1575,7 +1581,7 @@ dependencies = [
  "hmac",
  "jiff",
  "log",
- "md-5",
+ "md5",
  "num_enum",
  "rand",
  "reqwest",
