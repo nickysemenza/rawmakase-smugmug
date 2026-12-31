@@ -1,13 +1,14 @@
 use crate::{USER_AGENT, build_runtime, map_error, map_send_error, run_cancellable};
 use contract::{
-    AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
+    AccessToken, Album, ApiKey, Child, ChildKind, FoundImage, Held, Privacy, RemoteImage, Saved,
+    SmugError, SmugMug,
 };
 use futures::{StreamExt, pin_mut};
 use smugmug_api::v2::{
-    API_ORIGIN, Album as ApiAlbum, Client as ApiClient, ClientOrigins, CreateAlbumProps, Creds,
-    Image, PrivacyLevel, RequestOutcome, SmugMugError, UPLOAD_ORIGIN, UploadRequest, UploadTarget,
-    User,
+    API_ORIGIN, Client as ApiClient, ClientOrigins, Creds, Image, RequestOutcome, SmugMugError,
+    UPLOAD_ORIGIN, UploadRequest, UploadTarget, User,
 };
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io;
@@ -22,6 +23,8 @@ const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
 /// holds, in units of the retry base: 5, 10, 20 and 40 seconds.
 const SETTLING: [u32; 4] = [25, 50, 100, 200];
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Page size requested when walking complete listings with `start` and `count`.
+const LIST_PAGE_SIZE: u64 = 200;
 
 /// How long to wait for an answer to a read, or for a whole file to move.
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(120);
@@ -372,6 +375,221 @@ fn parse_album_uri(uri: &str) -> Option<&str> {
     is_valid_key(key).then_some(key)
 }
 
+/// Parses `/api/v2/node/<alphanumeric id>` into `<id>`.
+fn parse_node_uri(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix("/api/v2/node/")?;
+    is_valid_key(id).then_some(id)
+}
+
+fn parse_privacy(raw: Option<&str>) -> Privacy {
+    match raw {
+        Some("Public") => Privacy::Public,
+        Some("Unlisted") => Privacy::Unlisted,
+        Some("Private") => Privacy::Private,
+        _ => Privacy::Unknown,
+    }
+}
+
+fn as_object<'a>(
+    val: &'a serde_json::Value,
+    what: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+    val.as_object()
+        .ok_or_else(|| format!("{what} is not a JSON object"))
+}
+
+fn req_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{what} missing string field {key}"))
+}
+
+fn opt_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<&'a str>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("{what} field {key} is not a string")),
+    }
+}
+
+fn req_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<bool, String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| format!("{what} missing boolean field {key}"))
+}
+
+fn opt_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{what} field {key} is not a boolean")),
+    }
+}
+
+fn opt_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => val
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{what} field {key} is not a non-negative integer")),
+    }
+}
+
+struct ApiPages {
+    total: Option<u64>,
+    start: Option<u64>,
+    count: Option<u64>,
+}
+
+struct RawPage {
+    items: Option<Vec<serde_json::Value>>,
+    pages: Option<ApiPages>,
+}
+
+impl RawPage {
+    fn parse(response: serde_json::Value, list_key: &str, kind: &str) -> Result<Self, String> {
+        let mut obj = match response {
+            serde_json::Value::Object(map) => map,
+            _ => return Err(format!("{kind} listing Response is not a JSON object")),
+        };
+        let items = match obj.remove(list_key) {
+            None => None,
+            Some(serde_json::Value::Array(arr)) => Some(arr),
+            Some(_) => return Err(format!("{kind} listing field {list_key} is not an array")),
+        };
+        let pages = match obj.remove("Pages") {
+            None => None,
+            Some(serde_json::Value::Object(p)) => Some(ApiPages {
+                total: opt_u64(&p, "Total", "Pages")?,
+                start: opt_u64(&p, "Start", "Pages")?,
+                count: opt_u64(&p, "Count", "Pages")?,
+            }),
+            Some(_) => return Err(format!("{kind} listing field Pages is not an object")),
+        };
+        Ok(Self { items, pages })
+    }
+}
+
+#[derive(Default)]
+struct ApiNodeUris {
+    album: Option<String>,
+    parent_node: Option<String>,
+}
+
+struct ApiNode {
+    uri: String,
+    name: String,
+    node_type: String,
+    privacy: Option<String>,
+    node_id: String,
+    web_uri: Option<String>,
+    is_root: Option<bool>,
+    uris: ApiNodeUris,
+}
+
+impl ApiNode {
+    fn parse(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = as_object(val, "Node")?;
+        let uri = req_str(obj, "Uri", "Node")?.to_string();
+        let name = req_str(obj, "Name", "Node")?.to_string();
+        let node_type = req_str(obj, "Type", "Node")?.to_string();
+        if node_type.is_empty() {
+            return Err("Node has empty Type".to_string());
+        }
+        let node_id = req_str(obj, "NodeID", "Node")?.to_string();
+        let privacy = opt_str(obj, "Privacy", "Node")?.map(ToOwned::to_owned);
+        let web_uri = opt_str(obj, "WebUri", "Node")?.map(ToOwned::to_owned);
+        let is_root = opt_bool(obj, "IsRoot", "Node")?;
+        let uris = match obj.get("Uris") {
+            None | Some(serde_json::Value::Null) => ApiNodeUris::default(),
+            Some(serde_json::Value::Object(u)) => ApiNodeUris {
+                album: opt_str(u, "Album", "Node.Uris")?.map(ToOwned::to_owned),
+                parent_node: opt_str(u, "ParentNode", "Node.Uris")?.map(ToOwned::to_owned),
+            },
+            Some(_) => return Err("Node.Uris is not a JSON object".to_string()),
+        };
+        Ok(Self {
+            uri,
+            name,
+            node_type,
+            privacy,
+            node_id,
+            web_uri,
+            is_root,
+            uris,
+        })
+    }
+}
+
+struct ApiAlbumImage {
+    uri: String,
+    image_key: String,
+    web_uri: Option<String>,
+    file_name: Option<String>,
+    archived_md5: Option<String>,
+    is_processing: bool,
+    is_video: bool,
+}
+
+impl ApiAlbumImage {
+    fn parse(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = as_object(val, "AlbumImage")?;
+        Ok(Self {
+            uri: req_str(obj, "Uri", "AlbumImage")?.to_string(),
+            image_key: req_str(obj, "ImageKey", "AlbumImage")?.to_string(),
+            web_uri: opt_str(obj, "WebUri", "AlbumImage")?.map(ToOwned::to_owned),
+            file_name: opt_str(obj, "FileName", "AlbumImage")?.map(ToOwned::to_owned),
+            archived_md5: opt_str(obj, "ArchivedMD5", "AlbumImage")?.map(ToOwned::to_owned),
+            is_processing: req_bool(obj, "Processing", "AlbumImage")?,
+            is_video: req_bool(obj, "IsVideo", "AlbumImage")?,
+        })
+    }
+}
+
+struct ApiAlbumSummary {
+    uri: String,
+    album_key: String,
+    name: String,
+    web_uri: String,
+    privacy: Option<String>,
+}
+
+impl ApiAlbumSummary {
+    fn parse(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = as_object(val, "Album")?;
+        Ok(Self {
+            uri: req_str(obj, "Uri", "Album")?.to_string(),
+            album_key: req_str(obj, "AlbumKey", "Album")?.to_string(),
+            name: req_str(obj, "Name", "Album")?.to_string(),
+            web_uri: opt_str(obj, "WebUri", "Album")?
+                .unwrap_or_default()
+                .to_string(),
+            privacy: opt_str(obj, "Privacy", "Album")?.map(ToOwned::to_owned),
+        })
+    }
+}
+
 /// Checks that `album_image_uri` is `/api/v2/album/<expected_album_key>/image/<expected_image_key>[-<digits>]`.
 fn album_image_uri_matches(
     album_image_uri: &str,
@@ -423,8 +641,346 @@ fn verify_image_identity(
 }
 
 impl Client {
-    /// Lists non-video photos in `album` whose album-image URI names `album`
-    /// and the same image key, optionally filtered by `md5_filter`.
+    fn api_endpoint(&self, uri: &str) -> String {
+        format!("{}{}", self.api.origins().api.trim_end_matches('/'), uri)
+    }
+
+    /// Reads a JSON API payload with retries. Because nothing is sent, any
+    /// `Uncertain` error from the underlying transport is downgraded to `Unreachable`.
+    async fn read_json_safe(
+        &self,
+        stop: &AtomicBool,
+        uri: &str,
+        params: &[(&str, &str)],
+    ) -> Result<serde_json::Value, SmugError> {
+        let url = self.api_endpoint(uri);
+        let resp = self
+            .read(stop, || async {
+                self.api
+                    .get::<serde_json::Value>(&url, Some(params))
+                    .await?
+                    .payload
+                    .ok_or(SmugMugError::ResponseMissing())
+            })
+            .await;
+        match resp {
+            Ok(val) => Ok(val),
+            Err(SmugError::Uncertain(why)) => Err(SmugError::Unreachable(why)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Walks every page of a listing using explicit `start` and `count` queries,
+    /// failing with an `Uncertain`-free error unless every page, offset, count,
+    /// total and row checks out.
+    async fn fetch_complete_listing<T, F>(
+        &self,
+        uri: &str,
+        list_key: &str,
+        kind: &str,
+        stop: &AtomicBool,
+        mut parse_row: F,
+    ) -> Result<Vec<T>, SmugError>
+    where
+        F: FnMut(serde_json::Value, &mut HashSet<String>) -> Result<Option<T>, SmugError>,
+    {
+        let count_str = LIST_PAGE_SIZE.to_string();
+        let mut expected_start: u64 = 1;
+        let mut expected_total: Option<u64> = None;
+        let mut seen_rows: u64 = 0;
+        let mut seen_keys = HashSet::new();
+        let mut out = Vec::new();
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(SmugError::Cancelled);
+            }
+            let start_str = expected_start.to_string();
+            let params = [
+                ("start", start_str.as_str()),
+                ("count", count_str.as_str()),
+                ("_verbosity", "1"),
+            ];
+            let payload = self.read_json_safe(stop, uri, &params).await?;
+            let RawPage { items, pages } =
+                RawPage::parse(payload, list_key, kind).map_err(SmugError::Unreachable)?;
+
+            // An empty gallery or folder omits the list key; accept that as complete
+            // only on page 1 when `Total == 0` or both list and `Pages` are absent.
+            if expected_start == 1 {
+                match (&items, &pages) {
+                    (None, None) => return Ok(Vec::new()),
+                    (Some(rows), None) => {
+                        return Err(SmugError::Unreachable(format!(
+                            "{kind} listing returned {} rows without Pages",
+                            rows.len()
+                        )));
+                    }
+                    (_, Some(p)) if p.total == Some(0) => {
+                        if items.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                            return Err(SmugError::Unreachable(format!(
+                                "{kind} listing returned rows despite Pages.Total == 0"
+                            )));
+                        }
+                        if p.count.is_some_and(|c| c != 0) {
+                            return Err(SmugError::Unreachable(format!(
+                                "{kind} listing reported non-zero Pages.Count with Pages.Total == 0"
+                            )));
+                        }
+                        if p.start.is_some_and(|s| s != 1 && s != 0) {
+                            return Err(SmugError::Unreachable(format!(
+                                "{kind} listing started at {:?} instead of 1",
+                                p.start
+                            )));
+                        }
+                        return Ok(Vec::new());
+                    }
+                    _ => {}
+                }
+            }
+
+            let Some(p) = pages else {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} is missing Pages"
+                )));
+            };
+            let Some(page_total) = p.total else {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} is missing Pages.Total"
+                )));
+            };
+            let Some(page_start) = p.start else {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} is missing Pages.Start"
+                )));
+            };
+            let Some(page_count) = p.count else {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} is missing Pages.Count"
+                )));
+            };
+
+            if let Some(prev_total) = expected_total {
+                if page_total != prev_total {
+                    return Err(SmugError::Unreachable(format!(
+                        "{kind} listing total changed from {prev_total} to {page_total}"
+                    )));
+                }
+            } else {
+                expected_total = Some(page_total);
+            }
+
+            if page_start != expected_start {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page started at {page_start} instead of {expected_start}"
+                )));
+            }
+
+            let Some(rows) = items else {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} came back empty early (got {seen_rows} of {page_total})"
+                )));
+            };
+            if rows.is_empty() || page_count == 0 {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} came back empty early (got {seen_rows} of {page_total})"
+                )));
+            }
+            if rows.len() as u64 != page_count {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing page at start={expected_start} had {} rows but Pages.Count was {page_count}",
+                    rows.len()
+                )));
+            }
+
+            let new_seen = seen_rows.checked_add(page_count).ok_or_else(|| {
+                SmugError::Unreachable(format!("{kind} listing count overflowed"))
+            })?;
+            if new_seen > page_total {
+                return Err(SmugError::Unreachable(format!(
+                    "{kind} listing returned {new_seen} rows, more than Pages.Total ({page_total})"
+                )));
+            }
+
+            for raw in rows {
+                if let Some(item) = parse_row(raw, &mut seen_keys)? {
+                    out.push(item);
+                }
+            }
+
+            seen_rows = new_seen;
+            if seen_rows == page_total {
+                return Ok(out);
+            }
+
+            expected_start = expected_start.checked_add(page_count).ok_or_else(|| {
+                SmugError::Unreachable(format!("{kind} listing start offset overflowed"))
+            })?;
+        }
+    }
+
+    async fn fetch_children(&self, node: &str, stop: &AtomicBool) -> Result<Vec<Child>, SmugError> {
+        let uri = format!("{node}!children");
+        self.fetch_complete_listing(&uri, "Node", "folder children", stop, |raw, seen_keys| {
+            let child = ApiNode::parse(&raw).map_err(SmugError::Unreachable)?;
+            let Some(uri_id) = parse_node_uri(&child.uri) else {
+                return Err(SmugError::Unreachable(format!(
+                    "child node has invalid URI: {}",
+                    child.uri
+                )));
+            };
+            if !is_valid_key(&child.node_id) || uri_id != child.node_id {
+                return Err(SmugError::Unreachable(format!(
+                    "child node {} has NodeID {} that does not fit its URI",
+                    child.uri, child.node_id
+                )));
+            }
+            if let Some(ref actual_parent) = child.uris.parent_node
+                && actual_parent != node
+            {
+                return Err(SmugError::Unreachable(format!(
+                    "child node {} belongs to {actual_parent} instead of {node}",
+                    child.uri
+                )));
+            }
+            if !seen_keys.insert(child.node_id.clone()) {
+                return Err(SmugError::Unreachable(format!(
+                    "child node {} appeared twice in {node}",
+                    child.node_id
+                )));
+            }
+
+            let what = match child.node_type.as_str() {
+                "Folder" => ChildKind::Folder,
+                "Album" => {
+                    let Some(album_uri) = child.uris.album.as_deref() else {
+                        return Err(SmugError::Unreachable(format!(
+                            "gallery node {} is missing Uris.Album",
+                            child.uri
+                        )));
+                    };
+                    if parse_album_uri(album_uri).is_none() {
+                        return Err(SmugError::Unreachable(format!(
+                            "gallery node {} has invalid album URI: {album_uri}",
+                            child.uri
+                        )));
+                    }
+                    ChildKind::Gallery {
+                        album: Album {
+                            uri: album_uri.to_string(),
+                            name: child.name.clone(),
+                            url: child.web_uri.unwrap_or_default(),
+                        },
+                        privacy: parse_privacy(child.privacy.as_deref()),
+                    }
+                }
+                _ => ChildKind::Other,
+            };
+
+            Ok(Some(Child {
+                node: child.uri,
+                name: child.name,
+                what,
+            }))
+        })
+        .await
+    }
+
+    /// Sends one non-idempotent POST to create a child node under `parent`.
+    /// Never retried; any failure SmugMug didn't answer as a refusal is `Uncertain`.
+    async fn post_child_node(
+        &self,
+        parent: &str,
+        node_type: &str,
+        name: &str,
+        kind: &str,
+        stop: &AtomicBool,
+    ) -> Result<ApiNode, SmugError> {
+        let url = self.api_endpoint(&format!("{parent}!children"));
+        let body = serde_json::to_vec(&serde_json::json!({
+            "Type": node_type,
+            "Name": name,
+            "Privacy": "Unlisted",
+        }))
+        .map_err(|err| SmugError::Refused(format!("encoding {kind} creation request: {err}")))?;
+
+        // Last safe point to cancel before the non-idempotent POST goes out.
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+
+        let post_res = run_cancellable(stop, async {
+            Ok(limited(
+                self.read_limit,
+                self.api
+                    .post::<serde_json::Value>(&url, body, Some(&[("_verbosity", "1")])),
+            )
+            .await)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(SmugMugError::Uncertain(format!(
+                "stopped while creating {kind}"
+            )))
+        });
+
+        let payload = match post_res {
+            Ok(resp) => resp.payload.ok_or_else(|| {
+                SmugError::Uncertain(format!("{kind} creation reply was missing Response"))
+            })?,
+            Err(err) if err.outcome() == RequestOutcome::Declined => {
+                return Err(map_error(&err));
+            }
+            Err(err) => {
+                return Err(SmugError::Uncertain(format!(
+                    "{kind} creation was not confirmed: {err}"
+                )));
+            }
+        };
+
+        let obj = as_object(&payload, &format!("{kind} creation response"))
+            .map_err(SmugError::Uncertain)?;
+        let node_val = obj.get("Node").ok_or_else(|| {
+            SmugError::Uncertain(format!("{kind} creation reply was missing Node"))
+        })?;
+        ApiNode::parse(node_val).map_err(SmugError::Uncertain)
+    }
+
+    /// Reads back a single JSON object after a creation POST; stopping or any
+    /// failure is `Uncertain` because the POST already went out.
+    async fn read_back_once(
+        &self,
+        uri: &str,
+        stop: &AtomicBool,
+        what: &str,
+        report_url: &str,
+    ) -> Result<serde_json::Value, SmugError> {
+        let url = self.api_endpoint(uri);
+        let readback = run_cancellable(stop, async {
+            Ok(limited(self.read_limit, async {
+                self.api
+                    .get::<serde_json::Value>(&url, Some(&[("_verbosity", "1")]))
+                    .await?
+                    .payload
+                    .ok_or(SmugMugError::ResponseMissing())
+            })
+            .await)
+        })
+        .await;
+
+        match readback {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(SmugError::Uncertain(format!(
+                "created {what} at {report_url} but could not confirm it is unlisted: {err}"
+            ))),
+            Err(_) => Err(SmugError::Uncertain(format!(
+                "created {what} at {report_url} but stopped before confirming it is unlisted"
+            ))),
+        }
+    }
+
+    /// Lists non-video photos in `album` across every page, verifying the listing
+    /// is complete and optionally filtering by `md5_filter`.
     fn list_album_images(
         &self,
         album: &str,
@@ -445,45 +1001,54 @@ impl Client {
             )));
         }
 
-        self.runtime.block_on(async {
-            self.read(stop, || async {
-                let stream = ApiAlbum::images_from_uri(self.api.clone(), album)?;
-                pin_mut!(stream);
-                let mut found = Vec::new();
-                while let Some(item) = stream.next().await {
-                    let img = item?;
-                    if img.is_video {
-                        continue;
-                    }
-                    if !is_valid_key(&img.image_key)
-                        || !album_image_uri_matches(&img.uri, expected_album_key, &img.image_key)
-                    {
-                        continue;
-                    }
-                    let md5 = img
-                        .archived_md5
-                        .as_deref()
-                        .filter(|m| is_valid_md5_hex(m))
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_default();
-                    if let Some(want) = md5_filter
-                        && !md5.eq_ignore_ascii_case(want)
-                    {
-                        continue;
-                    }
-                    found.push(FoundImage {
-                        image: RemoteImage {
-                            uri: img.canonical_image_uri(),
-                            url: img.web_uri,
-                        },
-                        md5,
-                        processing: img.is_processing,
-                    });
+        let uri = format!("{album}!images");
+        self.runtime.block_on(self.fetch_complete_listing(
+            &uri,
+            "AlbumImage",
+            "album images",
+            stop,
+            |raw, seen_keys| {
+                let img = ApiAlbumImage::parse(&raw).map_err(SmugError::Unreachable)?;
+                if !is_valid_key(&img.image_key)
+                    || !album_image_uri_matches(&img.uri, expected_album_key, &img.image_key)
+                {
+                    return Err(SmugError::Unreachable(format!(
+                        "album image {} ({}) does not match album {album}",
+                        img.uri, img.image_key
+                    )));
                 }
-                Ok(found)
-            })
-            .await
-        })
+                if !seen_keys.insert(img.image_key.clone()) {
+                    return Err(SmugError::Unreachable(format!(
+                        "image {} appeared twice in {album}",
+                        img.image_key
+                    )));
+                }
+                // Videos count toward `Pages.Total` above, then stay out of the answer.
+                if img.is_video {
+                    return Ok(None);
+                }
+                let md5 = img
+                    .archived_md5
+                    .as_deref()
+                    .filter(|m| is_valid_md5_hex(m))
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if let Some(want) = md5_filter
+                    && !md5.eq_ignore_ascii_case(want)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(FoundImage {
+                    image: RemoteImage {
+                        uri: format!("/api/v2/image/{}", img.image_key),
+                        url: img.web_uri,
+                    },
+                    md5,
+                    processing: img.is_processing,
+                    name: img.file_name.unwrap_or_default(),
+                }))
+            },
+        ))
     }
 }
 
@@ -529,90 +1094,146 @@ impl SmugMug for Client {
         })
     }
 
-    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError> {
+    fn top_folder(&self, stop: &AtomicBool) -> Result<String, SmugError> {
         if stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled);
         }
+        self.runtime.block_on(async {
+            let auth = self
+                .read_json_safe(stop, "/api/v2!authuser", &[("_verbosity", "1")])
+                .await?;
+            let auth_obj = as_object(&auth, "authuser response").map_err(SmugError::Unreachable)?;
+            let user_val = auth_obj.get("User").ok_or_else(|| {
+                SmugError::Unreachable("authuser response missing User".to_string())
+            })?;
+            let user_obj = as_object(user_val, "User").map_err(SmugError::Unreachable)?;
+            let uris_val = user_obj
+                .get("Uris")
+                .ok_or_else(|| SmugError::Unreachable("authuser User missing Uris".to_string()))?;
+            let uris_obj = as_object(uris_val, "User.Uris").map_err(SmugError::Unreachable)?;
+            let node_uri = req_str(uris_obj, "Node", "User.Uris")
+                .map_err(SmugError::Unreachable)?
+                .to_string();
+            let Some(expected_id) = parse_node_uri(&node_uri) else {
+                return Err(SmugError::Unreachable(format!(
+                    "authuser returned invalid root node URI: {node_uri}"
+                )));
+            };
+
+            let node_payload = self
+                .read_json_safe(stop, &node_uri, &[("_verbosity", "1")])
+                .await?;
+            let node_obj =
+                as_object(&node_payload, "root node response").map_err(SmugError::Unreachable)?;
+            let node_val = node_obj.get("Node").ok_or_else(|| {
+                SmugError::Unreachable("root node response missing Node".to_string())
+            })?;
+            let node = ApiNode::parse(node_val).map_err(SmugError::Unreachable)?;
+            if node.uri != node_uri || node.node_id != expected_id {
+                return Err(SmugError::Unreachable(format!(
+                    "root node {} ({}) did not match {node_uri}",
+                    node.uri, node.node_id
+                )));
+            }
+            if node.node_type != "Folder" || node.is_root != Some(true) {
+                return Err(SmugError::Unreachable(format!(
+                    "node {node_uri} is not the root folder (Type={}, IsRoot={:?})",
+                    node.node_type, node.is_root
+                )));
+            }
+            Ok(node_uri)
+        })
+    }
+
+    fn children(&self, node: &str, stop: &AtomicBool) -> Result<Vec<Child>, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        if parse_node_uri(node).is_none() {
+            return Err(SmugError::Refused(format!("invalid node URI: {node}")));
+        }
+        self.runtime.block_on(self.fetch_children(node, stop))
+    }
+
+    fn create_gallery(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<Album, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        if parse_node_uri(parent).is_none() {
+            return Err(SmugError::Refused(format!("invalid node URI: {parent}")));
+        }
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return Err(SmugError::Refused("album name cannot be empty".to_string()));
+            return Err(SmugError::Refused(
+                "gallery name cannot be empty".to_string(),
+            ));
         }
         self.runtime.block_on(async {
-            let root = self
-                .read(stop, || async {
-                    let user = User::authenticated_user_info(self.api.clone()).await?;
-                    user.node().await
-                })
+            let node = self
+                .post_child_node(parent, "Album", trimmed, "gallery", stop)
                 .await?;
 
-            // Last safe point to cancel before the non-idempotent POST goes out.
-            if stop.load(Ordering::Relaxed) {
-                return Err(SmugError::Cancelled);
-            }
+            let node_url = node
+                .web_uri
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(node.uri.as_str())
+                .to_string();
 
-            let props = CreateAlbumProps {
-                name: trimmed.to_string(),
-                privacy: Some(PrivacyLevel::Unlisted),
-                ..Default::default()
-            };
-
-            let post_res = run_cancellable(stop, async {
-                Ok(limited(self.read_limit, root.create_album_node(props)).await)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(SmugMugError::Uncertain(
-                    "stopped while creating album".into(),
-                ))
-            });
-
-            let node = match post_res {
-                Ok(node) => node,
-                Err(err) if err.outcome() == RequestOutcome::Declined => {
-                    return Err(map_error(&err));
-                }
-                Err(err) => {
-                    return Err(SmugError::Uncertain(format!(
-                        "album creation was not confirmed: {err}"
-                    )));
-                }
-            };
-
-            let node_url = node.web_uri.clone();
-            let Some(expected_uri) = node.album_uri().map(ToOwned::to_owned) else {
+            if parse_node_uri(&node.uri) != Some(node.node_id.as_str()) {
                 return Err(SmugError::Uncertain(format!(
-                    "created album at {node_url} without an album URI"
+                    "created gallery at {node_url} with invalid node URI {} ({})",
+                    node.uri, node.node_id
+                )));
+            }
+            if node.node_type != "Album" {
+                return Err(SmugError::Uncertain(format!(
+                    "created node at {node_url} had Type {} instead of Album",
+                    node.node_type
+                )));
+            }
+            if let Some(ref actual_parent) = node.uris.parent_node
+                && actual_parent != parent
+            {
+                return Err(SmugError::Uncertain(format!(
+                    "created gallery at {node_url} in {actual_parent} instead of {parent}"
+                )));
+            }
+            let Some(expected_uri) = node.uris.album.clone() else {
+                return Err(SmugError::Uncertain(format!(
+                    "created gallery at {node_url} without an album URI"
                 )));
             };
             let Some(expected_key) = parse_album_uri(&expected_uri).map(ToOwned::to_owned) else {
                 return Err(SmugError::Uncertain(format!(
-                    "created album at {node_url} with invalid album URI {expected_uri}"
+                    "created gallery at {node_url} with invalid album URI {expected_uri}"
                 )));
             };
 
             // Read back the album to confirm it is the one just created and is unlisted.
-            let readback = run_cancellable(stop, async {
-                Ok(limited(
-                    self.read_limit,
-                    ApiAlbum::from_uri(self.api.clone(), &expected_uri),
-                )
-                .await)
-            })
-            .await;
-
-            let album = match readback {
-                Ok(Ok(album)) => album,
-                Ok(Err(err)) => {
-                    return Err(SmugError::Uncertain(format!(
-                        "created album at {node_url} but could not confirm it is unlisted: {err}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(SmugError::Uncertain(format!(
-                        "created album at {node_url} but stopped before confirming it is unlisted"
-                    )));
-                }
-            };
+            let payload = self
+                .read_back_once(&expected_uri, stop, "gallery", &node_url)
+                .await?;
+            let obj = as_object(&payload, "album read-back").map_err(|why| {
+                SmugError::Uncertain(format!(
+                    "created gallery at {node_url} but could not read it back: {why}"
+                ))
+            })?;
+            let album_val = obj.get("Album").ok_or_else(|| {
+                SmugError::Uncertain(format!(
+                    "created gallery at {node_url} but read-back missed Album"
+                ))
+            })?;
+            let album = ApiAlbumSummary::parse(album_val).map_err(|why| {
+                SmugError::Uncertain(format!(
+                    "created gallery at {node_url} but could not read it back: {why}"
+                ))
+            })?;
 
             let report_url = if !album.web_uri.is_empty() {
                 album.web_uri.as_str()
@@ -622,13 +1243,13 @@ impl SmugMug for Client {
 
             if album.uri != expected_uri || album.album_key != expected_key {
                 return Err(SmugError::Uncertain(format!(
-                    "read-back album {} at {report_url} did not match created album {expected_uri}",
+                    "read-back gallery {} at {report_url} did not match created gallery {expected_uri}",
                     album.uri
                 )));
             }
-            if !matches!(album.privacy, Some(PrivacyLevel::Unlisted)) {
+            if album.privacy.as_deref() != Some("Unlisted") {
                 return Err(SmugError::Uncertain(format!(
-                    "album at {report_url} was not confirmed unlisted (privacy: {:?})",
+                    "gallery at {report_url} was not confirmed unlisted (privacy: {:?})",
                     album.privacy
                 )));
             }
@@ -638,6 +1259,135 @@ impl SmugMug for Client {
                 name: album.name,
                 url: album.web_uri,
             })
+        })
+    }
+
+    fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<String, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        if parse_node_uri(parent).is_none() {
+            return Err(SmugError::Refused(format!("invalid node URI: {parent}")));
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(SmugError::Refused(
+                "folder name cannot be empty".to_string(),
+            ));
+        }
+        self.runtime.block_on(async {
+            let created = self
+                .post_child_node(parent, "Folder", trimmed, "folder", stop)
+                .await?;
+
+            let created_url = created
+                .web_uri
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(created.uri.as_str())
+                .to_string();
+
+            let Some(created_id) = parse_node_uri(&created.uri).map(ToOwned::to_owned) else {
+                return Err(SmugError::Uncertain(format!(
+                    "created folder at {created_url} with invalid node URI {}",
+                    created.uri
+                )));
+            };
+            if created_id != created.node_id {
+                return Err(SmugError::Uncertain(format!(
+                    "created folder at {created_url} has NodeID {} that does not fit {}",
+                    created.node_id, created.uri
+                )));
+            }
+            if created.node_type != "Folder" {
+                return Err(SmugError::Uncertain(format!(
+                    "created node at {created_url} had Type {} instead of Folder",
+                    created.node_type
+                )));
+            }
+            if let Some(ref actual_parent) = created.uris.parent_node
+                && actual_parent != parent
+            {
+                return Err(SmugError::Uncertain(format!(
+                    "created folder at {created_url} in {actual_parent} instead of {parent}"
+                )));
+            }
+
+            // Read back the node to confirm its id, kind, parent and unlisted privacy.
+            let payload = self
+                .read_back_once(&created.uri, stop, "folder", &created_url)
+                .await?;
+            let obj = as_object(&payload, "folder read-back").map_err(|why| {
+                SmugError::Uncertain(format!(
+                    "created folder at {created_url} but could not read it back: {why}"
+                ))
+            })?;
+            let node_val = obj.get("Node").ok_or_else(|| {
+                SmugError::Uncertain(format!(
+                    "created folder at {created_url} but read-back missed Node"
+                ))
+            })?;
+            let node = ApiNode::parse(node_val).map_err(|why| {
+                SmugError::Uncertain(format!(
+                    "created folder at {created_url} but could not read it back: {why}"
+                ))
+            })?;
+
+            let report_url = node
+                .web_uri
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(created_url.as_str());
+
+            if node.uri != created.uri || node.node_id != created_id {
+                return Err(SmugError::Uncertain(format!(
+                    "read-back folder {} ({}) at {report_url} did not match created folder {}",
+                    node.uri, node.node_id, created.uri
+                )));
+            }
+            if node.node_type != "Folder" {
+                return Err(SmugError::Uncertain(format!(
+                    "read-back node at {report_url} had Type {} instead of Folder",
+                    node.node_type
+                )));
+            }
+            if node.privacy.as_deref() != Some("Unlisted") {
+                return Err(SmugError::Uncertain(format!(
+                    "folder at {report_url} was not confirmed unlisted (privacy: {:?})",
+                    node.privacy
+                )));
+            }
+
+            match node.uris.parent_node.as_deref() {
+                Some(actual_parent) if actual_parent == parent => {}
+                Some(actual_parent) => {
+                    return Err(SmugError::Uncertain(format!(
+                        "read-back folder at {report_url} has parent {actual_parent} instead of {parent}"
+                    )));
+                }
+                None => {
+                    let siblings = self.fetch_children(parent, stop).await.map_err(|err| {
+                        SmugError::Uncertain(format!(
+                            "created folder at {report_url} but could not confirm it is in {parent}: {err}"
+                        ))
+                    })?;
+                    let found = siblings.iter().any(|child| {
+                        child.node == created.uri && matches!(child.what, ChildKind::Folder)
+                    });
+                    if !found {
+                        return Err(SmugError::Uncertain(format!(
+                            "created folder at {report_url} was not found in {parent}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(created.uri)
         })
     }
 
@@ -919,6 +1669,24 @@ pub(crate) fn sanitize_remote_filename(remote_name: &str, image_key: &str, forma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_node_uris() {
+        assert_eq!(parse_node_uri("/api/v2/node/Root1"), Some("Root1"));
+        assert_eq!(parse_node_uri("/api/v2/node/abc123XYZ"), Some("abc123XYZ"));
+        for bad in [
+            "",
+            "/api/v2/node/",
+            "/api/v2/album/Alb1",
+            "/api/v2/node/a/b",
+            "/api/v2/node/a?x=1",
+            "/api/v2/node/a-1",
+            "/api/v2/node/a!children",
+            "https://api.smugmug.com/api/v2/node/Root1",
+        ] {
+            assert_eq!(parse_node_uri(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn sanitizes_untrusted_remote_filenames() {

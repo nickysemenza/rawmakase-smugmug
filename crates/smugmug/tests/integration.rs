@@ -1,5 +1,5 @@
 use base64::prelude::*;
-use contract::{AccessToken, ApiKey, SmugError, SmugMug};
+use contract::{AccessToken, ApiKey, ChildKind, Privacy, SmugError, SmugMug};
 use md_5::{Digest, Md5};
 use serde_json::json;
 use smugmug_client::{Client, Endpoints, SignIn};
@@ -577,7 +577,10 @@ fn whoami_pagination_and_create_unlisted_album() {
     assert_eq!(albums[0].uri, "/api/v2/album/A1");
     assert_eq!(albums[1].name, "Two");
 
-    let created = client.create_album("Trips", &stop).unwrap();
+    let root = client.top_folder(&stop).unwrap();
+    assert_eq!(root, "/api/v2/node/root1");
+
+    let created = client.create_gallery(&root, "Trips", &stop).unwrap();
     assert_eq!(created.uri, "/api/v2/album/NewAlb");
     assert_eq!(created.name, "Trips");
 }
@@ -998,58 +1001,20 @@ fn save_original_validates_identity_photo_processing_size_and_md5() {
 }
 
 #[test]
-fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
-    let stop_before_post = Arc::new(AtomicBool::new(false));
-    let stop_trigger = stop_before_post.clone();
+fn create_gallery_checks_stop_before_post_and_confirms_unlisted_readback() {
+    let stop_before_post = AtomicBool::new(true);
     let post_count = Arc::new(AtomicUsize::new(0));
     let post_count_bg = post_count.clone();
 
     let server_stop = FakeServer::start(move |req| {
-        if req.target.starts_with("/api/v2!authuser") {
-            Reply::json(json!({
-                "Code": 200,
-                "Message": "Ok",
-                "Response": {
-                    "User": {
-                        "Uri": "/api/v2/user/nick",
-                        "Name": "Nicky",
-                        "NickName": "nick",
-                        "WebUri": "https://nick.smugmug.com",
-                        "Uris": { "Node": "/api/v2/node/root1" }
-                    }
-                }
-            }))
-        } else if req.target.starts_with("/api/v2/node/root1!children") && req.method == "POST" {
+        if req.method == "POST" {
             post_count_bg.fetch_add(1, Ordering::SeqCst);
-            Reply::text("500 Internal Server Error", "should not POST")
-        } else {
-            // Flip stop while returning root node so check right before POST catches it.
-            stop_trigger.store(true, Ordering::Relaxed);
-            Reply::json(json!({
-                "Code": 200,
-                "Message": "Ok",
-                "Response": {
-                    "Node": {
-                        "Uri": "/api/v2/node/root1",
-                        "Name": "Root",
-                        "UrlName": "root",
-                        "WebUri": "https://nick.smugmug.com",
-                        "Privacy": "Public",
-                        "HasChildren": true,
-                        "IsRoot": true,
-                        "NodeID": "root1",
-                        "Type": "Folder",
-                        "DateAdded": "2026-01-01T00:00:00Z",
-                        "DateModified": "2026-01-01T00:00:00Z",
-                        "Uris": { "ChildNodes": "/api/v2/node/root1!children" }
-                    }
-                }
-            }))
         }
+        Reply::text("500 Internal Server Error", "should not POST")
     });
 
     let err = test_client(server_stop.endpoints())
-        .create_album("Trips", &stop_before_post)
+        .create_gallery("/api/v2/node/root1", "Trips", &stop_before_post)
         .unwrap_err();
     assert_eq!(err, SmugError::Cancelled);
     assert_eq!(post_count.load(Ordering::SeqCst), 0);
@@ -1057,22 +1022,7 @@ fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
     // Helper for post-creation read-back scenarios.
     let run_readback = |readback_reply: Box<dyn Fn() -> Reply + Send + Sync>| {
         let server = FakeServer::start(move |req| {
-            if req.target.starts_with("/api/v2!authuser") {
-                Reply::json(json!({
-                    "Code": 200,
-                    "Message": "Ok",
-                    "Response": {
-                        "User": {
-                            "Uri": "/api/v2/user/nick",
-                            "Name": "Nicky",
-                            "NickName": "nick",
-                            "WebUri": "https://nick.smugmug.com",
-                            "Uris": { "Node": "/api/v2/node/root1" }
-                        }
-                    }
-                }))
-            } else if req.target.starts_with("/api/v2/node/root1!children") && req.method == "POST"
-            {
+            if req.target.starts_with("/api/v2/node/root1!children") && req.method == "POST" {
                 Reply::json(json!({
                     "Code": 201,
                     "Message": "Created",
@@ -1080,37 +1030,15 @@ fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
                         "Node": {
                             "Uri": "/api/v2/node/n2",
                             "Name": "Trips",
-                            "UrlName": "Trips",
-                            "WebUri": "https://nick.smugmug.com/Trips",
+                            "WebUri": "https://member.smugmug.com/Trips",
                             "Privacy": "Unlisted",
-                            "HasChildren": false,
                             "IsRoot": false,
                             "NodeID": "n2",
                             "Type": "Album",
-                            "DateAdded": "2026-01-01T00:00:00Z",
-                            "DateModified": "2026-01-01T00:00:00Z",
-                            "Uris": { "Album": "/api/v2/album/NewAlb" }
-                        }
-                    }
-                }))
-            } else if req.target.starts_with("/api/v2/node/root1") {
-                Reply::json(json!({
-                    "Code": 200,
-                    "Message": "Ok",
-                    "Response": {
-                        "Node": {
-                            "Uri": "/api/v2/node/root1",
-                            "Name": "Root",
-                            "UrlName": "root",
-                            "WebUri": "https://nick.smugmug.com",
-                            "Privacy": "Public",
-                            "HasChildren": true,
-                            "IsRoot": true,
-                            "NodeID": "root1",
-                            "Type": "Folder",
-                            "DateAdded": "2026-01-01T00:00:00Z",
-                            "DateModified": "2026-01-01T00:00:00Z",
-                            "Uris": { "ChildNodes": "/api/v2/node/root1!children" }
+                            "Uris": {
+                                "Album": "/api/v2/album/NewAlb",
+                                "ParentNode": "/api/v2/node/root1"
+                            }
                         }
                     }
                 }))
@@ -1118,14 +1046,25 @@ fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
                 readback_reply()
             }
         });
-        test_client(server.endpoints()).create_album("Trips", &AtomicBool::new(false))
+        let res = test_client(server.endpoints()).create_gallery(
+            "/api/v2/node/root1",
+            "Trips",
+            &AtomicBool::new(false),
+        );
+        let posts = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        assert_eq!(posts, 1);
+        res
     };
 
     // Read-back returns 404 after POST succeeded -> Uncertain (not NotFound), naming URL.
     let err = run_readback(Box::new(|| Reply::text("404 Not Found", "gone"))).unwrap_err();
     match err {
         SmugError::Uncertain(msg) => {
-            assert!(msg.contains("https://nick.smugmug.com/Trips"), "{msg}")
+            assert!(msg.contains("https://member.smugmug.com/Trips"), "{msg}")
         }
         other => panic!("expected Uncertain, got {other:?}"),
     }
@@ -1157,7 +1096,7 @@ fn create_album_checks_stop_before_post_and_confirms_unlisted_readback() {
     .unwrap_err();
     match err {
         SmugError::Uncertain(msg) => assert!(
-            msg.contains("https://nick.smugmug.com/Trips")
+            msg.contains("https://member.smugmug.com/Trips")
                 || msg.contains("https://member.smugmug.com/OtherAlb"),
             "{msg}"
         ),
@@ -1232,7 +1171,7 @@ fn held_and_find_work_as_documented() {
                 "Response": { "Image": img }
             }))
         } else if req.target.starts_with("/api/v2/album/Alb1!images")
-            && !req.target.contains("start=2")
+            && req.target.contains("start=1&")
         {
             let mut img1 = image_json("https://photos.smugmug.com/1.jpg", 12, other_md5, "1.jpg");
             img1["Uri"] = json!("/api/v2/album/Alb1/image/KeyA-0");
@@ -1245,16 +1184,18 @@ fn held_and_find_work_as_documented() {
             );
             img2["Uri"] = json!("/api/v2/album/Alb1/image/KeyB-3");
             img2["ImageKey"] = json!("KeyB");
-            img2["WebUri"] = json!("https://nick.smugmug.com/Alb1/i-KeyB");
+            img2["WebUri"] = json!("https://member.smugmug.com/Alb1/i-KeyB");
             Reply::json(json!({
                 "Code": 200,
                 "Message": "Ok",
                 "Response": {
                     "AlbumImage": [img1, img2],
-                    "Pages": { "NextPage": "/api/v2/album/Alb1!images?start=2&count=2" }
+                    "Pages": { "Total": 3, "Start": 1, "Count": 2, "RequestedCount": 200 }
                 }
             }))
-        } else if req.target.starts_with("/api/v2/album/Alb1!images") {
+        } else if req.target.starts_with("/api/v2/album/Alb1!images")
+            && req.target.contains("start=3&")
+        {
             let mut img3 = image_json("https://photos.smugmug.com/3.jpg", 12, target_md5, "3.jpg");
             img3["Uri"] = json!("/api/v2/album/Alb1/image/KeyC-0");
             img3["ImageKey"] = json!("KeyC");
@@ -1263,7 +1204,7 @@ fn held_and_find_work_as_documented() {
                 "Message": "Ok",
                 "Response": {
                     "AlbumImage": [img3],
-                    "Pages": {}
+                    "Pages": { "Total": 3, "Start": 3, "Count": 1, "RequestedCount": 200 }
                 }
             }))
         } else {
@@ -1289,57 +1230,48 @@ fn held_and_find_work_as_documented() {
     assert_eq!(found[0].image.uri, "/api/v2/image/KeyB");
     assert_eq!(
         found[0].image.url.as_deref(),
-        Some("https://nick.smugmug.com/Alb1/i-KeyB")
+        Some("https://member.smugmug.com/Alb1/i-KeyB")
     );
+    assert_eq!(found[0].name, "2.jpg");
     assert!(!found[0].processing);
     assert_eq!(found[1].image.uri, "/api/v2/image/KeyC");
     assert_eq!(found[1].image.url, None);
+    assert_eq!(found[1].name, "3.jpg");
     assert!(!found[1].processing);
 }
 
 #[test]
-fn point11_find_checks_album_image_uri_skips_videos_and_exposes_processing() {
+fn find_and_album_images_skip_videos_keep_names_and_expose_processing() {
     let target_md5 = "0123456789abcdef0123456789abcdef";
 
     let server = FakeServer::start(move |req| {
         if req.target.starts_with("/api/v2/album/Alb1!images") {
-            // 1. Wrong album in Uri -> must be rejected/skipped.
-            let mut wrong_album =
-                image_json("https://photos.smugmug.com/1.jpg", 12, target_md5, "1.jpg");
-            wrong_album["Uri"] = json!("/api/v2/album/OtherAlb/image/KeyWrongAlb-0");
-            wrong_album["ImageKey"] = json!("KeyWrongAlb");
-
-            // 2. Uri image key disagrees with ImageKey -> must be rejected/skipped.
-            let mut wrong_key =
-                image_json("https://photos.smugmug.com/2.jpg", 12, target_md5, "2.jpg");
-            wrong_key["Uri"] = json!("/api/v2/album/Alb1/image/KeyA-0");
-            wrong_key["ImageKey"] = json!("KeyB");
-
-            // 3. Video with matching MD5 -> must be skipped.
+            // 1. Video with matching MD5 -> counts toward Total, omitted from answer.
             let mut video = image_json("https://photos.smugmug.com/3.mp4", 12, target_md5, "3.mp4");
             video["Uri"] = json!("/api/v2/album/Alb1/image/KeyVid-0");
             video["ImageKey"] = json!("KeyVid");
             video["IsVideo"] = json!(true);
 
-            // 4. Valid photo still processing -> accepted with processing: true!
+            // 2. Valid photo still processing with FileName -> accepted with processing: true.
             let mut proc_img =
                 image_json("https://photos.smugmug.com/4.jpg", 12, target_md5, "4.jpg");
             proc_img["Uri"] = json!("/api/v2/album/Alb1/image/KeyProc-0");
             proc_img["ImageKey"] = json!("KeyProc");
             proc_img["Processing"] = json!(true);
 
-            // 5. Valid finished photo -> accepted with processing: false!
+            // 3. Valid finished photo without FileName -> accepted with empty name.
             let mut ok_img =
                 image_json("https://photos.smugmug.com/5.jpg", 12, target_md5, "5.jpg");
             ok_img["Uri"] = json!("/api/v2/album/Alb1/image/KeyOk-2");
             ok_img["ImageKey"] = json!("KeyOk");
+            ok_img.as_object_mut().unwrap().remove("FileName");
 
             Reply::json(json!({
                 "Code": 200,
                 "Message": "Ok",
                 "Response": {
-                    "AlbumImage": [wrong_album, wrong_key, video, proc_img, ok_img],
-                    "Pages": {}
+                    "AlbumImage": [video, proc_img, ok_img],
+                    "Pages": { "Total": 3, "Start": 1, "Count": 3 }
                 }
             }))
         } else {
@@ -1350,18 +1282,24 @@ fn point11_find_checks_album_image_uri_skips_videos_and_exposes_processing() {
     let client = test_client(server.endpoints());
     let stop = AtomicBool::new(false);
 
-    let found = client
-        .find("/api/v2/album/Alb1", target_md5, &stop)
-        .unwrap();
-    assert_eq!(
-        found.len(),
-        2,
-        "only valid non-video album entries accepted: {found:?}"
-    );
-    assert_eq!(found[0].image.uri, "/api/v2/image/KeyProc");
-    assert!(found[0].processing, "must expose processing=true");
-    assert_eq!(found[1].image.uri, "/api/v2/image/KeyOk");
-    assert!(!found[1].processing);
+    for listed in [
+        client.album_images("/api/v2/album/Alb1", &stop).unwrap(),
+        client
+            .find("/api/v2/album/Alb1", target_md5, &stop)
+            .unwrap(),
+    ] {
+        assert_eq!(
+            listed.len(),
+            2,
+            "only valid non-video album entries returned: {listed:?}"
+        );
+        assert_eq!(listed[0].image.uri, "/api/v2/image/KeyProc");
+        assert_eq!(listed[0].name, "4.jpg");
+        assert!(listed[0].processing, "must expose processing=true");
+        assert_eq!(listed[1].image.uri, "/api/v2/image/KeyOk");
+        assert_eq!(listed[1].name, "");
+        assert!(!listed[1].processing);
+    }
 }
 
 #[test]
@@ -1515,4 +1453,1487 @@ fn save_original_waits_for_the_whole_file_and_stops_when_asked() {
         assert!(matches!(err, SmugError::Cancelled), "{err:?}");
     });
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+fn assert_safe_listing_error(err: &SmugError) {
+    assert!(
+        matches!(err, SmugError::Refused(_) | SmugError::Unreachable(_)),
+        "expected Refused or Unreachable, got {err:?}"
+    );
+}
+
+fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+fn album_image_row(
+    album_key: &str,
+    image_key: &str,
+    md5: &str,
+    file_name: Option<&str>,
+    is_video: bool,
+) -> serde_json::Value {
+    let mut row = json!({
+        "Uri": format!("/api/v2/album/{album_key}/image/{image_key}-0"),
+        "ImageKey": image_key,
+        "WebUri": format!("https://member.smugmug.com/{album_key}/i-{image_key}"),
+        "ArchivedMD5": md5,
+        "Processing": false,
+        "IsVideo": is_video
+    });
+    if let Some(name) = file_name {
+        row["FileName"] = json!(name);
+    }
+    row
+}
+
+fn node_row(
+    id: &str,
+    name: &str,
+    node_type: &str,
+    privacy: Option<&str>,
+    parent: Option<&str>,
+    album_uri: Option<&str>,
+) -> serde_json::Value {
+    let mut uris = serde_json::Map::new();
+    if let Some(parent) = parent {
+        uris.insert("ParentNode".into(), json!(parent));
+    }
+    if let Some(album) = album_uri {
+        uris.insert("Album".into(), json!(album));
+    }
+    let mut row = json!({
+        "Uri": format!("/api/v2/node/{id}"),
+        "Name": name,
+        "Type": node_type,
+        "NodeID": id,
+        "WebUri": format!("https://member.smugmug.com/{id}"),
+        "IsRoot": false,
+        "Uris": uris
+    });
+    if let Some(privacy) = privacy {
+        row["Privacy"] = json!(privacy);
+    }
+    row
+}
+
+fn count_posts(server: &FakeServer) -> usize {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .count()
+}
+
+#[test]
+fn listing_fails_when_pages_missing_on_nonempty_or_empty_list() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // Non-empty AlbumImage without Pages.
+    let s1 = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("Alb1", "ImgA", md5, Some("a.jpg"), false)]
+            }
+        }))
+    });
+    let c1 = test_client(s1.endpoints());
+    assert_safe_listing_error(&c1.album_images("/api/v2/album/Alb1", &stop).unwrap_err());
+    assert_safe_listing_error(&c1.find("/api/v2/album/Alb1", md5, &stop).unwrap_err());
+
+    // Explicit empty AlbumImage array without Pages is not a confirmed empty listing.
+    let s2 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "AlbumImage": [] }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(s2.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Pages object present but missing Total/Start/Count.
+    let s3 = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("Alb1", "ImgA", md5, Some("a.jpg"), false)],
+                "Pages": {}
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(s3.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Non-empty Node list without Pages for children.
+    let s4 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [node_row("N1", "Sub", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None)]
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(s4.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_total_changes_between_pages() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    let img_server = FakeServer::start(move |req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false),
+                        album_image_row("Alb1", "Img2", md5, Some("2.jpg"), false)
+                    ],
+                    "Pages": { "Total": 3, "Start": 1, "Count": 2 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "Img3", md5, Some("3.jpg"), false),
+                        album_image_row("Alb1", "Img4", md5, Some("4.jpg"), false)
+                    ],
+                    "Pages": { "Total": 4, "Start": 3, "Count": 2 }
+                }
+            }))
+        }
+    });
+    let client = test_client(img_server.endpoints());
+    assert_safe_listing_error(
+        &client
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+    assert_safe_listing_error(&client.find("/api/v2/album/Alb1", md5, &stop).unwrap_err());
+
+    let node_server = FakeServer::start(|req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": [node_row("N1", "One", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None)],
+                    "Pages": { "Total": 2, "Start": 1, "Count": 1 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": [node_row("N2", "Two", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None)],
+                    "Pages": { "Total": 3, "Start": 2, "Count": 1 }
+                }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(node_server.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_page_starts_elsewhere_than_asked() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // First page reports Start: 2 when start=1 was requested.
+    let s1 = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false)],
+                "Pages": { "Total": 1, "Start": 2, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(s1.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Second page asked start=3, server replies Start: 2.
+    let s2 = FakeServer::start(move |req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false),
+                        album_image_row("Alb1", "Img2", md5, Some("2.jpg"), false)
+                    ],
+                    "Pages": { "Total": 3, "Start": 1, "Count": 2 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [album_image_row("Alb1", "Img3", md5, Some("3.jpg"), false)],
+                    "Pages": { "Total": 3, "Start": 2, "Count": 1 }
+                }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(s2.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_page_comes_back_empty_early() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    for page2 in [
+        // Missing AlbumImage entirely.
+        json!({ "Pages": { "Total": 3, "Start": 3, "Count": 0 } }),
+        // Empty AlbumImage array.
+        json!({ "AlbumImage": [], "Pages": { "Total": 3, "Start": 3, "Count": 0 } }),
+        // Missing Pages on page 2.
+        json!({}),
+    ] {
+        let server = FakeServer::start(move |req| {
+            if query_param(&req.target, "start") == Some("1") {
+                Reply::json(json!({
+                    "Code": 200,
+                    "Message": "Ok",
+                    "Response": {
+                        "AlbumImage": [
+                            album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false),
+                            album_image_row("Alb1", "Img2", md5, Some("2.jpg"), false)
+                        ],
+                        "Pages": { "Total": 3, "Start": 1, "Count": 2 }
+                    }
+                }))
+            } else {
+                Reply::json(json!({
+                    "Code": 200,
+                    "Message": "Ok",
+                    "Response": page2
+                }))
+            }
+        });
+        assert_safe_listing_error(
+            &test_client(server.endpoints())
+                .album_images("/api/v2/album/Alb1", &stop)
+                .unwrap_err(),
+        );
+    }
+
+    // Also for children.
+    let node_server = FakeServer::start(|req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": [node_row("N1", "One", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None)],
+                    "Pages": { "Total": 2, "Start": 1, "Count": 1 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Pages": { "Total": 2, "Start": 2, "Count": 0 } }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(node_server.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_same_key_appears_twice() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // Duplicate on the same page.
+    let same_page = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [
+                    album_image_row("Alb1", "DupKey", md5, Some("1.jpg"), false),
+                    album_image_row("Alb1", "DupKey", md5, Some("2.jpg"), false)
+                ],
+                "Pages": { "Total": 2, "Start": 1, "Count": 2 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(same_page.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Duplicate across two pages.
+    let across_pages = FakeServer::start(move |req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [album_image_row("Alb1", "DupKey", md5, Some("1.jpg"), false)],
+                    "Pages": { "Total": 2, "Start": 1, "Count": 1 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [album_image_row("Alb1", "DupKey", md5, Some("1b.jpg"), false)],
+                    "Pages": { "Total": 2, "Start": 2, "Count": 1 }
+                }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(across_pages.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Duplicate child NodeID.
+    let dup_child = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [
+                    node_row("DupNode", "One", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None),
+                    node_row("DupNode", "Two", "Folder", Some("Unlisted"), Some("/api/v2/node/P1"), None)
+                ],
+                "Pages": { "Total": 2, "Start": 1, "Count": 2 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(dup_child.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_row_count_disagrees_with_total() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // Pages.Count says 2, only 1 row returned.
+    let short_page = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false)],
+                "Pages": { "Total": 2, "Start": 1, "Count": 2 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(short_page.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Two pages deliver 4 rows total when Pages.Total is 3.
+    let too_many = FakeServer::start(move |req| {
+        if query_param(&req.target, "start") == Some("1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false),
+                        album_image_row("Alb1", "Img2", md5, Some("2.jpg"), false)
+                    ],
+                    "Pages": { "Total": 3, "Start": 1, "Count": 2 }
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "Img3", md5, Some("3.jpg"), false),
+                        album_image_row("Alb1", "Img4", md5, Some("4.jpg"), false)
+                    ],
+                    "Pages": { "Total": 3, "Start": 3, "Count": 2 }
+                }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(too_many.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Pages.Total is 0 yet a row is present.
+    let zero_total_with_row = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false)],
+                "Pages": { "Total": 0, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(zero_total_with_row.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_row_cannot_be_read() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // Missing required Processing field on an AlbumImage row.
+    let missing_processing = FakeServer::start(move |_| {
+        let mut row = album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false);
+        row.as_object_mut().unwrap().remove("Processing");
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(missing_processing.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Wrong JSON type for FileName.
+    let bad_filename = FakeServer::start(move |_| {
+        let mut row = album_image_row("Alb1", "Img1", md5, Some("1.jpg"), false);
+        row["FileName"] = json!(42);
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(bad_filename.endpoints())
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+
+    // Missing Type on a child Node row.
+    let bad_child = FakeServer::start(|_| {
+        let mut row = node_row("N1", "Sub", "Folder", Some("Unlisted"), None, None);
+        row.as_object_mut().unwrap().remove("Type");
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(bad_child.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_fails_when_row_names_another_album_or_mismatched_key() {
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let stop = AtomicBool::new(false);
+
+    // AlbumImage names a different album.
+    let wrong_album = FakeServer::start(move |_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [album_image_row("OtherAlb", "Img1", md5, Some("1.jpg"), false)],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    let c_wrong = test_client(wrong_album.endpoints());
+    assert_safe_listing_error(
+        &c_wrong
+            .album_images("/api/v2/album/Alb1", &stop)
+            .unwrap_err(),
+    );
+    assert_safe_listing_error(&c_wrong.find("/api/v2/album/Alb1", md5, &stop).unwrap_err());
+
+    // AlbumImage ImageKey does not fit its Uri.
+    let wrong_key = FakeServer::start(move |_| {
+        let mut row = album_image_row("Alb1", "ImgA", md5, Some("1.jpg"), false);
+        row["ImageKey"] = json!("ImgB");
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    let c_key = test_client(wrong_key.endpoints());
+    assert_safe_listing_error(&c_key.album_images("/api/v2/album/Alb1", &stop).unwrap_err());
+    assert_safe_listing_error(&c_key.find("/api/v2/album/Alb1", md5, &stop).unwrap_err());
+
+    // Child NodeID does not fit its Uri.
+    let wrong_node_id = FakeServer::start(|_| {
+        let mut row = node_row(
+            "N1",
+            "Sub",
+            "Folder",
+            Some("Unlisted"),
+            Some("/api/v2/node/P1"),
+            None,
+        );
+        row["NodeID"] = json!("N2");
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(wrong_node_id.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+
+    // Child ParentNode names another folder.
+    let wrong_parent = FakeServer::start(|_| {
+        let row = node_row(
+            "N1",
+            "Sub",
+            "Folder",
+            Some("Unlisted"),
+            Some("/api/v2/node/OtherParent"),
+            None,
+        );
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [row],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(wrong_parent.endpoints())
+            .children("/api/v2/node/P1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn listing_walks_several_pages_and_counts_videos() {
+    let md5_a = "0123456789abcdef0123456789abcdef";
+    let md5_b = "fedcba9876543210fedcba9876543210";
+    let stop = AtomicBool::new(false);
+
+    let img_server = FakeServer::start(move |req| {
+        assert!(req.target.starts_with("/api/v2/album/Alb1!images"));
+        assert!(query_param(&req.target, "count").is_some());
+        match query_param(&req.target, "start") {
+            Some("1") => Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "K1", md5_a, Some("one.jpg"), false),
+                        album_image_row("Alb1", "K2", md5_a, Some("clip.mov"), true)
+                    ],
+                    "Pages": { "Total": 5, "Start": 1, "Count": 2 }
+                }
+            })),
+            Some("3") => Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "K3", md5_b, None, false),
+                        album_image_row("Alb1", "K4", md5_a, Some("four.jpg"), false)
+                    ],
+                    "Pages": { "Total": 5, "Start": 3, "Count": 2 }
+                }
+            })),
+            Some("5") => Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [
+                        album_image_row("Alb1", "K5", md5_b, Some("five.jpg"), false)
+                    ],
+                    "Pages": { "Total": 5, "Start": 5, "Count": 1 }
+                }
+            })),
+            other => panic!("unexpected start param: {other:?}"),
+        }
+    });
+
+    let client = test_client(img_server.endpoints());
+    let all = client.album_images("/api/v2/album/Alb1", &stop).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].image.uri, "/api/v2/image/K1");
+    assert_eq!(all[0].name, "one.jpg");
+    assert_eq!(all[1].image.uri, "/api/v2/image/K3");
+    assert_eq!(all[1].name, "");
+    assert_eq!(all[2].image.uri, "/api/v2/image/K4");
+    assert_eq!(all[2].name, "four.jpg");
+    assert_eq!(all[3].image.uri, "/api/v2/image/K5");
+    assert_eq!(all[3].name, "five.jpg");
+
+    let matches = client.find("/api/v2/album/Alb1", md5_a, &stop).unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].image.uri, "/api/v2/image/K1");
+    assert_eq!(matches[0].name, "one.jpg");
+    assert_eq!(matches[1].image.uri, "/api/v2/image/K4");
+    assert_eq!(matches[1].name, "four.jpg");
+
+    // Multi-page children listing across 3 pages.
+    let node_server = FakeServer::start(|req| match query_param(&req.target, "start") {
+        Some("1") => Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [
+                    node_row("N1", "One", "Folder", Some("Unlisted"), Some("/api/v2/node/Root1"), None),
+                    node_row("N2", "Two", "Folder", Some("Unlisted"), Some("/api/v2/node/Root1"), None)
+                ],
+                "Pages": { "Total": 5, "Start": 1, "Count": 2 }
+            }
+        })),
+        Some("3") => Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [
+                    node_row("N3", "Three", "Album", Some("Public"), Some("/api/v2/node/Root1"), Some("/api/v2/album/A3")),
+                    node_row("N4", "Four", "Page", None, Some("/api/v2/node/Root1"), None)
+                ],
+                "Pages": { "Total": 5, "Start": 3, "Count": 2 }
+            }
+        })),
+        Some("5") => Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [
+                    node_row("N5", "Five", "Folder", Some("Private"), Some("/api/v2/node/Root1"), None)
+                ],
+                "Pages": { "Total": 5, "Start": 5, "Count": 1 }
+            }
+        })),
+        other => panic!("unexpected start param: {other:?}"),
+    });
+    let kids = test_client(node_server.endpoints())
+        .children("/api/v2/node/Root1", &stop)
+        .unwrap();
+    assert_eq!(kids.len(), 5);
+    assert_eq!(kids[0].node, "/api/v2/node/N1");
+    assert_eq!(kids[4].node, "/api/v2/node/N5");
+}
+
+#[test]
+fn empty_gallery_and_empty_folder_listings() {
+    let stop = AtomicBool::new(false);
+
+    // 1. No AlbumImage, no Pages, plain 200 Ok -> complete empty listing.
+    let s1 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "Uri": "/api/v2/album/Empty1!images", "Locator": "AlbumImage" }
+        }))
+    });
+    assert!(
+        test_client(s1.endpoints())
+            .album_images("/api/v2/album/Empty1", &stop)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. No AlbumImage, Pages says Total == 0 -> complete empty listing.
+    let s2 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "Pages": { "Total": 0, "Start": 1, "Count": 0 } }
+        }))
+    });
+    assert!(
+        test_client(s2.endpoints())
+            .album_images("/api/v2/album/Empty2", &stop)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Empty AlbumImage array with Pages Total == 0 -> complete empty listing.
+    let s3 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "AlbumImage": [],
+                "Pages": { "Total": 0, "Start": 1, "Count": 0 }
+            }
+        }))
+    });
+    assert!(
+        test_client(s3.endpoints())
+            .album_images("/api/v2/album/Empty3", &stop)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Error status with no list is NOT an empty gallery.
+    let s4 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 404,
+            "Message": "Not Found",
+            "Response": {}
+        }))
+    });
+    assert!(matches!(
+        test_client(s4.endpoints())
+            .album_images("/api/v2/album/Gone1", &stop)
+            .unwrap_err(),
+        SmugError::NotFound(_)
+    ));
+
+    // 5. Empty folder in children (no Node, no Pages).
+    let s5 = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "Uri": "/api/v2/node/EmptyDir!children" }
+        }))
+    });
+    assert!(
+        test_client(s5.endpoints())
+            .children("/api/v2/node/EmptyDir", &stop)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn top_folder_returns_verified_root_node_and_rejects_bad_replies() {
+    let stop = AtomicBool::new(false);
+
+    let ok_server = FakeServer::start(|req| {
+        if req.target.starts_with("/api/v2!authuser") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "User": {
+                        "Uri": "/api/v2/user/member",
+                        "Uris": { "Node": "/api/v2/node/Top1" }
+                    }
+                }
+            }))
+        } else if req.target.starts_with("/api/v2/node/Top1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": {
+                        "Uri": "/api/v2/node/Top1",
+                        "Name": "Top",
+                        "Type": "Folder",
+                        "NodeID": "Top1",
+                        "IsRoot": true,
+                        "Uris": { "ChildNodes": "/api/v2/node/Top1!children" }
+                    }
+                }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+    assert_eq!(
+        test_client(ok_server.endpoints())
+            .top_folder(&stop)
+            .unwrap(),
+        "/api/v2/node/Top1"
+    );
+
+    // Stopped before request -> Cancelled.
+    assert_eq!(
+        test_client(ok_server.endpoints())
+            .top_folder(&AtomicBool::new(true))
+            .unwrap_err(),
+        SmugError::Cancelled
+    );
+
+    // Invalid root node URI in authuser reply -> safe error.
+    let bad_uri = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": { "User": { "Uris": { "Node": "/api/v2/node/bad!id" } } }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(bad_uri.endpoints())
+            .top_folder(&stop)
+            .unwrap_err(),
+    );
+
+    // Node says IsRoot: false -> safe error.
+    let not_root = FakeServer::start(|req| {
+        if req.target.starts_with("/api/v2!authuser") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "User": { "Uris": { "Node": "/api/v2/node/Top1" } } }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": {
+                        "Uri": "/api/v2/node/Top1",
+                        "Name": "Top",
+                        "Type": "Folder",
+                        "NodeID": "Top1",
+                        "IsRoot": false
+                    }
+                }
+            }))
+        }
+    });
+    assert_safe_listing_error(
+        &test_client(not_root.endpoints())
+            .top_folder(&stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn children_covers_every_kind_privacy_exact_names_and_rejects_bad_gallery_uri() {
+    let stop = AtomicBool::new(false);
+
+    // Invalid node URI is refused before any network request.
+    let unused = FakeServer::start(|_| Reply::text("500 Internal Server Error", "should not call"));
+    let err = test_client(unused.endpoints())
+        .children("/api/v2/node/bad/path", &stop)
+        .unwrap_err();
+    assert!(matches!(err, SmugError::Refused(_)), "{err:?}");
+    assert!(unused.requests().is_empty());
+
+    let server = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [
+                    node_row("F1", "  Folder With Spaces ", "Folder", Some("Unlisted"), Some("/api/v2/node/Root1"), None),
+                    node_row("G1", "Public Gal", "Album", Some("Public"), Some("/api/v2/node/Root1"), Some("/api/v2/album/AlbPub")),
+                    node_row("G2", "Unlisted Gal", "Album", Some("Unlisted"), Some("/api/v2/node/Root1"), Some("/api/v2/album/AlbUnl")),
+                    node_row("G3", "Private Gal", "Album", Some("Private"), Some("/api/v2/node/Root1"), Some("/api/v2/album/AlbPrv")),
+                    node_row("G4", "Odd Privacy Gal", "Album", Some("Custom"), Some("/api/v2/node/Root1"), Some("/api/v2/album/AlbOdd")),
+                    node_row("G5", "No Privacy Gal", "Album", None, Some("/api/v2/node/Root1"), Some("/api/v2/album/AlbNone")),
+                    node_row("O1", "About", "Page", None, Some("/api/v2/node/Root1"), None),
+                    node_row("O2", "Smart", "System Album", None, Some("/api/v2/node/Root1"), None)
+                ],
+                "Pages": { "Total": 8, "Start": 1, "Count": 8 }
+            }
+        }))
+    });
+
+    let children = test_client(server.endpoints())
+        .children("/api/v2/node/Root1", &stop)
+        .unwrap();
+    assert_eq!(children.len(), 8);
+
+    // Folder preserves exact untrimmed name.
+    assert_eq!(children[0].node, "/api/v2/node/F1");
+    assert_eq!(children[0].name, "  Folder With Spaces ");
+    assert_eq!(children[0].what, ChildKind::Folder);
+
+    // Every gallery privacy variant.
+    let expected = [
+        ("G1", "Public Gal", "AlbPub", Privacy::Public),
+        ("G2", "Unlisted Gal", "AlbUnl", Privacy::Unlisted),
+        ("G3", "Private Gal", "AlbPrv", Privacy::Private),
+        ("G4", "Odd Privacy Gal", "AlbOdd", Privacy::Unknown),
+        ("G5", "No Privacy Gal", "AlbNone", Privacy::Unknown),
+    ];
+    for (idx, (nid, name, alb, priv_level)) in expected.into_iter().enumerate() {
+        let child = &children[idx + 1];
+        assert_eq!(child.node, format!("/api/v2/node/{nid}"));
+        assert_eq!(child.name, name);
+        match &child.what {
+            ChildKind::Gallery { album, privacy } => {
+                assert_eq!(album.uri, format!("/api/v2/album/{alb}"));
+                assert_eq!(album.name, name);
+                assert_eq!(album.url, format!("https://member.smugmug.com/{nid}"));
+                assert_eq!(*privacy, priv_level);
+            }
+            other => panic!("expected Gallery, got {other:?}"),
+        }
+    }
+
+    // Other kinds.
+    assert_eq!(children[6].what, ChildKind::Other);
+    assert_eq!(children[6].name, "About");
+    assert_eq!(children[7].what, ChildKind::Other);
+    assert_eq!(children[7].name, "Smart");
+
+    // Gallery missing Uris.Album -> safe error.
+    let missing_album = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [node_row("G9", "Broken", "Album", Some("Unlisted"), None, None)],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(missing_album.endpoints())
+            .children("/api/v2/node/Root1", &stop)
+            .unwrap_err(),
+    );
+
+    // Gallery with invalid Uris.Album -> safe error.
+    let invalid_album = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": [node_row("G9", "Broken", "Album", Some("Unlisted"), None, Some("/api/v2/album/bad!key"))],
+                "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+            }
+        }))
+    });
+    assert_safe_listing_error(
+        &test_client(invalid_album.endpoints())
+            .children("/api/v2/node/Root1", &stop)
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn create_gallery_covers_success_refusal_lost_reply_mismatch_privacy_and_stop() {
+    let stop = AtomicBool::new(false);
+
+    // Invalid parent node URI & blank name are refused before any request goes out.
+    let never_called = FakeServer::start(|_| Reply::text("500 Internal Server Error", "unused"));
+    let c_unused = test_client(never_called.endpoints());
+    assert!(matches!(
+        c_unused.create_gallery("/api/v2/album/Alb1", "Name", &stop),
+        Err(SmugError::Refused(_))
+    ));
+    assert!(matches!(
+        c_unused.create_gallery("/api/v2/node/Parent1", "   \t ", &stop),
+        Err(SmugError::Refused(_))
+    ));
+    assert!(never_called.requests().is_empty());
+
+    // Success in a nested folder with trimmed name; exactly one POST.
+    let ok_server = FakeServer::start(|req| {
+        if req.method == "POST" && req.target.starts_with("/api/v2/node/SubDir1!children") {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["Type"], "Album");
+            assert_eq!(body["Name"], "Autumn");
+            assert_eq!(body["Privacy"], "Unlisted");
+            Reply::json(json!({
+                "Code": 201,
+                "Message": "Created",
+                "Response": {
+                    "Node": node_row(
+                        "GalNode1",
+                        "Autumn",
+                        "Album",
+                        Some("Unlisted"),
+                        Some("/api/v2/node/SubDir1"),
+                        Some("/api/v2/album/AlbNew1")
+                    )
+                }
+            }))
+        } else if req.method == "GET" && req.target.starts_with("/api/v2/album/AlbNew1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Album": album_json("AlbNew1", "Autumn") }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+    let created = test_client(ok_server.endpoints())
+        .create_gallery("/api/v2/node/SubDir1", "  Autumn  ", &stop)
+        .unwrap();
+    assert_eq!(created.uri, "/api/v2/album/AlbNew1");
+    assert_eq!(created.name, "Autumn");
+    assert_eq!(count_posts(&ok_server), 1);
+
+    // Refusal (HTTP 400 and JSON Code 400) -> Refused, 1 POST.
+    for reply in [
+        Reply::text("400 Bad Request", "duplicate"),
+        Reply::json(json!({ "Code": 400, "Message": "Duplicate name" })),
+    ] {
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let server = FakeServer::start(move |_| {
+            reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Reply::text("500 Internal Server Error", "retried"))
+        });
+        let err = test_client(server.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop)
+            .unwrap_err();
+        assert!(matches!(err, SmugError::Refused(_)), "{err:?}");
+        assert_eq!(count_posts(&server), 1);
+    }
+
+    // Lost reply (dropped connection, 503, 500) -> Uncertain, exactly 1 POST.
+    let drop_srv = FakeServer::start(|_| Reply::DropAfterBody);
+    assert!(matches!(
+        test_client(drop_srv.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop)
+            .unwrap_err(),
+        SmugError::Uncertain(_)
+    ));
+    assert_eq!(count_posts(&drop_srv), 1);
+
+    for status in ["503 Service Unavailable", "500 Internal Server Error"] {
+        let srv = FakeServer::start(move |_| Reply::text(status, "boom"));
+        let err = test_client(srv.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop)
+            .unwrap_err();
+        assert!(matches!(err, SmugError::Uncertain(_)), "{status}: {err:?}");
+        assert_eq!(count_posts(&srv), 1, "{status}");
+    }
+
+    // Stopped before POST -> Cancelled, 0 POSTs.
+    let stop_pre = AtomicBool::new(true);
+    let pre_srv = FakeServer::start(|_| Reply::text("500 Internal Server Error", "should not run"));
+    assert_eq!(
+        test_client(pre_srv.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop_pre)
+            .unwrap_err(),
+        SmugError::Cancelled
+    );
+    assert_eq!(count_posts(&pre_srv), 0);
+
+    // Stopped after POST (flipped right when POST completes, before read-back) -> Uncertain, 1 POST.
+    let stop_after = Arc::new(AtomicBool::new(false));
+    let stop_after_bg = stop_after.clone();
+    let after_srv = FakeServer::start(move |req| {
+        if req.method == "POST" {
+            stop_after_bg.store(true, Ordering::Relaxed);
+            Reply::json(json!({
+                "Code": 201,
+                "Message": "Created",
+                "Response": {
+                    "Node": node_row(
+                        "GalNode1",
+                        "Autumn",
+                        "Album",
+                        Some("Unlisted"),
+                        Some("/api/v2/node/SubDir1"),
+                        Some("/api/v2/album/AlbNew1")
+                    )
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Album": album_json("AlbNew1", "Autumn") }
+            }))
+        }
+    });
+    assert!(matches!(
+        test_client(after_srv.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop_after)
+            .unwrap_err(),
+        SmugError::Uncertain(_)
+    ));
+    assert_eq!(count_posts(&after_srv), 1);
+
+    // Stopped while POST is in flight -> Uncertain.
+    let stop_mid = Arc::new(AtomicBool::new(false));
+    let stop_mid_bg = stop_mid.clone();
+    let release = Arc::new(AtomicBool::new(false));
+    let stall_srv = FakeServer::start_stalling(
+        16,
+        Arc::new(move || stop_mid_bg.store(true, Ordering::Relaxed)),
+        release.clone(),
+    );
+    let err = test_client(stall_srv.endpoints())
+        .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop_mid)
+        .unwrap_err();
+    release.store(true, Ordering::Relaxed);
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+
+    // Read-back mismatch (wrong parent reported on created node) -> Uncertain, 1 POST.
+    let wrong_parent_srv = FakeServer::start(|_| {
+        Reply::json(json!({
+            "Code": 201,
+            "Message": "Created",
+            "Response": {
+                "Node": node_row(
+                    "GalNode1",
+                    "Autumn",
+                    "Album",
+                    Some("Unlisted"),
+                    Some("/api/v2/node/WrongParent"),
+                    Some("/api/v2/album/AlbNew1")
+                )
+            }
+        }))
+    });
+    assert!(matches!(
+        test_client(wrong_parent_srv.endpoints())
+            .create_gallery("/api/v2/node/SubDir1", "Autumn", &stop)
+            .unwrap_err(),
+        SmugError::Uncertain(_)
+    ));
+    assert_eq!(count_posts(&wrong_parent_srv), 1);
+}
+
+#[test]
+fn create_folder_covers_success_refusal_lost_reply_mismatch_privacy_and_stop() {
+    let stop = AtomicBool::new(false);
+
+    // Invalid parent node URI & blank name refused before any request goes out.
+    let never_called = FakeServer::start(|_| Reply::text("500 Internal Server Error", "unused"));
+    let c_unused = test_client(never_called.endpoints());
+    assert!(matches!(
+        c_unused.create_folder("/api/v2/node/bad!id", "Trips", &stop),
+        Err(SmugError::Refused(_))
+    ));
+    assert!(matches!(
+        c_unused.create_folder("/api/v2/node/Parent1", "   ", &stop),
+        Err(SmugError::Refused(_))
+    ));
+    assert!(never_called.requests().is_empty());
+
+    // 1. Success confirmed via read-back ParentNode URI (name trimmed, 1 POST).
+    let ok_parent_uri = FakeServer::start(|req| {
+        if req.method == "POST" && req.target.starts_with("/api/v2/node/Parent1!children") {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["Type"], "Folder");
+            assert_eq!(body["Name"], "Seasons");
+            assert_eq!(body["Privacy"], "Unlisted");
+            Reply::json(json!({
+                "Code": 201,
+                "Message": "Created",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+                }
+            }))
+        } else if req.method == "GET" && req.target.starts_with("/api/v2/node/DirNew1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+                }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+    let created = test_client(ok_parent_uri.endpoints())
+        .create_folder("/api/v2/node/Parent1", "  Seasons  ", &stop)
+        .unwrap();
+    assert_eq!(created, "/api/v2/node/DirNew1");
+    assert_eq!(count_posts(&ok_parent_uri), 1);
+
+    // 2. Success confirmed via parent's !children when read-back omits ParentNode.
+    let ok_via_children = FakeServer::start(|req| {
+        if req.method == "POST" && req.target.starts_with("/api/v2/node/Parent1!children") {
+            Reply::json(json!({
+                "Code": 201,
+                "Message": "Created",
+                "Response": {
+                    "Node": node_row("DirNew2", "Winter", "Folder", Some("Unlisted"), None, None)
+                }
+            }))
+        } else if req.method == "GET" && req.target.starts_with("/api/v2/node/DirNew2") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": node_row("DirNew2", "Winter", "Folder", Some("Unlisted"), None, None)
+                }
+            }))
+        } else if req.method == "GET" && req.target.starts_with("/api/v2/node/Parent1!children") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": [node_row("DirNew2", "Winter", "Folder", Some("Unlisted"), None, None)],
+                    "Pages": { "Total": 1, "Start": 1, "Count": 1 }
+                }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+    let created2 = test_client(ok_via_children.endpoints())
+        .create_folder("/api/v2/node/Parent1", "Winter", &stop)
+        .unwrap();
+    assert_eq!(created2, "/api/v2/node/DirNew2");
+    assert_eq!(count_posts(&ok_via_children), 1);
+
+    // 3. Refusal -> Refused, 1 POST.
+    for reply in [
+        Reply::text("400 Bad Request", "bad name"),
+        Reply::json(json!({ "Code": 400, "Message": "Folder already exists" })),
+    ] {
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let srv = FakeServer::start(move |_| {
+            reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Reply::text("500 Internal Server Error", "retried"))
+        });
+        let err = test_client(srv.endpoints())
+            .create_folder("/api/v2/node/Parent1", "Seasons", &stop)
+            .unwrap_err();
+        assert!(matches!(err, SmugError::Refused(_)), "{err:?}");
+        assert_eq!(count_posts(&srv), 1);
+    }
+
+    // 4. Lost reply (dropped connection, 503, 500) -> Uncertain, 1 POST.
+    let drop_srv = FakeServer::start(|_| Reply::DropAfterBody);
+    assert!(matches!(
+        test_client(drop_srv.endpoints())
+            .create_folder("/api/v2/node/Parent1", "Seasons", &stop)
+            .unwrap_err(),
+        SmugError::Uncertain(_)
+    ));
+    assert_eq!(count_posts(&drop_srv), 1);
+
+    for status in ["503 Service Unavailable", "500 Internal Server Error"] {
+        let srv = FakeServer::start(move |_| Reply::text(status, "boom"));
+        assert!(matches!(
+            test_client(srv.endpoints())
+                .create_folder("/api/v2/node/Parent1", "Seasons", &stop)
+                .unwrap_err(),
+            SmugError::Uncertain(_)
+        ));
+        assert_eq!(count_posts(&srv), 1, "{status}");
+    }
+
+    // 5. Read-back mismatch & not unlisted scenarios -> all Uncertain, 1 POST.
+    let run_readback_case = |readback: Box<dyn Fn(&CapturedRequest) -> Reply + Send + Sync>| {
+        let srv = FakeServer::start(move |req| {
+            if req.method == "POST" && req.target.starts_with("/api/v2/node/Parent1!children") {
+                Reply::json(json!({
+                    "Code": 201,
+                    "Message": "Created",
+                    "Response": {
+                        "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+                    }
+                }))
+            } else {
+                readback(req)
+            }
+        });
+        let err = test_client(srv.endpoints())
+            .create_folder("/api/v2/node/Parent1", "Seasons", &stop)
+            .unwrap_err();
+        assert_eq!(count_posts(&srv), 1);
+        assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
+    };
+
+    // Read-back 404.
+    run_readback_case(Box::new(|_| Reply::text("404 Not Found", "gone")));
+
+    // Read-back wrong NodeID / Uri.
+    run_readback_case(Box::new(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": node_row("OtherDir", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+            }
+        }))
+    }));
+
+    // Read-back wrong Type (Album instead of Folder).
+    run_readback_case(Box::new(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": node_row("DirNew1", "Seasons", "Album", Some("Unlisted"), Some("/api/v2/node/Parent1"), Some("/api/v2/album/A1"))
+            }
+        }))
+    }));
+
+    // Read-back wrong ParentNode.
+    run_readback_case(Box::new(|_| {
+        Reply::json(json!({
+            "Code": 200,
+            "Message": "Ok",
+            "Response": {
+                "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/OtherParent"), None)
+            }
+        }))
+    }));
+
+    // Read-back omits ParentNode and parent's !children does not include it.
+    run_readback_case(Box::new(|req| {
+        if req.target.starts_with("/api/v2/node/DirNew1") {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), None, None)
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": { "Pages": { "Total": 0, "Start": 1, "Count": 0 } }
+            }))
+        }
+    }));
+
+    // Read-back not unlisted (Public and missing Privacy).
+    for privacy in [Some("Public"), Some("Private"), None] {
+        run_readback_case(Box::new(move |_| {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", privacy, Some("/api/v2/node/Parent1"), None)
+                }
+            }))
+        }));
+    }
+
+    // 6. Stopped before POST -> Cancelled, 0 POSTs.
+    let pre_srv = FakeServer::start(|_| Reply::text("500 Internal Server Error", "should not run"));
+    assert_eq!(
+        test_client(pre_srv.endpoints())
+            .create_folder("/api/v2/node/Parent1", "Seasons", &AtomicBool::new(true))
+            .unwrap_err(),
+        SmugError::Cancelled
+    );
+    assert_eq!(count_posts(&pre_srv), 0);
+
+    // 7. Stopped after POST (flipped as POST finishes, before read-back) -> Uncertain, 1 POST.
+    let stop_after = Arc::new(AtomicBool::new(false));
+    let stop_after_bg = stop_after.clone();
+    let after_srv = FakeServer::start(move |req| {
+        if req.method == "POST" {
+            stop_after_bg.store(true, Ordering::Relaxed);
+            Reply::json(json!({
+                "Code": 201,
+                "Message": "Created",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+                }
+            }))
+        } else {
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "Node": node_row("DirNew1", "Seasons", "Folder", Some("Unlisted"), Some("/api/v2/node/Parent1"), None)
+                }
+            }))
+        }
+    });
+    assert!(matches!(
+        test_client(after_srv.endpoints())
+            .create_folder("/api/v2/node/Parent1", "Seasons", &stop_after)
+            .unwrap_err(),
+        SmugError::Uncertain(_)
+    ));
+    assert_eq!(count_posts(&after_srv), 1);
+
+    // 8. Stopped while POST is in flight -> Uncertain.
+    let stop_mid = Arc::new(AtomicBool::new(false));
+    let stop_mid_bg = stop_mid.clone();
+    let release = Arc::new(AtomicBool::new(false));
+    let stall_srv = FakeServer::start_stalling(
+        16,
+        Arc::new(move || stop_mid_bg.store(true, Ordering::Relaxed)),
+        release.clone(),
+    );
+    let err = test_client(stall_srv.endpoints())
+        .create_folder("/api/v2/node/Parent1", "Seasons", &stop_mid)
+        .unwrap_err();
+    release.store(true, Ordering::Relaxed);
+    assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}");
 }
