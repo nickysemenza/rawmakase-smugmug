@@ -33,35 +33,26 @@ impl Inner {
     }
 
     pub(super) fn start_choice(self: &Arc<Self>, cx: &Context, id: i64, choice: Choice) {
-        let mut state = self.lock();
+        let state = self.lock();
         if state.deciding {
             return;
         }
-        state.deciding = true;
-        state.send_status = None;
-        drop(state);
-
         let data_dir = cx.data_dir().to_path_buf();
         let api_key = read_api_key(cx.settings());
-        let work = move |inner: &Self| inner.choose(&data_dir, api_key, id, choice);
-        let started = self.spawn(cx.host(), "smugmug-send", work, move |_, state, outcome| {
-            state.deciding = false;
-            match outcome {
-                Ok((look, record)) => {
-                    state.looks.remove(&id);
-                    state.looks.extend(look.map(|look| (id, look)));
-                    state.record = record;
-                    state.import_error = None;
-                }
-                Err(why) => state.send_status = Some(why),
-            }
-            true
-        });
-        if let Err(why) = started {
-            let mut state = self.lock();
-            state.deciding = false;
-            state.send_status = Some(why);
-        }
+        self.spawn_decision(
+            state,
+            cx.host(),
+            "smugmug-send",
+            move |inner| inner.choose(&data_dir, api_key, id, choice),
+            move |_, state, outcome| {
+                let (look, record) = outcome?;
+                state.looks.remove(&id);
+                state.looks.extend(look.map(|look| (id, look)));
+                state.record = record;
+                state.import_error = None;
+                Ok(())
+            },
+        );
     }
 
     /// Looks at a pending send or settles it as the person chose. A send holds
@@ -75,8 +66,7 @@ impl Inner {
         choice: Choice,
     ) -> Result<(Option<Look>, Record), String> {
         let _process = self.process_lock.acquire(data_dir)?;
-        let ledger =
-            (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        let ledger = self.open_ledger(data_dir)?;
         self.no_other_account(data_dir, &api_key, &*ledger)?;
         let pending = || match ledger.unsettled() {
             Ok(list) => Ok(list.into_iter().find(|s| s.id == id)),
@@ -119,26 +109,23 @@ impl Inner {
         api_key: &Result<ApiKey, RemoteError>,
         ledger: &dyn Ledger,
     ) -> Result<(), String> {
+        let check_err = |why: &dyn std::fmt::Display| {
+            format!("Couldn't check which SmugMug account is signed in ({why}). Try again.")
+        };
         let owner = ledger
             .owner()
             .map_err(|e| format!("Couldn't read the record: {e}"))?;
-        let signed_in = self.sign_in.signed_in(data_dir).map_err(|e| {
-            format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
-        })?;
+        let signed_in = self
+            .sign_in
+            .signed_in(data_dir)
+            .map_err(|e| check_err(&e))?;
         if signed_in.is_none() {
             return Ok(());
         }
-        let api_key = api_key.as_ref().map_err(|e| {
-            format!(
-                "Couldn't check which SmugMug account is signed in ({}). Try again.",
-                e.message
-            )
-        })?;
+        let api_key = api_key.as_ref().map_err(|e| check_err(&e.message))?;
         let member = (self.smugmug)(data_dir, api_key)
             .and_then(|c| c.whoami(&self.quitting))
-            .map_err(|e| {
-                format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
-            })?;
+            .map_err(|e| check_err(&e))?;
         if let Some(owner) = owner
             && member != owner
         {
@@ -198,8 +185,10 @@ impl Inner {
                     } else {
                         "SmugMug now holds something else: not the new file, and not the one from before.".into()
                     };
-                    let images = Vec::new();
-                    Ok(Look { says, images })
+                    Ok(Look {
+                        says,
+                        images: Vec::new(),
+                    })
                 }
             }
         };
@@ -209,31 +198,23 @@ impl Inner {
         })
     }
 
-    /// Settles a creation as the person said.
     pub(super) fn start_settle(self: &Arc<Self>, cx: &Context, id: i64, created: bool) {
-        let mut state = self.lock();
+        let state = self.lock();
         if state.deciding {
             return;
         }
-        state.deciding = true;
-        state.send_status = None;
-        drop(state);
         let data_dir = cx.data_dir().to_path_buf();
         let api_key = read_api_key(cx.settings());
-        let work = move |inner: &Self| inner.settle_creation(&data_dir, &api_key, id, created);
-        let started = self.spawn(cx.host(), "smugmug-creation", work, |_, state, outcome| {
-            state.deciding = false;
-            match outcome {
-                Ok(record) => state.record = record,
-                Err(why) => state.send_status = Some(why),
-            }
-            true
-        });
-        if let Err(why) = started {
-            let mut state = self.lock();
-            state.deciding = false;
-            state.send_status = Some(why);
-        }
+        self.spawn_decision(
+            state,
+            cx.host(),
+            "smugmug-creation",
+            move |inner| inner.settle_creation(&data_dir, &api_key, id, created),
+            |_, state, outcome| {
+                state.record = outcome?;
+                Ok(())
+            },
+        );
     }
 
     fn settle_creation(
@@ -245,8 +226,7 @@ impl Inner {
     ) -> Result<Record, String> {
         // A creation holds this lock until its reply is in.
         let _process = self.process_lock.acquire_alone(data_dir)?;
-        let ledger =
-            (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        let ledger = self.open_ledger(data_dir)?;
         self.no_other_account(data_dir, api_key, &*ledger)?;
         ledger
             .settle_creation(id, created)

@@ -15,7 +15,7 @@ impl Inner {
 
     pub(super) fn start_sign_in(self: &Arc<Self>, cx: &Context) {
         let mut state = self.lock();
-        if state.signing_in {
+        if state.signing_in() {
             return;
         }
         let api_key = match read_api_key(cx.settings()) {
@@ -27,7 +27,6 @@ impl Inner {
         };
         let stop = Arc::new(AtomicBool::new(false));
         state.sign_in_gen += 1;
-        state.signing_in = true;
         state.sign_in_stop = Some(stop.clone());
         state.account_error = None;
         let my_gen = state.sign_in_gen;
@@ -53,7 +52,6 @@ impl Inner {
                 if state.sign_in_gen != my_gen {
                     return false;
                 }
-                state.signing_in = false;
                 state.sign_in_stop = None;
                 let kept = outcome.map(|signed_in| {
                     signed_in.and_then(|completed| {
@@ -74,7 +72,6 @@ impl Inner {
         if let Err(why) = started {
             let mut state = self.lock();
             if state.sign_in_gen == my_gen {
-                state.signing_in = false;
                 state.sign_in_stop = None;
                 state.account_error = Some(why);
             }
@@ -82,19 +79,12 @@ impl Inner {
     }
 
     pub(super) fn cancel_sign_in(&self) {
-        self.stop_sign_in();
-        let mut state = self.lock();
-        state.sign_in_gen += 1;
-        state.sign_in_stop = None;
-        state.signing_in = false;
+        self.lock().cancel_sign_in();
     }
 
     pub(super) fn sign_out(&self, data_dir: &Path) {
-        self.stop_sign_in();
         let mut state = self.lock();
-        state.sign_in_gen += 1;
-        state.sign_in_stop = None;
-        state.signing_in = false;
+        state.cancel_sign_in();
         match self.sign_in.sign_out(data_dir) {
             Ok(()) => {
                 state.signed_in_name = None;

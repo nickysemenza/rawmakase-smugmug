@@ -1,12 +1,11 @@
 use super::Inner;
 use super::controls::plural;
-use super::state::{CheckedPair, ImportJob, Record, approved_plan};
+use super::state::{CheckedPair, ImportJob, Record};
 use contract::MatchReport;
 use rawmakase_extension::Context;
 use std::sync::Arc;
 
 impl Inner {
-    /// Checks the chosen catalogs, or imports what the last check showed.
     pub(super) fn start_import(self: &Arc<Self>, cx: &Context, job: ImportJob) {
         let mut state = self.lock();
         if state.job.is_some() {
@@ -23,7 +22,7 @@ impl Inner {
                 state.last_check = None;
                 None
             }
-            ImportJob::Importing => match approved_plan(&state) {
+            ImportJob::Importing => match state.approved_plan() {
                 Some(plan) => Some(plan.to_string()),
                 None => return,
             },
@@ -41,8 +40,7 @@ impl Inner {
                 ImportJob::Checking => inner.process_lock.acquire(&data_dir)?,
                 ImportJob::Importing => inner.process_lock.acquire_alone(&data_dir)?,
             };
-            let ledger =
-                (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+            let ledger = inner.open_ledger(&data_dir)?;
             let report = ledger
                 .import(&lr, &rm, approved.as_deref())
                 .map_err(|e| e.to_string());

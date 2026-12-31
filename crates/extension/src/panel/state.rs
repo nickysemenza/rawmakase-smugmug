@@ -4,19 +4,13 @@ use contract::{Creation, Ledger, MatchReport, RemoteImage, Sending};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether unsettled sends are known, or why they couldn't be read. An
 /// unreadable list is never taken for an empty one, and blocks Import.
 pub(super) enum UnsettledState {
     Known(Vec<Sending>),
     Unknown(String),
-}
-
-impl Default for UnsettledState {
-    fn default() -> Self {
-        Self::Unknown("not read yet".into())
-    }
 }
 
 /// What SmugMug showed when the person asked to look at a pending send. It is
@@ -27,7 +21,6 @@ pub(super) struct Look {
     pub(super) images: Vec<(RemoteImage, bool)>,
 }
 
-/// What the person wants done about one pending send.
 pub(super) enum Choice {
     Look,
     Record(RemoteImage),
@@ -52,8 +45,8 @@ pub(crate) struct PanelState {
     /// signed in.
     pub(super) page: Option<&'static str>,
     pub(super) signed_in_name: Option<String>,
-    pub(super) signing_in: bool,
     pub(super) sign_in_gen: u64,
+    /// Present iff a sign-in attempt is in flight.
     pub(super) sign_in_stop: Option<Arc<AtomicBool>>,
     pub(super) account_error: Option<String>,
 
@@ -69,9 +62,7 @@ pub(crate) struct PanelState {
     pub(super) refresh_again: bool,
     /// How many of the galleries to link are on earlier pages.
     pub(super) links_from: usize,
-    /// What the last refresh did, or why it stopped.
     pub(super) refreshed: Option<Result<Refreshed, String>>,
-    /// Lists and links in doubt for the open catalog.
     pub(super) doubts: Option<CatalogDoubts>,
 
     pub(super) lightroom_path: Option<PathBuf>,
@@ -86,7 +77,39 @@ pub(crate) struct PanelState {
     pub(super) import_error: Option<String>,
 }
 
-/// What the panel shows of the ledger.
+impl PanelState {
+    pub(super) fn signing_in(&self) -> bool {
+        self.sign_in_stop.is_some()
+    }
+
+    pub(super) fn cancel_sign_in(&mut self) {
+        if let Some(stop) = self.sign_in_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.sign_in_gen += 1;
+    }
+
+    pub(super) fn busy_sending(&self) -> bool {
+        self.deciding || self.refreshing
+    }
+
+    pub(super) fn current_check(&self) -> Option<&CheckedPair> {
+        self.last_check.as_ref().filter(|c| {
+            self.lightroom_path.as_ref() == Some(&c.lightroom)
+                && self.rawmakase_path.as_ref() == Some(&c.rawmakase)
+        })
+    }
+
+    /// The plan Import may apply: from a check of the chosen catalogs, with
+    /// nothing running and no send unsettled.
+    pub(super) fn approved_plan(&self) -> Option<&str> {
+        let report = self.current_check()?.report.as_ref().ok()?;
+        let ready =
+            self.job.is_none() && !self.deciding && self.record.all_settled() && report.matched > 0;
+        ready.then_some(&report.plan)
+    }
+}
+
 pub(super) struct Record {
     /// Photos in the ledger; `None` if it couldn't be read.
     pub(super) published: Option<usize>,
@@ -136,18 +159,4 @@ pub(super) struct CheckedPair {
     pub(super) lightroom: PathBuf,
     pub(super) rawmakase: PathBuf,
     pub(super) report: Result<MatchReport, String>,
-}
-
-/// The plan Import may apply: from a check of the chosen catalogs, with nothing
-/// running and no send unsettled.
-pub(super) fn approved_plan(state: &PanelState) -> Option<&str> {
-    let checked = state.last_check.as_ref()?;
-    let report = checked.report.as_ref().ok()?;
-    let ready = state.job.is_none()
-        && !state.deciding
-        && state.record.all_settled()
-        && state.lightroom_path.as_ref() == Some(&checked.lightroom)
-        && state.rawmakase_path.as_ref() == Some(&checked.rawmakase)
-        && report.matched > 0;
-    ready.then_some(&report.plan)
 }

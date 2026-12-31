@@ -19,12 +19,13 @@ use crate::delivery::Orders;
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use crate::{AppFactory, BrowserOpener, LedgerFactory, PANEL_ID, SignIn, SmugFactory};
+use contract::Ledger;
 use rawmakase_extension::protocol::controls::Control;
 use rawmakase_extension::{Context, ErrorCode, Host, Panel, RemoteError};
 use serde_json::Value;
 use state::{ImportJob, PanelState, Record};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -52,9 +53,6 @@ const RETIRE_LIST: &str = "retire-list-";
 const KEEP_LINK: &str = "keep-link-";
 const DROP_LINK: &str = "drop-link-";
 
-/// The longest message to the app, in bytes.
-const MAX_TOLD: usize = 512;
-
 /// Buttons on a pending send are `<verb>-send-<id>`; `record` adds the image key.
 const SEND: &str = "-send-";
 const VERB_LOOK: &str = "look";
@@ -62,13 +60,8 @@ const VERB_RECORD: &str = "record";
 const VERB_REPLACED: &str = "replaced";
 const VERB_ABANDON: &str = "abandon";
 
-const MAX_SHOWN_PROBLEMS: usize = 5;
-const MAX_SHOWN_UNSETTLED: usize = 10;
-const MAX_SHOWN_IMAGES: usize = 20;
 /// The app refuses a panel of more than 1000 controls, hidden ones included.
-const MAX_SHOWN_CREATIONS: usize = 50;
 const MAX_SHOWN_LINKS: usize = 50;
-const MAX_SHOWN_DOUBTS: usize = 50;
 
 pub(crate) struct AccountPanel(pub(crate) Arc<Inner>);
 
@@ -95,6 +88,10 @@ impl Drop for AccountPanel {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, PanelState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn open_ledger(&self, data_dir: &Path) -> Result<Arc<dyn Ledger>, String> {
+        (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))
     }
 
     /// The only way controls leave the panel.
@@ -130,6 +127,34 @@ impl Inner {
             .map(drop)
             .map_err(|e| format!("Couldn't start: {e}"))
     }
+
+    /// Runs a Sync-page decision job under `deciding`, clearing `send_status`
+    /// first and recording any failure there.
+    fn spawn_decision<T: Send + 'static>(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, PanelState>,
+        host: &Host,
+        name: &str,
+        work: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
+        finish: impl FnOnce(&Self, &mut PanelState, Result<T, String>) -> Result<(), String>
+        + Send
+        + 'static,
+    ) {
+        state.deciding = true;
+        state.send_status = None;
+        drop(state);
+        if let Err(why) = self.spawn(host, name, work, move |inner, state, outcome| {
+            state.deciding = false;
+            if let Err(why) = finish(inner, state, outcome) {
+                state.send_status = Some(why);
+            }
+            true
+        }) {
+            let mut state = self.lock();
+            state.deciding = false;
+            state.send_status = Some(why);
+        }
+    }
 }
 
 impl AccountPanel {
@@ -148,7 +173,7 @@ impl Panel for AccountPanel {
         let mut state = self.0.lock();
         state.record = record;
         state.looks.clear();
-        if !state.signing_in {
+        if !state.signing_in() {
             match self.0.sign_in.signed_in(cx.data_dir()) {
                 Ok(name) => {
                     state.signed_in_name = name;

@@ -1,6 +1,6 @@
+use super::Inner;
 use super::controls::plural;
 use super::state::Record;
-use super::{Inner, MAX_TOLD};
 use crate::collections::{self, Refreshed};
 use crate::delivery::same_account;
 use crate::read_api_key;
@@ -10,6 +10,9 @@ use rawmakase_extension::{Context, Host};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// The longest message to the app, in bytes.
+const MAX_TOLD: usize = 512;
 
 impl Inner {
     /// Brings the open catalog's SmugMug collections up to date, once
@@ -46,8 +49,7 @@ impl Inner {
             let app = (inner.app)(&data_dir);
             collections::wait_until_ready(&*app, &inner.quitting)?;
             let _process = inner.process_lock.acquire(&data_dir)?;
-            let ledger =
-                (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+            let ledger = inner.open_ledger(&data_dir)?;
             let mut done = collections::refresh(&*app, &*ledger)?;
             let client = api_key.and_then(|key| (inner.smugmug)(&data_dir, &key).ok());
             if let Some(client) = client.filter(|_| !done.unknown.is_empty())
