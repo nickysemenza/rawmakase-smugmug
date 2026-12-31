@@ -5,6 +5,7 @@
 //! settles it here; anything less leaves it pending for the person, who settles
 //! it in the panel. While one is pending, nothing more is sent for its photo.
 use crate::collections::{self, App};
+use crate::exported::{self, Exported};
 use crate::galleries::{self, Place, Problem, show};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::plan::{self, Work};
@@ -37,6 +38,7 @@ const JUST_NOW: Duration = Duration::from_secs(10);
 const OPTION_ACTION: &str = "action";
 const OPTION_GALLERY: &str = "gallery";
 const OPTION_CREATE_GALLERY: &str = "create-gallery";
+const OPTION_DELETE: &str = "delete-local";
 
 const ACTION_SYNC: &str = "Sync galleries";
 const ACTION_UPDATE: &str = "Update published";
@@ -201,6 +203,8 @@ impl Drop for Delivery {
 
 struct Shared {
     action: Action,
+    /// Exported files are deleted at the end if they were sent.
+    delete: bool,
     client: Arc<dyn SmugMug>,
     ledger: Arc<dyn Ledger>,
     process_lock: Arc<ProcessLock>,
@@ -233,6 +237,8 @@ struct State {
     working: usize,
     done: usize,
     results: BTreeMap<u32, FileOutcome>,
+    /// The files as they were handed over, kept only to delete them.
+    exported: BTreeMap<u32, Exported>,
     unreachable_streak: usize,
     closed: bool,
     /// Why the remaining files aren't tried: signed out, or out of reach.
@@ -1134,6 +1140,10 @@ impl ExportDestination for Destination {
         if written.is_ok_and(|at| unix_time(at) < shared.began) {
             shared.older.store(true, Ordering::Relaxed);
         }
+        if shared.delete {
+            let exported = Exported::new(&file.path);
+            shared.lock().exported.insert(file.index, exported);
+        }
         let refused = match &file.photo_uuid {
             None => Some(match shared.action {
                 Action::Sync(_) | Action::UpdatePublished => {
@@ -1214,6 +1224,7 @@ impl Destination {
 
         let shared = Arc::new(Shared {
             action: self.resolve_action(cx, &begin, &*client, &*ledger, &member)?,
+            delete: begin.option_bool(OPTION_DELETE).unwrap_or(false),
             client,
             ledger,
             process_lock: self.process_lock.clone(),
@@ -1337,6 +1348,12 @@ impl Delivery {
         let message = match unconfirmed {
             0 => message,
             n => Some(format!("{UNCONFIRMED}: {n} of {total} files")),
+        };
+        let was_sent = |index| results.get(&index).is_some_and(|r| r.result == Sent::Sent);
+        let kept = exported::clean_up(&state.exported, was_sent, || cx.is_cancelled());
+        let message = match (message, kept) {
+            (Some(message), Some(kept)) => Some(format!("{message}. {kept}")),
+            (message, kept) => message.or(kept),
         };
         let shown = |text: String| redactor.line(&text, MAX_DELIVERY_TEXT);
         Ok(ExportEnded {

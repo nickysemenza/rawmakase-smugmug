@@ -52,6 +52,13 @@ control = "toggle"
 default = false
 visible-when = { setting = "action", equals = "Add to gallery" }
 
+[[export-destination.option]]
+id = "delete-local"
+name = "Delete after upload"
+help = "The exported files that were sent. The others stay"
+control = "toggle"
+default = false
+
 [[command]]
 id = "refresh-collections"
 title = "Refresh SmugMug Collections"

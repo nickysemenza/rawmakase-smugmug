@@ -11,6 +11,8 @@ A [RAWmakase](https://github.com/pch/rawmakase) extension that publishes exports
 - **Add to gallery** uploads an export to the gallery you name, or replaces the photo if it's already there. It refuses a file that the gallery already has.
 - **Bring in Lightroom galleries** reads a Lightroom Classic catalog's SmugMug galleries and matches them to a RAWmakase catalog imported from it.
 
+RAWmakase always exports to a folder first. Turn on **Delete after upload** to have each exported file deleted once SmugMug has confirmed it everywhere it was going. Files that were skipped, failed, are unconfirmed or changed since the export stay, and so does the folder. Your originals aren't touched.
+
 Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever deleted from SmugMug.
 
 ## Syncing

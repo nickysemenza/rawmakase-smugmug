@@ -1,6 +1,7 @@
 mod cases;
 mod collections;
 mod decisions;
+mod exported;
 mod guards;
 mod holds;
 mod identity;
@@ -1115,7 +1116,7 @@ fn manifest_parses_and_matches_program() {
     assert_eq!(manifest.export_destinations.len(), 1);
     let dest = &manifest.export_destinations[0];
     assert_eq!(dest.id, DESTINATION_ID);
-    assert_eq!(dest.options.len(), 3);
+    assert_eq!(dest.options.len(), 4);
     assert_eq!(dest.options[0].id, "action");
     assert_eq!(
         dest.options[0].control,
@@ -1139,6 +1140,10 @@ fn manifest_parses_and_matches_program() {
         dest.options[2].visible_when.as_ref().unwrap().equals,
         json!("Add to gallery")
     );
+    assert_eq!(dest.options[3].id, "delete-local");
+    assert_eq!(dest.options[3].control, SettingControl::Toggle);
+    assert_eq!(dest.options[3].default, json!(false));
+    assert!(dest.options[3].visible_when.is_none());
 
     assert_eq!(manifest.panels.len(), 1);
     assert_eq!(manifest.panels[0].id, PANEL_ID);
