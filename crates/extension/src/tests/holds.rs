@@ -249,7 +249,7 @@ impl crate::collections::App for Changing<'_> {
     fn ask(&self, request: Value) -> Result<Value, String> {
         let answer = self.0.ask(request.clone())?;
         if request["cmd"] == "photos" && request["limit"] == 1 {
-            if self.1.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            if self.1.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                 put(self.0, "Trip", 4)
             } else {
                 take(self.0, "Trip", 4)

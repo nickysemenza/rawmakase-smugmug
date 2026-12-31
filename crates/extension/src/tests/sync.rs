@@ -284,7 +284,7 @@ fn only_the_copies_that_are_behind_are_replaced() {
     let sent = h
         .ledger
         .store
-        .begin_upload("u1", &best, "1.jpg", "k9", mark, "nicky");
+        .begin_upload("u1", &best, "1.jpg", "k9", mark, "nicky", None);
     let image = RemoteImage {
         uri: "/api/v2/image/K9".into(),
         url: None,

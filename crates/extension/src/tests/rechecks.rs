@@ -26,7 +26,7 @@ fn an_empty_collection_isnt_linked_by_its_name_at_first() {
 }
 
 #[test]
-fn publishing_to_one_gallery_doesnt_release_a_photo_in_another() {
+fn a_held_photo_doesnt_go_to_another_gallery_until_released() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
@@ -36,14 +36,25 @@ fn publishing_to_one_gallery_doesnt_release_a_photo_in_another() {
     put(&app, "Friends", 3);
     let two = refresh(&*app, &*h.ledger).unwrap();
     let tree = app.tree();
+    let held_result = sync(&h, &[3]);
+    assert!(
+        sends(&h).is_empty(),
+        "{:?} {two:?} {tree:?} {held_result:?}",
+        sends(&h),
+    );
+    put(&app, "Needs publishing", 3);
     let result = sync(&h, &[3]);
     let uploaded = sends(&h);
     assert!(
-        !uploaded.iter().any(|s| s.contains(TRIP))
+        uploaded.iter().any(|s| s.contains(TRIP))
             && uploaded
                 .iter()
                 .any(|s| s.contains("smug.create_gallery") && s.contains("Friends"))
-            && uploaded.iter().any(|s| s.starts_with("smug.upload:")),
+            && uploaded
+                .iter()
+                .filter(|s| s.starts_with("smug.upload:"))
+                .count()
+                == 2,
         "{uploaded:?} {two:?} {tree:?} {result:?}",
     );
 }
@@ -203,12 +214,35 @@ fn a_collection_renamed_while_its_gallery_is_made_isnt_linked() {
 
 #[test]
 fn a_renamed_list_isnt_published_after_a_new_start() {
-    let (h, app) = synced();
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    let mut best = album_at("/api/v2/album/Best");
+    best.name = "Best".into();
+    h.smug.set_albums(vec![album_at(TRIP), best.clone()]);
+    upload(&h.ledger, "u1", TRIP, "K1");
+    let mark = h.ledger.store.mark().unwrap();
+    let s = went(
+        h.ledger
+            .store
+            .begin_upload("u2", &best, "2.jpg", "k2", mark, "nicky", None),
+    );
+    h.ledger
+        .store
+        .finish_upload(
+            s.id,
+            &RemoteImage {
+                uri: "/api/v2/image/K2".into(),
+                url: None,
+            },
+        )
+        .unwrap();
+    refresh(&*app, &*h.ledger).unwrap();
     put(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
-    app.sql("UPDATE collections SET name='Queue' WHERE name='Needs publishing'; UPDATE collections SET name='Moved' WHERE name='Trip'");
+    app.sql("UPDATE collections SET name='Queue' WHERE name='Needs publishing'; UPDATE collections SET name='Moved' WHERE name='Trip'; UPDATE collections SET name='Other' WHERE name='Best'");
     take(&app, "Moved", 1);
-    take(&app, "Moved", 2);
+    take(&app, "Other", 2);
     let now = refresh(&*app, &*h.ledger).unwrap();
     let tree = app.tree();
     let result = sync(&h, &[3]);
@@ -451,7 +485,7 @@ fn another_member_cant_settle_a_creation() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
     h.ledger
-        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .begin_creation(TOP, "Trip", false, "Trip", "other", None)
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();

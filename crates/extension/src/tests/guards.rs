@@ -14,7 +14,30 @@ fn redactor() -> Redactor {
 
 #[test]
 fn a_catalog_from_before_the_refresh_made_its_collections_is_refused() {
-    let (h, app) = synced();
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    let mut best = album_at("/api/v2/album/Best");
+    best.name = "Best".into();
+    h.smug.set_albums(vec![album_at(TRIP), best.clone()]);
+    upload(&h.ledger, "u1", TRIP, "K1");
+    let mark = h.ledger.store.mark().unwrap();
+    let s = went(
+        h.ledger
+            .store
+            .begin_upload("u2", &best, "2.jpg", "k2", mark, "nicky", None),
+    );
+    h.ledger
+        .store
+        .finish_upload(
+            s.id,
+            &RemoteImage {
+                uri: "/api/v2/image/K2".into(),
+                url: None,
+            },
+        )
+        .unwrap();
+    refresh(&*app, &*h.ledger).unwrap();
     let before = h.ledger.view(&app.catalog).unwrap();
     let trip_id = before
         .collections
@@ -22,7 +45,13 @@ fn a_catalog_from_before_the_refresh_made_its_collections_is_refused() {
         .find(|(_, c)| c.name == "Trip")
         .unwrap()
         .0;
-    app.sql(&format!("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),({trip_id},'Private',1,'collection'); INSERT INTO collection_photos VALUES ({trip_id},3);"));
+    let best_id = before
+        .collections
+        .iter()
+        .find(|(_, c)| c.name == "Best")
+        .unwrap()
+        .0;
+    app.sql(&format!("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),({trip_id},'Private',1,'collection'),({best_id},'Other',1,'collection'); INSERT INTO collection_photos VALUES ({trip_id},3);"));
     let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
     assert!(err.message.contains("refresh first"), "{err:?}");
     // The next refresh takes it for what it is: nothing in it is news.
@@ -49,10 +78,11 @@ fn undoing_changes_doesnt_release_a_photo_that_was_set_aside() {
     refresh(&app, &*ledger).unwrap();
     take(&app, "Trip", 3);
     refresh(&app, &*ledger).unwrap();
-    put(&app, "Never published", 3);
+    assert_eq!(app.tree()[NEVER], vec![3]);
     put(&app, "Trip", 3);
     let done = refresh(&app, &*ledger).unwrap();
     assert!(done.publish.is_empty(), "{done:?}");
+    assert_eq!(app.tree()[NEVER], vec![3]);
 }
 
 #[test]
@@ -88,7 +118,7 @@ fn nothing_goes_in_a_folder_that_was_never_confirmed() {
     collection(&app, "collection", "Lisbon", "Travel");
     put(&app, "Lisbon", 3);
     h.ledger
-        .begin_creation(TOP, "Travel", true, "New", "nicky")
+        .begin_creation(TOP, "Travel", true, "New", "nicky", None)
         .unwrap();
     h.smug.add_child(TOP, "Travel", ChildKind::Folder);
     let outcome = sync(&h, &[3]);
@@ -126,6 +156,7 @@ fn the_record_knows_the_last_collection_a_refresh_made() {
         &md5_bytes(b"zulu"),
         ledger.store.mark().unwrap(),
         "nicky",
+        None,
     ));
     ledger
         .store
@@ -165,7 +196,7 @@ fn photos_of_two_galleries_of_one_name_are_not_published() {
 fn nothing_is_added_to_a_gallery_that_was_never_confirmed() {
     let (h, _app) = synced();
     h.ledger
-        .begin_creation(TOP, "Trip", false, "New", "nicky")
+        .begin_creation(TOP, "Trip", false, "New", "nicky", None)
         .unwrap();
     let add = json!({"action": "Add to gallery", "gallery": "Trip", "create-gallery": true});
     let err = h.begin(1, add).unwrap_err();
@@ -325,6 +356,7 @@ fn the_same_bytes_dont_go_out_as_an_upload_and_a_replacement() {
         &md5,
         ledger.mark().unwrap(),
         "nicky",
+        None,
     ));
     let result = ledger
         .begin_replacement(
@@ -335,6 +367,7 @@ fn the_same_bytes_dont_go_out_as_an_upload_and_a_replacement() {
             "1.jpg",
             &md5,
             "nicky",
+            None,
         )
         .unwrap();
     assert!(!matches!(result, Claim::Go(_)), "{result:?}");
@@ -405,7 +438,7 @@ fn a_gallery_the_person_found_isnt_created_again() {
     collection(&app, "collection", "Lisbon", "SmugMug");
     put(&app, "Lisbon", 3);
     h.ledger
-        .begin_creation(TOP, "Lisbon", false, "New", "nicky")
+        .begin_creation(TOP, "Lisbon", false, "New", "nicky", None)
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();

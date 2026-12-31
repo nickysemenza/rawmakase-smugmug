@@ -12,8 +12,8 @@ use crate::redact::Redactor;
 use crate::snapshot::{self, Snapshot};
 use crate::{AppFactory, LedgerFactory, SmugFactory, read_api_key};
 use contract::{
-    Album, CatalogView, Claim, FoundImage, Ledger, LedgerError, PublishedCopy, RemoteImage,
-    SendKind, Sending, SmugError, SmugMug, StaleRevision, WrongOwner,
+    Album, CatalogView, Claim, FoundImage, Gate, Ledger, LedgerError, PublishedCopy, RemoteImage,
+    SendKind, Sending, SmugError, SmugMug, WrongOwner,
 };
 use rawmakase_extension::protocol::MAX_LINE;
 use rawmakase_extension::protocol::method::{
@@ -44,8 +44,14 @@ const ACTION_ADD: &str = "Add to gallery";
 
 /// How long an export waits for a refresh that is changing the collections, to
 /// begin and then before each send.
+#[cfg(not(test))]
 const REFRESH_TIME: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const REFRESH_TIME: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
 const LONG_REFRESH_TIME: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const LONG_REFRESH_TIME: Duration = Duration::from_millis(500);
 /// Maximum concurrent uploads/replacements per delivery.
 const THREADS: usize = 3;
 /// Files in a row that couldn't reach SmugMug before giving up on the rest.
@@ -77,13 +83,57 @@ pub(crate) struct Destination {
     pub(crate) latest: Option<Latest>,
     /// Exports begun by this program.
     pub(crate) exports: u64,
-    pub(crate) newest: Newest,
+    pub(crate) orders: Arc<Orders>,
     /// Called after an export that sent something.
     pub(crate) sent: Box<dyn Fn(&Context) + Send + Sync>,
 }
 
-/// The latest export that sent each image's file, by the order they began in.
-pub(crate) type Newest = Arc<Mutex<HashMap<String, u64>>>;
+/// The latest export that sent each image's file, by the order they began in,
+/// plus the export order of each in-process pending upload so settling it by
+/// hand in the panel records that order too.
+#[derive(Default)]
+pub(crate) struct Orders {
+    images: Mutex<HashMap<String, u64>>,
+    pending: Mutex<HashMap<i64, u64>>,
+}
+
+impl Orders {
+    pub(crate) fn is_older(&self, image: &str, order: u64) -> bool {
+        let images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        images.get(image).is_some_and(|&newest| newest > order)
+    }
+
+    pub(crate) fn record_image(&self, image: &str, order: u64) {
+        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        images
+            .entry(image.to_owned())
+            .and_modify(|n| *n = (*n).max(order))
+            .or_insert(order);
+    }
+
+    pub(crate) fn remember_upload(&self, send_id: i64, order: u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(send_id, order);
+    }
+
+    pub(crate) fn finish_upload(&self, send_id: i64, image: &str) {
+        let order = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&send_id);
+        if let Some(order) = order {
+            self.record_image(image, order);
+        }
+    }
+
+    pub(crate) fn forget_upload(&self, send_id: i64) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&send_id);
+    }
+}
 
 enum Action {
     Sync(Box<Galleries>),
@@ -159,9 +209,9 @@ struct Shared {
     redactor: Arc<Redactor>,
     /// The signed-in member.
     member: String,
-    /// This export's place in `newest`.
+    /// This export's place in `orders`.
     order: u64,
-    newest: Newest,
+    orders: Arc<Orders>,
     /// A time before the app took the edits it exports, in seconds since 1970.
     began: i64,
     /// A file turned out to be older than that, so the time isn't known.
@@ -449,7 +499,7 @@ impl Shared {
         if jobs.is_empty() {
             return Ok(FileOutcome::skipped(match published {
                 true => "already up to date",
-                false if sync.work.aside.contains(id) => "set aside in Never published",
+                false if sync.view.remembered.held.contains(id) => "set aside in Never published",
                 false => NOWHERE,
             }));
         }
@@ -473,8 +523,9 @@ impl Shared {
         self.upload(photo_uuid, &album, Some(collection), file)
     }
 
-    /// Reads the collections again. What the export was to send is only sent if
-    /// they still ask for it, whatever happened since it began.
+    /// Reads the collections again and stores any decisions found. What the
+    /// export was to send is only sent if they still ask for it, whatever
+    /// happened since it began.
     fn now(&self, sync: &Galleries) -> Result<(CatalogView, Work), Stop> {
         if sync.app.catalog().map_err(Stop::failed)? != sync.catalog {
             return Err(Stop::failed(
@@ -482,23 +533,39 @@ impl Shared {
             ));
         }
         let (ledger, catalog) = (&*self.ledger, &sync.catalog);
-        let view = collections::settled(ledger, catalog, LONG_REFRESH_TIME, &self.stop);
-        if self.stop.load(Ordering::Relaxed) {
-            return Err(SmugError::Cancelled.into());
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            let view = collections::settled(ledger, catalog, LONG_REFRESH_TIME, &self.stop);
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(SmugError::Cancelled.into());
+            }
+            let view = view.map_err(Stop::unread)?.ok_or_else(|| {
+                Stop::failed("the catalog changed, nothing was sent; refresh, then export again")
+            })?;
+            let observed = plan::observe(&view);
+            if !plan::has_changes(&view.remembered, &observed) {
+                let work = plan::work(&view);
+                return Ok((view, work));
+            }
+            match collections::observe(ledger, view) {
+                Ok(view) => {
+                    let work = plan::work(&view);
+                    return Ok((view, work));
+                }
+                Err(collections::ObserveError::Stale(_))
+                    if attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(Stop::failed(e.into_message())),
+            }
         }
-        let view = view.map_err(Stop::unread)?.ok_or_else(|| {
-            Stop::failed("the catalog changed, nothing was sent; refresh, then export again")
-        })?;
-        let view = plan::current(view);
-        let work = plan::work(&view);
-        Ok((view, work))
+        Err(Stop::failed(collections::OTHER_CATALOG))
     }
 
     /// One gate run immediately before every upload, replacement, creation or
     /// automatic link claim: not cancelled, right account, not older than what
     /// already went, and (for Sync) still wanted at the same destination now.
-    /// Reads the catalog at most once.
-    fn gate(&self, photo_uuid: &str, effect: Effect<'_>) -> Result<Option<CatalogView>, Stop> {
+    fn gate(&self, photo_uuid: &str, effect: Effect<'_>) -> Result<Option<Gate>, Stop> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled.into());
         }
@@ -554,13 +621,16 @@ impl Shared {
                 }
             }
         }
-        Ok(Some(view))
+        Ok(Some(Gate {
+            catalog: view.id,
+            revision: view.remembered.revision,
+            fingerprint: view.fingerprint,
+        }))
     }
 
     /// Fails if a later export already succeeded for `image`.
     fn check_order(&self, image: &str) -> Result<(), Stop> {
-        let newest = self.lock_of(&self.newest).get(image).copied();
-        if newest.is_some_and(|newest| newest > self.order) {
+        if self.orders.is_older(image, self.order) {
             return Err(Stop::failed(
                 "a later export already replaced it, nothing was sent",
             ));
@@ -570,11 +640,7 @@ impl Shared {
 
     /// Records that this export succeeded for `image` (called under the photo lock).
     fn record_order(&self, image: &str) {
-        let mut newest = self.lock_of(&self.newest);
-        newest
-            .entry(image.to_owned())
-            .and_modify(|n| *n = (*n).max(self.order))
-            .or_insert(self.order);
+        self.orders.record_image(image, self.order);
     }
 
     /// The collection's gallery, created if it is a new collection.
@@ -597,16 +663,16 @@ impl Shared {
         }
         let gate = || {
             self.gate(photo_uuid, Effect::Create { collection })
-                .map(|_| ())
                 .map_err(stop_to_problem)
         };
         let keep = |album: &Album, creation| {
             for attempt in 0..collections::MAX_STALE_RETRIES {
                 match self.gate(photo_uuid, Effect::Link { collection }) {
-                    Ok(Some(view)) => {
+                    Ok(Some(gate)) => {
                         match self.ledger.link(
-                            &view.id,
-                            view.remembered.revision,
+                            &gate.catalog,
+                            gate.revision,
+                            Some(&gate.fingerprint),
                             collection,
                             &album.uri,
                             path,
@@ -615,7 +681,7 @@ impl Shared {
                         ) {
                             Ok(_) => return Ok(()),
                             Err(e)
-                                if e.is::<StaleRevision>()
+                                if collections::is_retryable(&e)
                                     && attempt + 1 < collections::MAX_STALE_RETRIES =>
                             {
                                 continue;
@@ -688,23 +754,40 @@ impl Shared {
         file: &Snapshot,
     ) -> Result<RemoteImage, Stop> {
         let listed = self.check_gallery(photo_uuid, album, file, None)?;
-        self.gate(photo_uuid, Effect::Upload { album, collection })?;
         let shown = Album {
             name: self.redactor.text(&album.name),
             ..album.clone()
         };
-        let claim = self.ledger.begin_upload(
-            photo_uuid,
-            &shown,
-            &file.name,
-            &file.md5,
-            listed,
-            &self.member,
-        );
-        let sending = self.claimed(claim, photo_uuid, &album.name)?;
+        let mut claimed = None;
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            let gate = self.gate(photo_uuid, Effect::Upload { album, collection })?;
+            let claim = self.ledger.begin_upload(
+                photo_uuid,
+                &shown,
+                &file.name,
+                &file.md5,
+                listed,
+                &self.member,
+                gate.as_ref(),
+            );
+            match claim {
+                Err(e)
+                    if collections::is_retryable(&e)
+                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    continue;
+                }
+                claim => {
+                    claimed = Some(self.claimed(claim, photo_uuid, &album.name)?);
+                    break;
+                }
+            }
+        }
+        let sending = claimed.ok_or_else(|| Stop::failed(collections::OTHER_CATALOG))?;
+        self.orders.remember_upload(sending.id, self.order);
         let reply = self.client.upload(&album.uri, &file.path, &self.stop);
         let remote = self.settle(&sending, reply)?;
-        self.record_order(&remote.uri);
+        self.orders.finish_upload(sending.id, &remote.uri);
         self.note(photo_uuid, &remote.uri);
         Ok(remote)
     }
@@ -880,19 +963,35 @@ impl Shared {
         if let Action::AddToGallery(album) = &self.action {
             self.check_gallery(&copy.photo_uuid, album, file, Some(&copy.image))?;
         }
-        self.gate(&copy.photo_uuid, Effect::Replace { image: &copy.image })?;
         let gallery = gallery.map(|album| self.redactor.text(&album.name));
-        let claim = self.ledger.begin_replacement(
-            &copy.photo_uuid,
-            &copy.image,
-            gallery.as_deref(),
-            &held.md5,
-            &file.name,
-            &file.md5,
-            &self.member,
-        );
         let shown = gallery.as_deref().unwrap_or("the same gallery");
-        let sending = self.claimed(claim, &copy.photo_uuid, shown)?;
+        let mut claimed = None;
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            let gate = self.gate(&copy.photo_uuid, Effect::Replace { image: &copy.image })?;
+            let claim = self.ledger.begin_replacement(
+                &copy.photo_uuid,
+                &copy.image,
+                gallery.as_deref(),
+                &held.md5,
+                &file.name,
+                &file.md5,
+                &self.member,
+                gate.as_ref(),
+            );
+            match claim {
+                Err(e)
+                    if collections::is_retryable(&e)
+                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    continue;
+                }
+                claim => {
+                    claimed = Some(self.claimed(claim, &copy.photo_uuid, shown)?);
+                    break;
+                }
+            }
+        }
+        let sending = claimed.ok_or_else(|| Stop::failed(collections::OTHER_CATALOG))?;
         let reply = self.client.replace(&copy.image, &file.path, &self.stop);
         if matches!(reply, Ok(_) | Err(SmugError::Uncertain(_))) {
             self.record_order(&copy.image);
@@ -961,7 +1060,10 @@ impl Shared {
     /// send stays pending and has to be reported so.
     fn call_off(&self, sending: &Sending, stop: Stop) -> Stop {
         match retry(|| self.ledger.abandon(sending.id)) {
-            Ok(()) => stop,
+            Ok(()) => {
+                self.orders.forget_upload(sending.id);
+                stop
+            }
             Err(e) => Stop::unconfirmed(format!(
                 "nothing was sent, but that couldn't be recorded: {e}; {}",
                 stop.why
@@ -1112,7 +1214,7 @@ impl Destination {
             redactor: self.redactor.clone(),
             member,
             order: self.exports,
-            newest: self.newest.clone(),
+            orders: self.orders.clone(),
             began,
             older: AtomicBool::new(false),
             sent: AtomicBool::new(false),
@@ -1307,6 +1409,11 @@ impl Destination {
             let view = view.ok_or_else(|| {
                 setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
             })?;
+            let now = plan::observe(&view);
+            if !plan::has_changes(&view.remembered, &now) {
+                observed = Some(view);
+                break;
+            }
             match collections::observe(ledger, view) {
                 Ok(view) => {
                     observed = Some(view);
@@ -1480,7 +1587,9 @@ fn match_or_create_album(
             if stop.load(Ordering::SeqCst) {
                 return Err(Problem::Smug(SmugError::Cancelled));
             }
-            check_account(ledger, member).map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
+            check_account(ledger, member)
+                .map(|()| None)
+                .map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
         };
         let keep = |_: &Album, id| ledger.settle_creation(id, true);
         return galleries::claimed(ledger, place, member, gate, make, keep).map_err(begin_error);

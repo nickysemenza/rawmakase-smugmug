@@ -135,12 +135,32 @@ impl App for FakeApp {
                 let name = request["name"].as_str().unwrap().trim();
                 let kind = &request["kind"];
                 let parent = request["parent_id"].as_i64();
+                let max_col: i64 = db
+                    .query_row("SELECT COALESCE(MAX(id), 0) FROM collections", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                let meta_high: Option<i64> = db
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = 'collection_id_high'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                let id = max_col.max(meta_high.unwrap_or(0)) + 1;
                 db.execute(
-                    "INSERT INTO collections (name, parent, kind) VALUES (?1, ?2, ?3)",
-                    params![name, parent, kind.as_str()],
+                    "INSERT INTO collections (id, name, parent, kind) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, name, parent, kind.as_str()],
                 )
                 .unwrap();
-                let id = db.last_insert_rowid();
+                if meta_high.is_some() {
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('collection_id_high', ?1)",
+                        [id.to_string()],
+                    )
+                    .unwrap();
+                }
                 Ok(json!({"created": {"id": id, "name": name, "parent_id": parent, "kind": kind}}))
             }
             "add_to_collection" | "remove_from_collection" => {
@@ -380,12 +400,15 @@ fn a_name_the_app_trims_is_found_again() {
     let mut album = album_at("/api/v2/album/Spaced");
     album.name = " Spaced ".into();
     let mark = ledger.store.mark().unwrap();
-    let sending =
-        went(
-            ledger
-                .store
-                .begin_upload("u3", &album, "c.jpg", &md5_bytes(b"c"), mark, "nicky"),
-        );
+    let sending = went(ledger.store.begin_upload(
+        "u3",
+        &album,
+        "c.jpg",
+        &md5_bytes(b"c"),
+        mark,
+        "nicky",
+        None,
+    ));
     let image = RemoteImage {
         uri: "/api/v2/image/K3".into(),
         url: None,

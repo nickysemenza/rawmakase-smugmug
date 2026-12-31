@@ -21,9 +21,9 @@ Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever delet
 |---|---|
 | Needs publishing | Photos in a gallery's collection that aren't in the gallery yet |
 | Needs republishing | Published photos you've edited since. Add one yourself to send it again. |
-| Never published | Photos that Sync leaves out: those already in the collections, unpublished, at the first refresh, and any you add. To publish one after all, add it to Needs publishing. |
+| Never published | Photos held back from new uploads to any gallery: those already in the collections, unpublished, at the first refresh, and any you add. Existing published copies are still updated. To publish a held photo after all, add it to Needs publishing. |
 
-These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it.
+A hold is on the photo itself, not a single collection. A held photo stays out of every gallery, including ones it joins later, and survives deleting, renaming, or undoing collections until you add it to Needs publishing, which lets it go to every gallery whose collection it is in. Never published shows every held photo in the open catalog. These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it.
 
 Select the photos in the first two lists and export with **Sync galleries**. A refresh runs by itself after each export that sent something.
 
@@ -39,7 +39,7 @@ Good to know:
 - Taking a photo out of a collection doesn't remove it from SmugMug, and the next refresh puts it back.
 - Refresh doesn't notice an edit you reset to the original or replaced with **Read Metadata from Files**, or a changed title or caption. It can list a photo that is up to date, for example one you edited just before exporting it. If you leave Develop right after an edit, give RAWmakase a second to save it first.
 
-The record of what is published is copied once a day to `record-copies` in the extension's data folder, and the last 14 copies are kept. Updating from an older build upgrades the record and leaves the old one beside it, named `published-v4.sqlite`, or `published-v4-2.sqlite` and so on if an update was interrupted. The highest number is the latest. Going back to an older build with it is only safe if nothing was sent since.
+The record of what is published is copied once a day to `record-copies` in the extension's data folder, and the last 14 copies are kept. Updating from an older build upgrades the record and leaves the old one beside it, named `published-v3.sqlite` or `published-v4.sqlite`, whichever the old one was (or `-2` and so on if an update was interrupted). The highest number is the latest. Going back to an older build with it is only safe if nothing was sent since.
 
 You sign in through the browser, with your own SmugMug API key.
 

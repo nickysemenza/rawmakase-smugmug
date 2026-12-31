@@ -3,6 +3,7 @@ mod collections;
 mod decisions;
 mod guards;
 mod holds;
+mod model;
 mod rechecks;
 mod redesign;
 mod sync;
@@ -16,8 +17,8 @@ use crate::{
 };
 use contract::{
     Album, ApiKey, CatalogId, CatalogView, Child, ChildKind, Claim, Creation, CreationClaim,
-    FoundImage, Held, Ledger, LedgerError, MatchReport, Observed, Placed, Privacy, PublishedCopy,
-    RemoteImage, Saved, Sending, SmugError, SmugMug,
+    FoundImage, Gate, Held, Ledger, LedgerError, MatchReport, Observed, Placed, Privacy,
+    PublishedCopy, RemoteImage, Saved, Sending, SmugError, SmugMug,
 };
 use md5::{Digest, Md5};
 use rawmakase_extension::mock::{MockHost, Recorded};
@@ -506,7 +507,7 @@ impl FakeLedger {
             .unwrap_or_else(|| "nicky".into());
         went(
             self.store
-                .begin_upload(photo_uuid, &album_at(album), name, md5, mark, &owner),
+                .begin_upload(photo_uuid, &album_at(album), name, md5, mark, &owner, None),
         )
     }
 
@@ -524,10 +525,9 @@ impl FakeLedger {
             .owner()
             .unwrap()
             .unwrap_or_else(|| "nicky".into());
-        went(
-            self.store
-                .begin_replacement(photo_uuid, image, None, &before, "edit.jpg", md5, &owner),
-        )
+        went(self.store.begin_replacement(
+            photo_uuid, image, None, &before, "edit.jpg", md5, &owner, None,
+        ))
     }
 
     fn unsettled_list(&self) -> Vec<Sending> {
@@ -571,6 +571,7 @@ impl Ledger for FakeLedger {
         file_md5: &str,
         listed: i64,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
         self.log.push(format!("ledger.begin_upload:{}", album.uri));
@@ -578,7 +579,7 @@ impl Ledger for FakeLedger {
             return Ok(Claim::Changed);
         }
         self.store
-            .begin_upload(photo_uuid, album, file_name, file_md5, listed, owner)
+            .begin_upload(photo_uuid, album, file_name, file_md5, listed, owner, gate)
     }
 
     fn begin_replacement(
@@ -590,12 +591,13 @@ impl Ledger for FakeLedger {
         file_name: &str,
         file_md5: &str,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<Claim, LedgerError> {
         self.seen_md5s.lock().unwrap().push(file_md5.to_string());
         self.log.push(format!("ledger.begin_replacement:{image}"));
         failure(&self.begin_repl_err)?;
         self.store.begin_replacement(
-            photo_uuid, image, gallery, before, file_name, file_md5, owner,
+            photo_uuid, image, gallery, before, file_name, file_md5, owner, gate,
         )
     }
 
@@ -643,8 +645,8 @@ impl Ledger for FakeLedger {
         revision: i64,
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
-        aside: &BTreeMap<i64, BTreeSet<i64>>,
-        lists: &BTreeMap<String, i64>,
+        held: &BTreeSet<i64>,
+        lists: &BTreeMap<i64, String>,
         list_known: &BTreeMap<i64, BTreeSet<i64>>,
     ) -> Result<i64, LedgerError> {
         self.store.seed(
@@ -652,7 +654,7 @@ impl Ledger for FakeLedger {
             revision,
             fingerprint,
             links,
-            aside,
+            held,
             lists,
             list_known,
         )
@@ -701,14 +703,23 @@ impl Ledger for FakeLedger {
         &self,
         catalog: &CatalogId,
         revision: i64,
+        fingerprint: Option<&str>,
         collection: i64,
         album: &str,
         path: &[String],
         creation: Option<i64>,
         owner: Option<&str>,
     ) -> Result<i64, LedgerError> {
-        self.store
-            .link(catalog, revision, collection, album, path, creation, owner)
+        self.store.link(
+            catalog,
+            revision,
+            fingerprint,
+            collection,
+            album,
+            path,
+            creation,
+            owner,
+        )
     }
 
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
@@ -730,9 +741,10 @@ impl Ledger for FakeLedger {
         folder: bool,
         shown: &str,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<CreationClaim, LedgerError> {
         self.store
-            .begin_creation(parent, name, folder, shown, owner)
+            .begin_creation(parent, name, folder, shown, owner, gate)
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {

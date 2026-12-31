@@ -81,7 +81,7 @@ fn an_explicitly_signed_out_person_can_settle_a_creation() {
     let h = Harness::from_parts(default_settings(), log, smug, ledger, FakeSignIn::new(None));
     h.ledger.claim_owner("other").unwrap();
     h.ledger
-        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .begin_creation(TOP, "Trip", false, "Trip", "other", None)
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
@@ -123,9 +123,10 @@ impl Ledger for PausingObserve {
         file_md5: &str,
         listed: i64,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<Claim, LedgerError> {
         self.inner
-            .begin_upload(photo_uuid, album, file_name, file_md5, listed, owner)
+            .begin_upload(photo_uuid, album, file_name, file_md5, listed, owner, gate)
     }
     fn begin_replacement(
         &self,
@@ -136,9 +137,10 @@ impl Ledger for PausingObserve {
         file_name: &str,
         file_md5: &str,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<Claim, LedgerError> {
         self.inner.begin_replacement(
-            photo_uuid, image, gallery, before, file_name, file_md5, owner,
+            photo_uuid, image, gallery, before, file_name, file_md5, owner, gate,
         )
     }
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError> {
@@ -165,8 +167,8 @@ impl Ledger for PausingObserve {
         revision: i64,
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
-        aside: &BTreeMap<i64, BTreeSet<i64>>,
-        lists: &BTreeMap<String, i64>,
+        held: &BTreeSet<i64>,
+        lists: &BTreeMap<i64, String>,
         list_known: &BTreeMap<i64, BTreeSet<i64>>,
     ) -> Result<i64, LedgerError> {
         self.inner.seed(
@@ -174,7 +176,7 @@ impl Ledger for PausingObserve {
             revision,
             fingerprint,
             links,
-            aside,
+            held,
             lists,
             list_known,
         )
@@ -230,14 +232,23 @@ impl Ledger for PausingObserve {
         &self,
         catalog: &CatalogId,
         revision: i64,
+        fingerprint: Option<&str>,
         collection: i64,
         album: &str,
         path: &[String],
         creation: Option<i64>,
         owner: Option<&str>,
     ) -> Result<i64, LedgerError> {
-        self.inner
-            .link(catalog, revision, collection, album, path, creation, owner)
+        self.inner.link(
+            catalog,
+            revision,
+            fingerprint,
+            collection,
+            album,
+            path,
+            creation,
+            owner,
+        )
     }
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
         self.inner.unmark(photo_uuid)
@@ -255,9 +266,10 @@ impl Ledger for PausingObserve {
         folder: bool,
         shown: &str,
         owner: &str,
+        gate: Option<&Gate>,
     ) -> Result<CreationClaim, LedgerError> {
         self.inner
-            .begin_creation(parent, name, folder, shown, owner)
+            .begin_creation(parent, name, folder, shown, owner, gate)
     }
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
         self.inner.settle_creation(id, created)
@@ -283,13 +295,6 @@ fn revision_interleaving_refuses_stale_observe_and_retries_without_clobbering() 
     assert_eq!(app.tree()[NEW], vec![3]);
 
     let before = h.ledger.view(&app.catalog).unwrap();
-    let trip_id = *before
-        .remembered
-        .links
-        .iter()
-        .find(|(_, a)| a.as_str() == TRIP)
-        .unwrap()
-        .0;
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -309,9 +314,9 @@ fn revision_interleaving_refuses_stale_observe_and_retries_without_clobbering() 
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     // Without touching the catalog file (so fingerprint stays identical!), commit a
-    // concurrent decision at revision R -> R+1 that sets photo 3 aside in Trip.
+    // concurrent decision at revision R -> R+1 that holds photo 3.
     let concurrent = Observed {
-        aside: BTreeMap::from([(trip_id, BTreeSet::from([3]))]),
+        hold: BTreeSet::from([3]),
         list_known: before.remembered.list_known.clone(),
         ..Default::default()
     };
@@ -427,4 +432,190 @@ fn a_list_that_was_deleted_and_brought_back_is_still_the_plugins() {
     );
     let result = sync(&h, &[3]);
     assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+}
+
+#[test]
+fn duplicate_own_lists_both_count_and_are_reported() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    put(&app, "Trip", 4);
+    refresh(&*app, &*h.ledger).unwrap();
+    // Rename Never published to Former, delete it, refresh (creating a new
+    // Never published), then bring Former back so both exist at once.
+    app.sql(
+        "UPDATE collections SET name='Former' WHERE name='Never published';
+         CREATE TABLE gone AS SELECT * FROM collections WHERE name='Former';
+         DELETE FROM collections WHERE name='Former';",
+    );
+    refresh(&*app, &*h.ledger).unwrap();
+    app.sql("INSERT INTO collections SELECT * FROM gone;");
+    // Photo 3 added to Former, photo 4 added to current Never published.
+    put(&app, "Former", 3);
+    put(&app, "Never published", 4);
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(done.duplicate_lists.len(), 1, "{done:?}");
+    assert!(
+        done.duplicate_lists[0].contains("2 Never published"),
+        "{done:?}"
+    );
+    assert!(done.publish.is_empty(), "{done:?}");
+    assert_eq!(app.tree()[NEVER], vec![3, 4]);
+    let result = sync(&h, &[3, 4]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+    // Panel renders the duplicate list warning within control limits.
+    done.save(h.data_dir.path(), &crate::redact::Redactor::default());
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let mut texts = Vec::new();
+    collect_texts(&panel, &mut texts);
+    assert!(texts.join("\n").contains("2 Never published"), "{texts:?}");
+}
+
+#[test]
+fn a_reused_former_list_id_in_a_restored_catalog_is_blocked_and_reported() {
+    let (h, app) = synced();
+    app.sql("INSERT INTO meta VALUES ('collection_id_high', '900')");
+    refresh(&*app, &*h.ledger).unwrap();
+    // Simulate restoring an older catalog where the old Never published id was
+    // handed out to a real collection named Vacation.
+    app.sql(
+        "UPDATE meta SET value = '500';
+         UPDATE collections SET name = 'Vacation' WHERE name = 'Never published';",
+    );
+    put(&app, "Vacation", 3);
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(done.blocked_lists.len(), 1, "{done:?}");
+    assert!(
+        done.blocked_lists[0].contains("Vacation")
+            && done.blocked_lists[0].contains("Never published"),
+        "{done:?}"
+    );
+    // Even after releasing 3, nothing is published from Vacation.
+    put(&app, "Needs publishing", 3);
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+    done.save(h.data_dir.path(), &crate::redact::Redactor::default());
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let mut texts = Vec::new();
+    collect_texts(&panel, &mut texts);
+    assert!(
+        texts
+            .join("\n")
+            .contains("Vacation has the id of an earlier Never published list"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn releasing_a_held_photo_not_in_any_gallery_ends_the_hold() {
+    let (h, app) = synced();
+    put(&app, "Never published", 3);
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(done.aside, 1);
+    assert_eq!(app.tree()[NEVER], vec![3]);
+    put(&app, "Needs publishing", 3);
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(done.aside, 0);
+    assert_eq!(app.tree()[NEVER], Vec::<i64>::new());
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
+    // Joining Trip later publishes it because the hold ended.
+    put(&app, "Trip", 3);
+    let result = sync(&h, &[3]);
+    assert_eq!(sends(&h).len(), 1, "{:?} {result:?}", sends(&h));
+}
+
+#[test]
+fn a_hold_blocks_new_uploads_but_still_replaces_already_published_copies() {
+    let (h, app) = synced();
+    put(&app, "Never published", 1);
+    collection(&app, "collection", "Friends", "SmugMug");
+    put(&app, "Friends", 1);
+    app.sql("UPDATE photos SET edited_at = '2030-01-01 00:00:00' WHERE id = 1");
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[NEVER], vec![1]);
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
+    assert_eq!(app.tree()[EDITED], vec![1]);
+    let result = sync(&h, &[1]);
+    let sent = sends(&h);
+    assert_eq!(sent.len(), 1, "{sent:?} {done:?} {result:?}");
+    assert!(
+        sent[0].starts_with("smug.replace:/api/v2/image/K1"),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn refresh_after_restoring_catalog_never_links_reused_former_list_id() {
+    // Regression found by the model test (seed 2): after restoring an older
+    // catalog whose collection ids are lower than a former own list's id,
+    // creating a gallery collection during refresh can be handed that former
+    // list id by SQLite. Refresh must never link it to a gallery.
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    let mut best = album_at("/api/v2/album/Best");
+    best.name = "Best".into();
+    h.smug.set_albums(vec![album_at(TRIP), best.clone()]);
+    upload(&h.ledger, "u1", TRIP, "K1");
+    let mark = h.ledger.store.mark().unwrap();
+    let s = went(
+        h.ledger
+            .store
+            .begin_upload("u2", &best, "2.jpg", "k2", mark, "nicky", None),
+    );
+    h.ledger
+        .store
+        .finish_upload(
+            s.id,
+            &RemoteImage {
+                uri: "/api/v2/image/K2".into(),
+                url: None,
+            },
+        )
+        .unwrap();
+    app.sql(
+        "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'),
+                                        (51, 'Trip', 50, 'collection');
+         INSERT INTO collection_photos VALUES (51, 1), (51, 3);",
+    );
+    refresh(&*app, &*h.ledger).unwrap();
+    // Delete Never published (54) and refresh so SQLite creates a new Never
+    // published at id 56 (after Best at 55).
+    app.sql("DELETE FROM collection_photos WHERE collection = 54; DELETE FROM collections WHERE id = 54;");
+    refresh(&*app, &*h.ledger).unwrap();
+    let before = h.ledger.view(&app.catalog).unwrap();
+    assert!(
+        before.remembered.lists.contains_key(&56),
+        "{:?}",
+        before.remembered.lists
+    );
+
+    // Restore an older catalog with only SmugMug (50) and a collection at 52,
+    // so refresh creates lists at 53, 54, 55 and then Best at id 56.
+    app.sql(
+        "DELETE FROM collection_photos;
+         DELETE FROM collections;
+         DELETE FROM meta;
+         INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'),
+                                        (52, 'Friends', 50, 'collection');
+         INSERT INTO collection_photos VALUES (52, 4);",
+    );
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    let after = h.ledger.view(&app.catalog).unwrap();
+    assert!(
+        !after.remembered.links.contains_key(&56),
+        "former list id 56 must never be linked to a gallery: {:?}",
+        after.remembered.links
+    );
+    assert!(
+        done.blocked_lists
+            .iter()
+            .any(|msg| msg.contains("Best") && msg.contains("Never published")),
+        "{done:?}"
+    );
+    // A following refresh changes nothing.
+    app.take_changes();
+    refresh(&*app, &*h.ledger).unwrap();
+    assert!(app.take_changes().is_empty());
 }

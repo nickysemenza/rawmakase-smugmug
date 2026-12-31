@@ -151,7 +151,7 @@ fn a_stored_link_shows_no_secret() {
     album.url = "https://example.org/Trip?token=old-fake-secret".into();
     h.ledger
         .store
-        .begin_upload("u1", &album, "1.jpg", "bytes", 0, "nicky")
+        .begin_upload("u1", &album, "1.jpg", "bytes", 0, "nicky", None)
         .unwrap();
     let panel = h.host.open_panel(PANEL_ID).unwrap();
     let mut texts = vec![];
@@ -224,16 +224,20 @@ fn a_link_from_an_older_record_shows_no_secret() {
     assert!(!texts.join(" ").contains("old-fake-secret"), "{texts:?}");
 }
 #[test]
-fn setting_a_photo_aside_again_holds_for_every_gallery() {
+fn a_hold_survives_leaving_a_collection_and_setting_aside_again_holds_during_sync() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
     take(&app, "Trip", 3);
     refresh(&*app, &*h.ledger).unwrap();
-    assert_eq!(app.tree()[NEVER], Vec::<i64>::new());
+    assert_eq!(app.tree()[NEVER], vec![3]);
     collection(&app, "collection", "Friends", "SmugMug");
     put(&app, "Friends", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
+    assert_eq!(app.tree()[NEVER], vec![3]);
+    put(&app, "Needs publishing", 3);
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEW], vec![3]);
     h.begin(1, json!({"action":"Sync galleries"})).unwrap();
@@ -244,7 +248,7 @@ fn setting_a_photo_aside_again_holds_for_every_gallery() {
     assert!(sends(&h).is_empty(), "{:?} {tree:?} {result:?}", sends(&h));
 }
 #[test]
-fn starting_over_keeps_a_photo_out_of_the_gallery_it_was_kept_from() {
+fn starting_over_keeps_a_held_photo_out_of_every_gallery() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
@@ -254,15 +258,11 @@ fn starting_over_keeps_a_photo_out_of_the_gallery_it_was_kept_from() {
     put(&app, "Friends", 3);
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
-    assert_eq!(app.tree()[NEW], vec![3]);
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
     app.sql("UPDATE meta SET value='500'");
     let done = refresh(&*app, &*h.ledger).unwrap();
     let result = sync(&h, &[3]);
-    assert!(
-        !sends(&h).iter().any(|s| s.contains(TRIP)),
-        "{:?} {done:?} {result:?}",
-        sends(&h)
-    );
+    assert!(sends(&h).is_empty(), "{:?} {done:?} {result:?}", sends(&h));
 }
 #[test]
 fn an_export_that_read_too_early_leaves_the_history_alone() {
@@ -282,7 +282,7 @@ fn an_export_that_read_too_early_leaves_the_history_alone() {
     .unwrap();
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
-    assert_eq!(app.tree()[NEW], vec![3]);
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
     let error = crate::collections::observe(&*h.ledger, old)
         .err()
         .unwrap()
@@ -290,7 +290,7 @@ fn an_export_that_read_too_early_leaves_the_history_alone() {
     let done = refresh(&*app, &*h.ledger).unwrap();
     let result = sync(&h, &[3]);
     assert!(
-        !sends(&h).iter().any(|s| s.contains(TRIP)),
+        sends(&h).is_empty(),
         "{:?} {done:?} {result:?} {error}",
         sends(&h)
     );
@@ -300,7 +300,7 @@ fn a_decision_waits_until_the_account_can_be_told() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
     h.ledger
-        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .begin_creation(TOP, "Trip", false, "Trip", "other", None)
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
@@ -316,7 +316,7 @@ fn somebody_elses_creation_isnt_settled() {
     let h = Harness::new();
     h.ledger.claim_owner("other").unwrap();
     h.ledger
-        .begin_creation(TOP, "Trip", false, "Trip", "other")
+        .begin_creation(TOP, "Trip", false, "Trip", "other", None)
         .unwrap();
     let id = h.ledger.unsettled_creations().unwrap()[0].id;
     h.host.open_panel(PANEL_ID).unwrap();
@@ -430,7 +430,7 @@ fn an_older_sync_leaves_a_newer_file_that_was_there_alone() {
     assert!(sends(&h).is_empty(), "{:?}", sends(&h));
 }
 #[test]
-fn a_photo_kept_from_one_gallery_still_goes_to_another() {
+fn a_held_photo_stays_held_in_new_galleries_until_released_to_both() {
     let (h, app) = start();
     put(&app, "Trip", 1);
     put(&app, "Trip", 3);
@@ -439,13 +439,28 @@ fn a_photo_kept_from_one_gallery_still_goes_to_another() {
     put(&app, "Friends", 3);
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
-    assert_eq!(app.tree()[NEW], vec![3]);
+    assert_eq!(app.tree()[NEW], Vec::<i64>::new());
     let done = refresh(&*app, &*h.ledger).unwrap();
-    let result = sync(&h, &[3]);
+    let held_result = sync(&h, &[3]);
     assert!(
-        !sends(&h).iter().any(|s| s.contains(TRIP)) && sends(&h).len() == 2,
-        "{:?} {done:?} {result:?}",
+        sends(&h).is_empty(),
+        "{:?} {done:?} {held_result:?}",
         sends(&h)
+    );
+    put(&app, "Needs publishing", 3);
+    let result = sync(&h, &[3]);
+    let sent = sends(&h);
+    assert!(
+        sent.iter().any(|s| s.contains(TRIP))
+            && sent
+                .iter()
+                .any(|s| s.contains("smug.create_gallery") && s.contains("Friends"))
+            && sent
+                .iter()
+                .filter(|s| s.starts_with("smug.upload:"))
+                .count()
+                == 2,
+        "{sent:?} {done:?} {result:?}",
     );
 }
 #[test]
@@ -525,6 +540,7 @@ fn a_mark_by_hand_counts_for_a_photo_that_is_behind_too() {
         "k9",
         h.ledger.store.mark().unwrap(),
         "nicky",
+        None,
     ))
     .id;
     h.ledger

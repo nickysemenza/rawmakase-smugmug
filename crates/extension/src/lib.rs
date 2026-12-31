@@ -156,6 +156,7 @@ pub(crate) fn extension_with_hooks(
     let quitting = Arc::new(AtomicBool::new(false));
     let process_lock = Arc::new(ProcessLock::default());
     let photo_locks = Arc::new(PhotoLocks::default());
+    let orders = Arc::new(delivery::Orders::default());
     let redactor = Arc::new(Redactor::default());
     let smugmug: SmugFactory = Arc::new({
         let redactor = redactor.clone();
@@ -174,6 +175,7 @@ pub(crate) fn extension_with_hooks(
         app: app.clone(),
         process_lock: process_lock.clone(),
         photo_locks: photo_locks.clone(),
+        orders: orders.clone(),
         redactor: redactor.clone(),
         quitting: quitting.clone(),
         state: Default::default(),
@@ -189,7 +191,7 @@ pub(crate) fn extension_with_hooks(
         started: delivery::unix_time(std::time::SystemTime::now()),
         latest: None,
         exports: 0,
-        newest: Default::default(),
+        orders,
         sent: Box::new({
             let panel = panel.clone();
             move |cx| panel.start_refresh(cx, false)

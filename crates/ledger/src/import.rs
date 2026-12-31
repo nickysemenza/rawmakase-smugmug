@@ -158,12 +158,19 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
              SELECT ?1 FROM marked WHERE photo_uuid = ?2",
         )?;
         let mut mark_delete = tx.prepare("DELETE FROM marked WHERE photo_uuid = ?1")?;
-        let mut moved_marks = false;
+        let mut hold_insert = tx.prepare(
+            "INSERT OR IGNORE INTO held (photo_uuid)
+             SELECT ?1 FROM held WHERE photo_uuid = ?2",
+        )?;
+        let mut hold_delete = tx.prepare("DELETE FROM held WHERE photo_uuid = ?1")?;
+        let mut moved_state = false;
         for (old_uuid, new_uuid) in moved_uuids {
             mark_insert.execute(params![new_uuid, old_uuid])?;
-            moved_marks |= mark_delete.execute([old_uuid])? > 0;
+            moved_state |= mark_delete.execute([old_uuid])? > 0;
+            hold_insert.execute(params![new_uuid, old_uuid])?;
+            moved_state |= hold_delete.execute([old_uuid])? > 0;
         }
-        if moved_marks {
+        if moved_state {
             tx.execute(
                 "UPDATE remembered_catalog SET revision = revision + 1 WHERE id = 1",
                 [],

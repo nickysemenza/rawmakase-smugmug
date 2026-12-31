@@ -1,9 +1,10 @@
 //! Finds a collection's gallery on SmugMug by its folders and name, and creates
 //! the ones that are missing. SmugMug lets two galleries share a name, so a
 //! creation is written down first and one that went unanswered isn't repeated.
+use crate::collections;
 use contract::{
-    Album, ChildKind, Creation, CreationClaim, Ledger, LedgerError, Privacy, SmugError, SmugMug,
-    WrongOwner,
+    Album, ChildKind, Creation, CreationClaim, Gate, Ledger, LedgerError, Privacy, SmugError,
+    SmugMug, WrongOwner,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -99,7 +100,7 @@ pub(crate) fn create(
     path: &[String],
     owner: &str,
     stop: &AtomicBool,
-    mut gate: impl FnMut() -> Result<(), Problem>,
+    mut gate: impl FnMut() -> Result<Option<Gate>, Problem>,
     keep: impl FnOnce(&Album, i64) -> Result<(), LedgerError>,
 ) -> Result<Album, Problem> {
     let (mut folder, missing) = match find(client, ledger, path, stop)? {
@@ -166,7 +167,7 @@ pub(crate) fn claimed<T>(
     ledger: &dyn Ledger,
     place: Place<'_>,
     owner: &str,
-    gate: impl FnOnce() -> Result<(), Problem>,
+    mut gate: impl FnMut() -> Result<Option<Gate>, Problem>,
     make: impl FnOnce() -> Result<T, SmugError>,
     keep: impl FnOnce(&T, i64) -> Result<(), LedgerError>,
 ) -> Result<T, Problem> {
@@ -175,25 +176,46 @@ pub(crate) fn claimed<T>(
     let unrecorded = |e: LedgerError| {
         Problem::Unconfirmed(format!("the {what} {shown} couldn't be written down: {e}"))
     };
-    gate()?;
-    let claim = ledger.begin_creation(place.parent, place.name, place.folder, shown, owner);
-    let creation = match claim {
-        Ok(CreationClaim::Go(creation)) => creation,
-        Ok(CreationClaim::Unsettled(creation)) => return Err(unsettled(&creation)),
-        Ok(CreationClaim::Recent) => {
-            return Err(Problem::Person(format!(
-                "the {what} {shown} was created a moment ago, but SmugMug doesn't list it yet; try again later"
-            )));
+    let mut claimed_creation = None;
+    for attempt in 0..collections::MAX_STALE_RETRIES {
+        let checked = gate()?;
+        let claim = ledger.begin_creation(
+            place.parent,
+            place.name,
+            place.folder,
+            shown,
+            owner,
+            checked.as_ref(),
+        );
+        match claim {
+            Ok(CreationClaim::Go(creation)) => {
+                claimed_creation = Some(creation);
+                break;
+            }
+            Ok(CreationClaim::Unsettled(creation)) => return Err(unsettled(&creation)),
+            Ok(CreationClaim::Recent) => {
+                return Err(Problem::Person(format!(
+                    "the {what} {shown} was created a moment ago, but SmugMug doesn't list it yet; try again later"
+                )));
+            }
+            Err(e)
+                if collections::is_retryable(&e)
+                    && attempt + 1 < collections::MAX_STALE_RETRIES =>
+            {
+                continue;
+            }
+            Err(e) if e.is::<WrongOwner>() => {
+                return Err(Problem::Smug(SmugError::Auth(e.to_string())));
+            }
+            Err(e) => {
+                return Err(Problem::Person(format!(
+                    "nothing was sent, couldn't write it down: {e}"
+                )));
+            }
         }
-        Err(e) if e.is::<WrongOwner>() => {
-            return Err(Problem::Smug(SmugError::Auth(e.to_string())));
-        }
-        Err(e) => {
-            return Err(Problem::Person(format!(
-                "nothing was sent, couldn't write it down: {e}"
-            )));
-        }
-    };
+    }
+    let creation =
+        claimed_creation.ok_or_else(|| Problem::Gated(collections::OTHER_CATALOG.into()))?;
     match make() {
         Ok(made) => {
             keep(&made, creation.id).map_err(unrecorded)?;

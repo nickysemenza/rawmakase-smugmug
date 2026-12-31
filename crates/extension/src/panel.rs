@@ -2,7 +2,7 @@
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
 use crate::collections::{self, Refreshed, Unlinked};
-use crate::delivery::{not_theirs, same_account};
+use crate::delivery::{Orders, not_theirs, same_account};
 use crate::galleries::{self, Found, Problem, say, show};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::plan;
@@ -11,9 +11,7 @@ use crate::{
     AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SignIn, SmugFactory,
     read_api_key,
 };
-use contract::{
-    ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError, StaleRevision,
-};
+use contract::{ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
 use rawmakase_extension::protocol::controls::{
     Choice as PageOption, Condition, Control, ControlKind,
 };
@@ -72,6 +70,7 @@ pub(crate) struct Inner {
     pub(crate) app: AppFactory,
     pub(crate) process_lock: Arc<ProcessLock>,
     pub(crate) photo_locks: Arc<PhotoLocks>,
+    pub(crate) orders: Arc<Orders>,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) quitting: Arc<AtomicBool>,
     pub(crate) state: Mutex<PanelState>,
@@ -424,9 +423,13 @@ impl Inner {
                         look = Some(self.look(data_dir, api_key, &*ledger, &sending));
                         Ok(())
                     }
-                    Choice::Record(image) => ledger.finish_upload(id, &image),
+                    Choice::Record(image) => ledger.finish_upload(id, &image).inspect(|()| {
+                        self.orders.finish_upload(id, &image.uri);
+                    }),
                     Choice::Replaced => ledger.finish_replacement(id),
-                    Choice::SendAgain => ledger.abandon(id),
+                    Choice::SendAgain => ledger.abandon(id).inspect(|()| {
+                        self.orders.forget_upload(id);
+                    }),
                 };
                 settled.map_err(|e| format!("Couldn't write that down: {e}"))?;
             }
@@ -434,19 +437,19 @@ impl Inner {
         Ok((look, Record::read(&*ledger)))
     }
 
-    /// Fails if somebody else than the record's owner is signed in. Explicitly
-    /// signed out means the person's word is enough; signed in but the account
-    /// check failed means refuse and say to try again.
+    /// Fails if somebody else than the record's owner is signed in, or if
+    /// someone is signed in and the account check fails (even when the record
+    /// has no known owner yet). Explicitly signed out: the person's word is
+    /// enough.
     fn no_other_account(
         &self,
         data_dir: &Path,
         api_key: &Result<ApiKey, RemoteError>,
         ledger: &dyn Ledger,
     ) -> Result<(), String> {
-        let owner = ledger.owner();
-        let Some(owner) = owner.map_err(|e| format!("Couldn't read the record: {e}"))? else {
-            return Ok(());
-        };
+        let owner = ledger
+            .owner()
+            .map_err(|e| format!("Couldn't read the record: {e}"))?;
         let signed_in = self.sign_in.signed_in(data_dir).map_err(|e| {
             format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
         })?;
@@ -464,7 +467,9 @@ impl Inner {
             .map_err(|e| {
                 format!("Couldn't check which SmugMug account is signed in ({e}). Try again.")
             })?;
-        if member != owner {
+        if let Some(owner) = owner
+            && member != owner
+        {
             return Err(not_theirs(&owner, &member).message);
         }
         Ok(())
@@ -709,6 +714,7 @@ impl Inner {
             match ledger.link(
                 &view.id,
                 view.remembered.revision,
+                Some(&view.fingerprint),
                 seen.collection,
                 &album.uri,
                 &seen.path,
@@ -717,7 +723,8 @@ impl Inner {
             ) {
                 Ok(_) => return Ok(None),
                 Err(e)
-                    if e.is::<StaleRevision>() && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                    if collections::is_retryable(&e)
+                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
                     continue;
                 }
@@ -1021,6 +1028,8 @@ fn format_refreshed(done: &Refreshed) -> String {
         says.push(format!("{added} added to collections"));
     }
     says.extend(skipped(done));
+    says.extend(done.duplicate_lists.iter().cloned());
+    says.extend(done.blocked_lists.iter().cloned());
     says.join(" · ")
 }
 
@@ -1062,8 +1071,24 @@ fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Co
     let edited = edited.map(|(photo, galleries)| format!("{photo}: {}", named(galleries)));
     row("To republish", photos(done.edited.len()), edited.collect());
     if done.aside > 0 {
-        let help = "In a gallery's collection, but left out of syncs there. To publish one, add it to Needs publishing.";
+        let help = "Held back from new uploads to any gallery. To publish one, add it to Needs publishing.";
         row(plan::NEVER, photos(done.aside), vec![help.into()]);
+    }
+    if !done.duplicate_lists.is_empty() {
+        let total = format!(
+            "{} duplicate {}",
+            done.duplicate_lists.len(),
+            plural(done.duplicate_lists.len(), "list", "lists")
+        );
+        row("Lists", total, done.duplicate_lists.clone());
+    }
+    if !done.blocked_lists.is_empty() {
+        let total = format!(
+            "{} blocked {}",
+            done.blocked_lists.len(),
+            plural(done.blocked_lists.len(), "collection", "collections")
+        );
+        row("Blocked", total, done.blocked_lists.clone());
     }
     if !done.added.is_empty() {
         let (total, lines) = by_gallery(&done.added);

@@ -123,6 +123,11 @@ pub(crate) struct Refreshed {
     pub(crate) unplaced: usize,
     /// Galleries whose name is taken by something else.
     pub(crate) blocked: Vec<String>,
+    /// Collections under SmugMug blocked because their id belonged to an earlier
+    /// plugin list.
+    pub(crate) blocked_lists: Vec<String>,
+    /// Plugin lists that currently exist more than once in the catalog.
+    pub(crate) duplicate_lists: Vec<String>,
     /// When it finished, in seconds since 1970.
     pub(crate) at: i64,
     /// The collections behind `create`, to look for on SmugMug.
@@ -292,27 +297,35 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
     // something the person did.
     if !view.remembered.known || plan::is_other(&view) {
         plan::forget(&mut view);
-        let (links, aside, list_known) = plan::seed(&view);
-        let lists = view.remembered.lists.clone();
+        let (links, new_held, list_known) = plan::seed(&view);
+        let active_lists: BTreeMap<i64, String> = view
+            .remembered
+            .lists
+            .iter()
+            .filter(|(_, l)| l.active)
+            .map(|(&id, l)| (id, l.name.clone()))
+            .collect();
         let rev = ledger
             .seed(
                 &view.id,
                 view.remembered.revision,
                 Some(&view.fingerprint),
                 &links,
-                &aside,
-                &lists,
+                &new_held,
+                &active_lists,
                 &list_known,
             )
             .map_err(ledger_err)?;
+        let mut held = view.remembered.held;
+        held.extend(new_held);
         view.remembered = Remembered {
             known: false,
             ready: false,
             legacy: view.remembered.legacy,
             revision: rev,
-            lists,
+            lists: view.remembered.lists,
             links,
-            aside,
+            held,
             list_known,
             marked: BTreeSet::new(),
         };
@@ -342,14 +355,36 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
         let listed = view.members.get(&list).unwrap_or(&none);
         let stale: Vec<i64> = listed.difference(wanted).copied().collect();
         let missing: Vec<i64> = wanted.difference(listed).copied().collect();
-        let known_during: BTreeSet<i64> = listed | wanted;
-        rev = ledger
-            .placing(&tree.id(&view), rev, list, &known_during)
-            .map_err(ledger_err)?;
-        tree.change("remove_from_collection", list, &stale)
-            .map_err(ObserveError::Other)?;
-        tree.change("add_to_collection", list, &missing)
-            .map_err(ObserveError::Other)?;
+        if name == plan::NEVER {
+            // Drop removals from list_known BEFORE asking the app so an
+            // interrupted removal leaves the photo held if found there again.
+            if !stale.is_empty() || !missing.is_empty() {
+                rev = ledger
+                    .placing(&tree.id(&view), rev, list, wanted)
+                    .map_err(ledger_err)?;
+            }
+            tree.change("remove_from_collection", list, &stale)
+                .map_err(ObserveError::Other)?;
+            tree.change("add_to_collection", list, &missing)
+                .map_err(ObserveError::Other)?;
+        } else {
+            // Keep removals known until the app confirms, then drop them at once.
+            if !stale.is_empty() || !missing.is_empty() {
+                let known_during: BTreeSet<i64> = listed | wanted;
+                rev = ledger
+                    .placing(&tree.id(&view), rev, list, &known_during)
+                    .map_err(ledger_err)?;
+            }
+            tree.change("remove_from_collection", list, &stale)
+                .map_err(ObserveError::Other)?;
+            if !stale.is_empty() {
+                rev = ledger
+                    .placing(&tree.id(&view), rev, list, wanted)
+                    .map_err(ledger_err)?;
+            }
+            tree.change("add_to_collection", list, &missing)
+                .map_err(ObserveError::Other)?;
+        }
         placed.lists.insert(list, wanted.clone());
     }
 
@@ -373,16 +408,42 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
                 continue;
             }
             None => match place(&mut tree, root, &path).map_err(ObserveError::Other)? {
-                // Only one made just now is surely nobody else's.
-                Some(id) if tree.made.contains(&id) && !linked.values().any(|l| *l == id) => {
+                // Only one made just now is surely nobody else's, and never a
+                // collection id that once belonged to one of the plugin's lists.
+                Some(id)
+                    if tree.made.contains(&id)
+                        && !linked.values().any(|l| *l == id)
+                        && !view.remembered.lists.contains_key(&id) =>
+                {
                     rev = ledger
-                        .link(&tree.id(&view), rev, id, &gallery.album, &path, None, None)
+                        .link(
+                            &tree.id(&view),
+                            rev,
+                            None,
+                            id,
+                            &gallery.album,
+                            &path,
+                            None,
+                            None,
+                        )
                         .map_err(ledger_err)?;
                     linked.insert(gallery.album.clone(), id);
                     id
                 }
                 found => {
-                    if !done.blocked.contains(&show(&path)) {
+                    if let Some(former) = found
+                        .and_then(|id| view.remembered.lists.get(&id))
+                        .filter(|l| !l.active)
+                    {
+                        let msg = format!(
+                            "{} has the id of an earlier {} list, so nothing is published from it. Move its photos into a new collection to publish them.",
+                            show(&path),
+                            former.name
+                        );
+                        if !done.blocked_lists.contains(&msg) {
+                            done.blocked_lists.push(msg);
+                        }
+                    } else if !done.blocked.contains(&show(&path)) {
                         done.blocked.push(show(&path));
                     }
                     let free = |id: &i64| work.unlinked.contains(id);
@@ -432,7 +493,8 @@ fn own(
     // Earlier builds had this list and no record of it.
     let earlier = name == plan::EDITED && view.remembered.legacy;
     let free = !view.members.contains_key(&list) || earlier;
-    if !free || view.remembered.links.contains_key(&list) {
+    let known_other = !tree.made.contains(&list) && view.remembered.lists.contains_key(&list);
+    if !free || view.remembered.links.contains_key(&list) || known_other {
         return Err(ObserveError::Other(taken("collection", name)));
     }
     *rev = ledger
@@ -483,6 +545,21 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         done.publish.insert(gallery, names(view, photos));
     }
     done.aside = work.aside.len();
+    for (_, path, former) in plan::blocked_lists(view) {
+        done.blocked_lists.push(format!(
+            "{} has the id of an earlier {} list, so nothing is published from it. Move its photos into a new collection to publish them.",
+            show(&path),
+            former
+        ));
+    }
+    for (name, names) in plan::duplicate_lists(view) {
+        done.duplicate_lists.push(format!(
+            "There are {} {} lists ({}). Additions to either count; delete the extra one.",
+            names.len(),
+            name,
+            names.join(", ")
+        ));
+    }
     done
 }
 
@@ -565,16 +642,16 @@ impl<'a> Tree<'a> {
     }
 
     fn read(app: &'a dyn App, catalog: &'a Path, view: &'a CatalogView) -> Result<Self, String> {
-        // A virtual copy's name isn't its file's alone.
-        let is_file = |(_, name): &(&i64, &String)| !name.ends_with(')');
-        let sample = view.names.iter().find(is_file).ok_or(
-            "There is nothing to go by yet. Make a collection set named SmugMug with a collection for each gallery and put photos in, or bring in your Lightroom galleries first.",
-        )?;
+        const NOTHING: &str = "There is nothing to go by yet. Make a collection set named SmugMug with a collection for each gallery and put photos in, or bring in your Lightroom galleries first.";
+        if !view.remembered.known && view.names.is_empty() {
+            return Err(NOTHING.into());
+        }
+        let sample = view.sample.as_ref().ok_or(NOTHING)?;
         let tree = Self {
             app,
             catalog,
             photos: view.photos,
-            sample: (*sample.0, sample.1),
+            sample: (sample.0, &sample.1),
             entries: Self::entries(app)?,
             made: BTreeSet::new(),
         };
