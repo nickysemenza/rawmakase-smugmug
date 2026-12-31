@@ -145,7 +145,7 @@ pub(crate) fn read_ledger(
     }
     view.galleries = all_galleries.into_values().collect();
 
-    view.remembered = read_remembered(ledger, &view.id, &by_uuid)?;
+    view.remembered = read_remembered(ledger, &view.id, &view.collections, &by_uuid)?;
     let legacy = "SELECT EXISTS (SELECT 1 FROM legacy)";
     view.remembered.legacy = ledger.query_row(legacy, [], |r| r.get(0))?;
 
@@ -177,11 +177,12 @@ pub(crate) fn read_ledger(
 fn read_remembered(
     ledger: &Transaction<'_>,
     id: &CatalogId,
+    collections: &BTreeMap<i64, CollectionEntry>,
     by_uuid: &HashMap<String, Photo>,
 ) -> Result<Remembered, LedgerError> {
     let mut rem = Remembered::default();
 
-    // Holds are keyed by photo UUID and survive catalog swaps and reseeds.
+    // Holds and marks are keyed by photo UUID and survive catalog swaps and reseeds.
     let mut stmt = ledger.prepare("SELECT photo_uuid FROM held")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let uuid = row?;
@@ -190,15 +191,16 @@ fn read_remembered(
         }
     }
 
-    if let Some(path_str) = id.path.to_str() {
-        let mut stmt =
-            ledger.prepare("SELECT collection, name, active FROM own_lists WHERE catalog = ?1")?;
-        for row in stmt.query_map([path_str], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
-        })? {
-            let (collection, name, active) = row?;
-            rem.lists.insert(collection, OwnList { name, active });
+    let mut stmt = ledger.prepare("SELECT photo_uuid FROM marked")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let uuid = row?;
+        if let Some(photo) = by_uuid.get(&uuid) {
+            rem.marked.insert(photo.id);
         }
+    }
+
+    if let Some(path_str) = id.path.to_str() {
+        rem.lists = read_lists(ledger, path_str)?;
     }
 
     let saved: Option<(String, i64, i64, i64, i64, i64)> = ledger
@@ -225,6 +227,17 @@ fn read_remembered(
     let Some(path_str) = id.path.to_str() else {
         return Ok(rem);
     };
+    if rem.lists.is_empty() && saved_path != path_str {
+        // A catalog file that was renamed or moved still has the same lists.
+        let lists = read_lists(ledger, &saved_path)?;
+        let fits = |(id, list): &(&i64, &OwnList)| {
+            let there = collections.get(id);
+            list.active && there.is_some_and(|c| c.kind == "collection" && c.name == list.name)
+        };
+        if lists.iter().filter(fits).count() >= 2 {
+            rem.lists = lists;
+        }
+    }
     if saved_path != path_str || id.collections < saved_cols || id.photos < saved_photos {
         return Ok(rem);
     }
@@ -242,15 +255,21 @@ fn read_remembered(
         rem.list_known.entry(col).or_default().insert(photo);
     }
 
-    let mut stmt = ledger.prepare("SELECT photo_uuid FROM marked")?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let uuid = row?;
-        if let Some(photo) = by_uuid.get(&uuid) {
-            rem.marked.insert(photo.id);
-        }
-    }
-
     Ok(rem)
+}
+
+/// Every collection id that ever was one of the plugin's lists in `catalog`.
+fn read_lists(
+    ledger: &Transaction<'_>,
+    catalog: &str,
+) -> Result<BTreeMap<i64, OwnList>, LedgerError> {
+    let mut stmt =
+        ledger.prepare("SELECT collection, name, active FROM own_lists WHERE catalog = ?1")?;
+    let rows = stmt.query_map([catalog], |r| {
+        let (name, active) = (r.get(1)?, r.get::<_, i64>(2)? != 0);
+        Ok((r.get(0)?, OwnList { name, active }))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Resolves catalog photo ids to their UUIDs from `photo_uuids` in one read transaction.

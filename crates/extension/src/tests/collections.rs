@@ -37,10 +37,15 @@ impl FakeApp {
             )
             .unwrap();
         }
+        Self::open(catalog)
+    }
+
+    /// The app with a catalog that is there already.
+    pub(super) fn open(catalog: PathBuf) -> Self {
         Self {
-            catalog,
-            db: Mutex::new(db),
+            db: Mutex::new(Connection::open(&catalog).unwrap()),
             changes: Mutex::default(),
+            catalog,
         }
     }
 

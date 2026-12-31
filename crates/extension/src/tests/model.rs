@@ -149,7 +149,7 @@ impl Ledger for ReopenableLedger {
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
-        lists: &BTreeMap<i64, String>,
+        lists: &BTreeMap<i64, contract::OwnList>,
         list_known: &BTreeMap<i64, BTreeSet<i64>>,
     ) -> Result<i64, LedgerError> {
         let res = self.with_store(|s| {
@@ -1781,7 +1781,8 @@ fn long_fuzz_model_sequences() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(185);
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut seed: u64 = 1000;
+    let start = std::env::var("MODEL_FUZZ_SEED").ok();
+    let mut seed: u64 = start.and_then(|s| s.parse().ok()).unwrap_or(1000);
     let mut sequences = 0usize;
     let mut total_steps = 0usize;
     while Instant::now() < deadline {

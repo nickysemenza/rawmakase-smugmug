@@ -298,13 +298,6 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
     if !view.remembered.known || plan::is_other(&view) {
         plan::forget(&mut view);
         let (links, new_held, list_known) = plan::seed(&view);
-        let active_lists: BTreeMap<i64, String> = view
-            .remembered
-            .lists
-            .iter()
-            .filter(|(_, l)| l.active)
-            .map(|(&id, l)| (id, l.name.clone()))
-            .collect();
         let rev = ledger
             .seed(
                 &view.id,
@@ -312,7 +305,7 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
                 Some(&view.fingerprint),
                 &links,
                 &new_held,
-                &active_lists,
+                &view.remembered.lists,
                 &list_known,
             )
             .map_err(ledger_err)?;
@@ -327,7 +320,7 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
             links,
             held,
             list_known,
-            marked: BTreeSet::new(),
+            marked: view.remembered.marked,
         };
     }
     let view = observe(ledger, view)?;

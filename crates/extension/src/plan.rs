@@ -221,7 +221,7 @@ pub(crate) fn ambiguous(view: &CatalogView) -> BTreeSet<Vec<String>> {
 }
 
 /// Forgets what the record says of a catalog that isn't this one, or that no
-/// refresh finished with. Holds survive, and every former list id is kept
+/// refresh finished with. Holds and marks survive, and every former list id is kept
 /// (active only if it was active and its id, name and parent still fit).
 pub(crate) fn forget(view: &mut CatalogView) {
     let mut lists = std::mem::take(&mut view.remembered.lists);
@@ -235,6 +235,7 @@ pub(crate) fn forget(view: &mut CatalogView) {
     view.remembered = Remembered {
         lists,
         held: std::mem::take(&mut view.remembered.held),
+        marked: std::mem::take(&mut view.remembered.marked),
         legacy: view.remembered.legacy,
         revision: view.remembered.revision,
         ..Default::default()

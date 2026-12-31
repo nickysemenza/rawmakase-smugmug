@@ -2556,7 +2556,11 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         (10, "/api/v2/album/A1".into()),
         (11, "/api/v2/album/A2".into()),
     ]);
-    let lists = BTreeMap::from([(12, "Needs publishing".to_string())]);
+    let list = OwnList {
+        name: "Needs publishing".into(),
+        active: true,
+    };
+    let lists = BTreeMap::from([(12, list)]);
     let initial_held = BTreeSet::from([1, 2, 3]);
     let mut rev = store
         .seed(
@@ -2643,8 +2647,8 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     rev = store.observe(&cat_adv, rev, None, &obs1).unwrap();
 
     // Catalog's own counts (20, 30) are now below recorded (21, 31): only the
-    // plugin's own lists, holds, and revision are still told.
-    let only_lists_and_holds = Remembered {
+    // plugin's own lists, holds, marks, and revision are still told.
+    let only_what_survives = Remembered {
         revision: rev,
         lists: BTreeMap::from([(
             12,
@@ -2654,9 +2658,10 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
             },
         )]),
         held: BTreeSet::from([2, 3]),
+        marked: BTreeSet::from([2]),
         ..Default::default()
     };
-    assert_eq!(store.view(&rmk).unwrap().remembered, only_lists_and_holds);
+    assert_eq!(store.view(&rmk).unwrap().remembered, only_what_survives);
 
     // Raise catalog meta counts to match (21, 31).
     {
@@ -2832,7 +2837,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     assert!(empty_gallery.images.is_empty());
     assert!(empty_gallery.edited.is_empty());
 
-    // Re-seeding clears links/marked/list_known/ready, retires dropped own lists
+    // Re-seeding clears links/list_known/ready but keeps marks, retires dropped own lists
     // without forgetting their ids, and adds holds without ever removing any.
     store
         .seed(
@@ -2861,7 +2866,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         )])
     );
     assert!(v5.remembered.list_known.is_empty());
-    assert!(v5.remembered.marked.is_empty());
+    assert_eq!(v5.remembered.marked, BTreeSet::from([3]));
 }
 
 #[test]

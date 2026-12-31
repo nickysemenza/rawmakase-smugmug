@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::{
     Album, CatalogId, CatalogView, Claim, Creation, CreationClaim, Gate, Ledger, LedgerError,
-    MatchReport, Observed, Placed, PublishedCopy, RemoteImage, SendKind, Sending, StaleCatalog,
-    StaleRevision, WrongOwner, safe_url,
+    MatchReport, Observed, OwnList, Placed, PublishedCopy, RemoteImage, SendKind, Sending,
+    StaleCatalog, StaleRevision, WrongOwner, safe_url,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
@@ -893,7 +893,7 @@ impl Ledger for Store {
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
-        lists: &BTreeMap<i64, String>,
+        lists: &BTreeMap<i64, OwnList>,
         list_known: &BTreeMap<i64, BTreeSet<i64>>,
     ) -> Result<i64, LedgerError> {
         let path = path_str(&catalog.path)?;
@@ -921,7 +921,6 @@ impl Ledger for Store {
         tx.execute_batch(
             "DELETE FROM collection_links;
              DELETE FROM list_known;
-             DELETE FROM marked;
              DELETE FROM remembered_catalog;",
         )?;
         tx.execute(
@@ -930,13 +929,13 @@ impl Ledger for Store {
             params![path, catalog.collections, catalog.photos, next_rev],
         )?;
         tx.execute("UPDATE own_lists SET active = 0 WHERE catalog = ?1", [path])?;
-        for (&list, name) in lists {
+        for (&col, list) in lists {
             tx.execute(
                 "INSERT INTO own_lists (catalog, collection, name, active)
-                 VALUES (?1, ?2, ?3, 1)
+                 VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (catalog, collection) DO UPDATE
-                     SET name = excluded.name, active = 1",
-                params![path, list, name],
+                     SET name = excluded.name, active = excluded.active",
+                params![path, col, list.name, list.active],
             )?;
         }
         for (col, album) in &canonical_links {

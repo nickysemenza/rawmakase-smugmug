@@ -393,3 +393,28 @@ fn an_older_export_leaves_an_upload_the_person_confirmed_alone() {
     h.host.request(end_req("older", 1, false)).unwrap();
     assert_eq!(sends(&h).len(), 1, "{:?}", sends(&h));
 }
+
+#[test]
+fn a_catalog_that_was_renamed_keeps_its_lists_and_decisions() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    put(&app, "Never published", 3);
+    put(&app, "Needs republishing", 1);
+    refresh(&*app, &*h.ledger).unwrap();
+    app.sql("UPDATE collections SET name='Later' WHERE name='Needs publishing'");
+    let renamed = h.data_dir.path().join("Renamed.rawmakase");
+    app.sql(&format!("VACUUM INTO '{}'", renamed.display()));
+    let app = Arc::new(FakeApp::open(renamed));
+    serve(&app, h.data_dir.path());
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    let tree = app.tree();
+    assert_eq!((&tree[NEVER], &tree[EDITED]), (&vec![3], &vec![1]));
+    assert_eq!(done.blocked_lists.len(), 1, "{done:?}");
+    put(&app, "Later", 4);
+    let result = sync(&h, &[1, 3, 4]);
+    let sent = sends(&h);
+    assert!(
+        sent.len() == 1 && sent[0].starts_with("smug.replace"),
+        "{sent:?} {result:?}"
+    );
+}

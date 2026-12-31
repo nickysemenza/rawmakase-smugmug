@@ -563,7 +563,7 @@ pub trait Ledger: Send + Sync {
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
-        lists: &BTreeMap<i64, String>,
+        lists: &BTreeMap<i64, OwnList>,
         list_known: &BTreeMap<i64, BTreeSet<i64>>,
     ) -> Result<i64, LedgerError>;
     /// The rest are errors unless `catalog` is the one that was seeded, its
