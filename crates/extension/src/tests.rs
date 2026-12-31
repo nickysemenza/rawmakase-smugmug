@@ -939,6 +939,7 @@ fn point1_replace_order_md5_and_already_up_to_date() {
     assert_eq!(
         h.log.snapshot(),
         vec![
+            "smug.held:/api/v2/image/IMG1",
             "smug.save_original:/api/v2/image/IMG1:originals",
             "ledger.begin_replacement:/api/v2/image/IMG1",
             "smug.held:/api/v2/image/IMG1",
@@ -948,7 +949,7 @@ fn point1_replace_order_md5_and_already_up_to_date() {
     );
     h.host.finish().unwrap();
 
-    // 2. When Saved.md5 equals the export file's MD5: send nothing, report Sent ("already up to date").
+    // 2. When it only turns out to be the same file once saved: send nothing, report Sent ("already up to date").
     // Also confirms delivery did NOT pre-create the originals folder (Point 9).
     let h2 = Harness::new();
     h2.ledger.add_copy(PublishedCopy {
@@ -984,7 +985,10 @@ fn point1_replace_order_md5_and_already_up_to_date() {
     );
     assert_eq!(
         h2.log.snapshot(),
-        vec!["smug.save_original:/api/v2/image/SAME:originals"]
+        vec![
+            "smug.held:/api/v2/image/SAME",
+            "smug.save_original:/api/v2/image/SAME:originals"
+        ]
     );
     h2.host.finish().unwrap();
 }
@@ -1752,7 +1756,10 @@ fn failed_backup_or_begin_replacement_prevents_replace() {
     assert_eq!(h.smug.replace_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         h.log.snapshot(),
-        vec!["smug.save_original:/api/v2/image/IMG1:originals"]
+        vec![
+            "smug.held:/api/v2/image/IMG1",
+            "smug.save_original:/api/v2/image/IMG1:originals"
+        ]
     );
     h.host.finish().unwrap();
 
@@ -2281,9 +2288,14 @@ fn r2_point5_replace_checks_held_before_sending() {
         image: "/api/v2/image/IMG1".into(),
         url: None,
     });
+    let looks = AtomicUsize::new(0);
     h.smug.on_held(move |_, _| {
+        let first = looks.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Held {
-            md5: md5_bytes(b"changed-externally-on-smugmug"),
+            md5: md5_bytes(match first {
+                true => b"original-on-smugmug",
+                false => b"changed-externally-on-smugmug",
+            }),
             processing: false,
         })
     });
@@ -2294,8 +2306,8 @@ fn r2_point5_replace_checks_held_before_sending() {
 
     assert_eq!(
         h.smug.held_calls.load(Ordering::SeqCst),
-        1,
-        "must check held() right before replace"
+        2,
+        "must check held() again right before replace"
     );
     assert_eq!(
         h.smug.replace_calls.load(Ordering::SeqCst),

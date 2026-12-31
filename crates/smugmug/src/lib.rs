@@ -100,6 +100,20 @@ pub(crate) fn map_error(err: &SmugMugError) -> SmugError {
     }
 }
 
+/// [`map_error`] for a file that was sent. A 503 can come from a gateway after
+/// SmugMug has the whole file, so it doesn't say that nothing happened.
+pub(crate) fn map_send_error(err: &SmugMugError) -> SmugError {
+    let unavailable = match err {
+        SmugMugError::ServiceUnavailable { .. } | SmugMugError::ApiResponse(503, _) => true,
+        SmugMugError::Request(err) => err.status().is_some_and(|s| s.as_u16() == 503),
+        _ => false,
+    };
+    match map_error(err) {
+        SmugError::Unreachable(why) if unavailable => SmugError::Uncertain(why),
+        mapped => mapped,
+    }
+}
+
 fn classify_upload_declined(code: Option<u32>, message: &str) -> SmugError {
     let lower = message.to_ascii_lowercase();
     let detail = match code {

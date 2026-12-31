@@ -583,21 +583,8 @@ fn whoami_pagination_and_create_unlisted_album() {
 }
 
 #[test]
-fn upload_headers_md5_and_replace_sends_no_metadata_headers_and_retries() {
-    let replace_attempts = Arc::new(AtomicUsize::new(0));
-    let attempts_bg = replace_attempts.clone();
-
-    let server = FakeServer::start(move |req| {
-        if req.headers.contains_key("x-smug-imageuri") {
-            let n = attempts_bg.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                return Reply::bytes(
-                    "503 Service Unavailable",
-                    vec![("Retry-After".into(), "0".into())],
-                    b"try again".to_vec(),
-                );
-            }
-        }
+fn upload_headers_md5_and_replace_sends_no_metadata_headers() {
+    let server = FakeServer::start(|_| {
         Reply::json(json!({
             "stat": "ok",
             "method": "smugmug.images.upload",
@@ -630,10 +617,9 @@ fn upload_headers_md5_and_replace_sends_no_metadata_headers_and_retries() {
         .replace("/api/v2/image/ImgKey9", &file_path, &stop)
         .unwrap();
     assert_eq!(replaced.uri, "/api/v2/image/ImgKey9");
-    assert_eq!(replace_attempts.load(Ordering::SeqCst), 2);
 
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 2);
 
     // Upload request headers & MD5
     let up = &reqs[0];
@@ -664,7 +650,7 @@ fn upload_headers_md5_and_replace_sends_no_metadata_headers_and_retries() {
     );
 
     // Replace request sends X-Smug-ImageUri and NO metadata headers
-    let rep = &reqs[2];
+    let rep = &reqs[1];
     assert_eq!(
         rep.headers.get("x-smug-imageuri").unwrap(),
         "/api/v2/image/ImgKey9"
@@ -848,6 +834,35 @@ fn save_original_wrong_md5_leaves_no_file_and_good_download_sanitizes_name() {
             .iter()
             .all(|r| !r.headers.contains_key("authorization"))
     );
+}
+
+#[test]
+fn a_file_is_sent_once_and_a_503_leaves_it_uncertain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("photo.jpg");
+    std::fs::write(&file, vec![0xAB; 128 * 1024]).unwrap();
+    let stop = AtomicBool::new(false);
+    for (status, uncertain) in [
+        ("503 Service Unavailable", true),
+        ("429 Too Many Requests", false),
+    ] {
+        let server = FakeServer::start(move |_| {
+            let retry = vec![("Retry-After".into(), "0".into())];
+            Reply::bytes(status, retry, b"later".to_vec())
+        });
+        let client = test_client(server.endpoints());
+        for sent in [
+            client.upload("/api/v2/album/Alb1", &file, &stop),
+            client.replace("/api/v2/image/K1", &file, &stop),
+        ] {
+            let err = sent.unwrap_err();
+            match uncertain {
+                true => assert!(matches!(err, SmugError::Uncertain(_)), "{err:?}"),
+                false => assert!(matches!(err, SmugError::Unreachable(_)), "{err:?}"),
+            }
+        }
+        assert_eq!(server.requests().len(), 2, "{status}");
+    }
 }
 
 #[test]

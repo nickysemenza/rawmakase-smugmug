@@ -52,7 +52,8 @@ pub enum SmugError {
     NotFound(String),
     /// SmugMug answered and declined. Nothing changed.
     Refused(String),
-    /// The request never took effect: offline, DNS, connect failure, 429, 503.
+    /// The request never took effect: offline, DNS, connect failure, 429, or a
+    /// 503 to a read. A 503 to a sent file is `Uncertain`.
     Unreachable(String),
     /// Sent, but no usable answer came: it may have taken effect. Never retry
     /// an upload after this, as it could publish the photo twice.
@@ -90,8 +91,7 @@ pub trait SmugMug: Send + Sync {
     fn upload(&self, album: &str, file: &Path, stop: &AtomicBool)
     -> Result<RemoteImage, SmugError>;
     /// Puts `file` in the place of image `image`, keeping its gallery, caption
-    /// and order. Sends no title, caption or keywords. Sent again only if the
-    /// request never took effect, never after `Uncertain`.
+    /// and order. Sends no title, caption or keywords. Sent at most once.
     fn replace(
         &self,
         image: &str,

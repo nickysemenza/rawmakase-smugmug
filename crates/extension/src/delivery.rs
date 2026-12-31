@@ -144,6 +144,8 @@ impl FileOutcome {
 struct Stop {
     kind: StopKind,
     why: String,
+    /// How many of the photo's galleries were updated, of how many.
+    updated: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,8 +161,11 @@ enum StopKind {
 
 impl Stop {
     fn new(kind: StopKind, why: impl Into<String>) -> Self {
-        let why = why.into();
-        Self { kind, why }
+        Self {
+            kind,
+            why: why.into(),
+            updated: None,
+        }
     }
 
     fn failed(why: impl Into<String>) -> Self {
@@ -264,10 +269,15 @@ impl Shared {
                 Err(stop) if stop.kind == StopKind::Unreachable => state.unreachable_streak + 1,
                 _ => 0,
             };
-            let outcome = sent.unwrap_or_else(|Stop { kind, why }| {
+            let outcome = sent.unwrap_or_else(|stop| {
+                let Stop { kind, why, updated } = stop;
                 if kind == StopKind::Auth || state.unreachable_streak >= UNREACHABLE_LIMIT {
                     state.halted.get_or_insert_with(|| why.clone());
                 }
+                let why = match updated {
+                    Some((n, total)) => format!("updated {n} of {total} galleries; {why}"),
+                    None => why,
+                };
                 match kind {
                     StopKind::Cancelled => FileOutcome::skipped("stopped"),
                     StopKind::Unconfirmed => FileOutcome::unconfirmed(&why),
@@ -359,6 +369,13 @@ impl Shared {
             }
         };
         let Some(there) = images.iter().find(|i| i.md5.eq_ignore_ascii_case(md5)) else {
+            // One that can't be compared yet might be this very file.
+            if images.iter().any(|i| i.processing || i.md5.is_empty()) {
+                return Err(Stop::failed(format!(
+                    "SmugMug hasn't finished processing a photo in {}, which could be this one; nothing was sent, export again later",
+                    album.name
+                )));
+            }
             return Ok(*mark);
         };
         let image = &there.image;
@@ -412,7 +429,7 @@ impl Shared {
             stop.kind = StopKind::Failed;
         }
         if updated > 0 || total > 1 {
-            stop.why = format!("updated {updated} of {total} galleries; {}", stop.why);
+            stop.updated = Some((updated, total));
         }
         Err(stop)
     }
@@ -427,6 +444,16 @@ impl Shared {
     ) -> Result<Option<RemoteImage>, Stop> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled.into());
+        }
+        const PROCESSING: &str =
+            "SmugMug is processing this photo; nothing was sent, try again later";
+        // Asked first, so a photo that is up to date isn't downloaded.
+        let held = self.client.held(&copy.image, &self.stop)?;
+        if held.processing {
+            return Err(Stop::failed(PROCESSING));
+        }
+        if held.md5.eq_ignore_ascii_case(&file.md5) {
+            return Ok(None);
         }
         let originals = self.data_dir.join("originals");
         let backup = self
@@ -445,9 +472,7 @@ impl Shared {
         );
         let sending = self.claimed(claim, &copy.photo_uuid)?;
         let changed = match self.client.held(&copy.image, &self.stop) {
-            Ok(held) if held.processing => Some(Stop::failed(
-                "SmugMug is processing this photo; nothing was sent, try again later",
-            )),
+            Ok(held) if held.processing => Some(Stop::failed(PROCESSING)),
             Ok(held) if !held.md5.eq_ignore_ascii_case(&backup.md5) => Some(Stop::failed(
                 "photo changed on SmugMug since backup; nothing was sent, export again",
             )),
@@ -673,7 +698,13 @@ impl Delivery {
         let mut told: Option<(usize, Instant)> = None;
         loop {
             if cx.is_cancelled() {
-                return Err(RemoteError::new(ErrorCode::Cancelled, "upload stopped"));
+                // A file still on its way is cut off, and left unconfirmed.
+                let unsure = state.working > 0 || state.results.values().any(|r| r.unconfirmed);
+                let message = match unsure {
+                    true => format!("{UNCONFIRMED}: the upload was stopped part-way"),
+                    false => "upload stopped".into(),
+                };
+                return Err(RemoteError::new(ErrorCode::Cancelled, message));
             }
             if state.waiting.is_empty() && state.working == 0 {
                 break;
@@ -694,9 +725,9 @@ impl Delivery {
 
         let results = &state.results;
         let sent = results.values().filter(|r| r.result == Sent::Sent).count();
+        let unconfirmed = results.values().filter(|r| r.unconfirmed).count();
         let Some(files) = pack_results(results, RESULTS_BUDGET, redactor) else {
             let unsent = total.saturating_sub(sent);
-            let unconfirmed = results.values().filter(|r| r.unconfirmed).count();
             let first = results
                 .values()
                 .find(|r| r.unconfirmed)
@@ -717,6 +748,10 @@ impl Delivery {
                 Some(format!("Uploaded to {}", album.name)),
                 Some(album.url.clone()).filter(|url| !url.is_empty()),
             ),
+        };
+        let message = match unconfirmed {
+            0 => message,
+            n => Some(format!("{UNCONFIRMED}: {n} of {total} files")),
         };
         let shown = |text: String| redactor.line(&text, MAX_DELIVERY_TEXT);
         Ok(ExportEnded {

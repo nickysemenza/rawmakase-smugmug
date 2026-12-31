@@ -20,6 +20,8 @@ pub(crate) struct ProcessLock {
 struct ActiveLock {
     file: File,
     holders: usize,
+    /// Its one holder keeps the rest of this process out as well.
+    alone: bool,
 }
 
 pub(crate) struct ProcessLockGuard {
@@ -46,13 +48,41 @@ impl Drop for ProcessLockGuard {
 
 impl ProcessLock {
     pub(crate) fn acquire(self: &Arc<Self>, data_dir: &Path) -> Result<ProcessLockGuard, String> {
+        self.hold(data_dir, false)
+    }
+
+    /// Fails while anything else in this process holds the lock, and keeps
+    /// everything else out until it is dropped.
+    pub(crate) fn acquire_alone(
+        self: &Arc<Self>,
+        data_dir: &Path,
+    ) -> Result<ProcessLockGuard, String> {
+        self.hold(data_dir, true)
+    }
+
+    fn hold(self: &Arc<Self>, data_dir: &Path, alone: bool) -> Result<ProcessLockGuard, String> {
         let path = data_dir.join(LOCK_FILE);
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = map.get_mut(&path) {
-            active.holders += 1;
-        } else {
-            let file = lock_file(data_dir, &path)?;
-            map.insert(path.clone(), ActiveLock { file, holders: 1 });
+        match map.get_mut(&path) {
+            Some(active) if active.alone => {
+                return Err("galleries are being imported; try again when that is done".into());
+            }
+            Some(_) if alone => {
+                return Err("photos are being sent; try again when that is done".into());
+            }
+            Some(active) => active.holders += 1,
+            None => {
+                let file = lock_file(data_dir, &path)?;
+                let holders = 1;
+                map.insert(
+                    path.clone(),
+                    ActiveLock {
+                        file,
+                        holders,
+                        alone,
+                    },
+                );
+            }
         }
         Ok(ProcessLockGuard {
             lock: self.clone(),
@@ -140,5 +170,27 @@ impl PhotoLocks {
             locks: self.clone(),
             photo_uuid: photo_uuid.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alone_means_no_one_else_in_this_process_either() {
+        let folder = tempfile::tempdir().unwrap();
+        let lock = Arc::new(ProcessLock::default());
+        let sending = lock.acquire(folder.path()).unwrap();
+        let also = lock.acquire(folder.path()).unwrap();
+        assert!(lock.acquire_alone(folder.path()).is_err());
+        drop(sending);
+        assert!(lock.acquire_alone(folder.path()).is_err());
+        drop(also);
+        let importing = lock.acquire_alone(folder.path()).unwrap();
+        assert!(lock.acquire(folder.path()).is_err());
+        assert!(lock.acquire_alone(folder.path()).is_err());
+        drop(importing);
+        assert!(lock.acquire(folder.path()).is_ok());
     }
 }

@@ -387,7 +387,7 @@ impl Inner {
                     let mut images: Vec<(RemoteImage, bool)> = Vec::new();
                     for found in found {
                         // Paging can list an image twice; its button may not.
-                        if images.iter().any(|(i, _)| *i == found.image) {
+                        if images.iter().any(|(i, _)| i.uri == found.image.uri) {
                             continue;
                         }
                         let owner = ledger
@@ -465,7 +465,11 @@ impl Inner {
         let data_dir = cx.data_dir().to_path_buf();
         let (lr, rm) = (lightroom.clone(), rawmakase.clone());
         let work = move |inner: &Self| {
-            let _process = inner.process_lock.acquire(&data_dir)?;
+            // An import may add or move copies a delivery has already read.
+            let _process = match job {
+                ImportJob::Checking => inner.process_lock.acquire(&data_dir)?,
+                ImportJob::Importing => inner.process_lock.acquire_alone(&data_dir)?,
+            };
             let ledger =
                 (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
             let report = ledger
@@ -636,6 +640,8 @@ fn send_controls(sending: &Sending, look: Option<&Look>, busy: bool, out: &mut V
     out.push(label_control(kind, &format!("{gallery} · {file} · {time}")));
     if let Some(link) = &sending.link {
         out.push(label_control("Page", link));
+    } else if let SendKind::Replace { image, .. } = &sending.what {
+        out.push(label_control("Image", image));
     }
     out.push(button(VERB_LOOK, "", "Look on SmugMug"));
     let Some(look) = look else { return };

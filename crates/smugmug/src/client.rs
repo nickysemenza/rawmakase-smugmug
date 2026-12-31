@@ -1,4 +1,4 @@
-use crate::{USER_AGENT, build_runtime, map_error, run_cancellable};
+use crate::{USER_AGENT, build_runtime, map_error, map_send_error, run_cancellable};
 use contract::{
     AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
 };
@@ -544,12 +544,10 @@ impl SmugMug for Client {
         }
         let file_name = file_name_from_path(file)?;
         let req = UploadRequest::to_album(album, file_name);
-        self.runtime.block_on(async {
-            // Never sent twice: a second go could publish the photo twice.
-            self.send(&req, file, stop)
-                .await
-                .map_err(|err| map_error(&err))
-        })
+        // Never sent twice: a second go could publish the photo twice.
+        self.runtime
+            .block_on(self.send(&req, file, stop))
+            .map_err(|err| map_send_error(&err))
     }
 
     fn replace(
@@ -567,22 +565,11 @@ impl SmugMug for Client {
         let file_name = file_name_from_path(file)?;
         // Default UploadMetadata is all None, so no title, caption, or keywords headers are sent.
         let req = UploadRequest::replace_image(image, file_name);
-        self.runtime.block_on(async {
-            let mut attempt = 0;
-            loop {
-                let err = match self.send(&req, file, stop).await {
-                    Ok(image) => return Ok(image),
-                    Err(err) => err,
-                };
-                // Only resend when we know the request never took effect; never after Uncertain.
-                let retryable = err.outcome() == RequestOutcome::NeverSent && !is_local(&err);
-                if !retryable || attempt == MAX_RETRIES || stop.load(Ordering::Relaxed) {
-                    return Err(map_error(&err));
-                }
-                self.back_off(stop, attempt, &err).await?;
-                attempt += 1;
-            }
-        })
+        // Sent once, too: during a wait the owner may change the image, and only
+        // the caller can check that again.
+        self.runtime
+            .block_on(self.send(&req, file, stop))
+            .map_err(|err| map_send_error(&err))
     }
 
     fn save_original(

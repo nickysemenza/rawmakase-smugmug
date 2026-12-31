@@ -123,12 +123,10 @@ fn a_an_older_image_is_never_recorded_for_a_lost_upload() {
     let ready = Arc::new(AtomicBool::new(false));
     let (r1, r2) = (ready.clone(), ready.clone());
     h.smug.on_album_images(move |_, _| {
-        let mut old = found("OLD", b"same bytes");
-        if !r1.load(Ordering::SeqCst) {
-            old.md5.clear();
-            old.processing = true;
-        }
-        Ok(vec![old])
+        Ok(match r1.load(Ordering::SeqCst) {
+            true => vec![found("OLD", b"same bytes")],
+            false => vec![],
+        })
     });
     h.smug.on_find(move |_, _, _| {
         Ok(match r2.load(Ordering::SeqCst) {
@@ -353,8 +351,11 @@ fn a_look_changes_nothing_and_the_person_picks_the_image() {
     lose_replies(&h);
     h.ledger.add_copy(copy("u9", TRIP, "OWNED"));
     export(&h, add_to("Trip"), "a.jpg", b"x", "u1");
-    h.smug
-        .on_find(|_, _, _| Ok(["OWNED", "NEW", "NEW"].map(|k| found(k, b"x")).to_vec()));
+    h.smug.on_find(|_, _, _| {
+        let mut listed = ["OWNED", "NEW", "NEW"].map(|k| found(k, b"x")).to_vec();
+        listed[2].image.url = None;
+        Ok(listed)
+    });
     let id = h.ledger.unsettled_list()[0].id;
 
     h.host.open_panel(PANEL_ID).unwrap();
@@ -507,5 +508,149 @@ fn leftover_copies_go_only_when_nobody_uses_them() {
     release.send(()).unwrap();
     assert_eq!(end(&h, "2", 1)[0].result, Sent::Sent);
     assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn nothing_is_uploaded_beside_an_image_that_cannot_be_compared_yet() {
+    for processing in [true, false] {
+        let h = harness();
+        h.smug.on_album_images(move |_, _| {
+            let mut other = found("OTHER", b"");
+            other.md5.clear();
+            other.processing = processing;
+            Ok(vec![other])
+        });
+        let result = export(&h, add_to("Trip"), "a.jpg", b"x", "u1");
+        assert_eq!(result.result, Sent::Failed);
+        assert!(message(&result).contains("nothing was sent"), "{result:?}");
+        assert_eq!(uploads(&h), 0);
+        assert!(h.ledger.unsettled_list().is_empty());
+        h.host.finish().unwrap();
+    }
+}
+
+#[test]
+fn a_photo_that_is_up_to_date_is_not_downloaded() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    let result = export(&h, update(), "a.jpg", b"original-on-smugmug", "u1");
+    assert_eq!(result.result, Sent::Sent);
+    assert_eq!(message(&result), "already up to date");
+    assert_eq!(h.smug.backup_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(replaces(&h), 0);
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn signing_out_midway_does_not_count_galleries_for_photos_never_tried() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", "/api/v2/album/A", "IMGA"));
+    h.ledger.add_copy(copy("u1", "/api/v2/album/B", "IMGB"));
+    h.ledger.add_copy(copy("u2", TRIP, "IMG2"));
+    h.smug.on_replace(|uri, _, _| match uri.ends_with("IMGB") {
+        true => Err(SmugError::Auth("expired".into())),
+        false => Ok(RemoteImage {
+            uri: uri.into(),
+            url: None,
+        }),
+    });
+    begin(&h, "1", update());
+    file(&h, "1", 0, "a.jpg", b"a", "u1");
+    // The second file comes once the first has signed the delivery out.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.ledger.abandoned_ids.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    file(&h, "1", 1, "b.jpg", b"b", "u2");
+    let files = end(&h, "1", 2);
+    assert!(message(&files[0]).starts_with("updated 1 of 2 galleries"));
+    assert!(message(&files[1]).contains("expired"), "{files:?}");
+    assert!(!message(&files[1]).contains("updated"), "{files:?}");
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn the_export_itself_says_when_a_file_is_unconfirmed() {
+    let h = harness();
+    h.smug
+        .on_upload(|_, path, _| match path.ends_with("a.jpg") {
+            true => Err(SmugError::Uncertain("reply lost".into())),
+            false => Ok(image("NEW")),
+        });
+    begin(&h, "1", add_to("Trip"));
+    file(&h, "1", 0, "a.jpg", b"a", "u1");
+    file(&h, "1", 1, "b.jpg", b"b", "u2");
+    let ended = h.host.request(end_req("1", 2, false)).unwrap();
+    let ended: ExportEnded = serde_json::from_value(ended).unwrap();
+    let says = ended.message.unwrap();
+    assert!(says.starts_with("unconfirmed, see Preferences"), "{says}");
+    assert!(says.ends_with("1 of 2 files"), "{says}");
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn a_pending_replacement_without_a_page_names_its_image() {
+    let h = harness();
+    let mut there = copy("u1", TRIP, "IMG1");
+    there.url = None;
+    h.ledger.add_copy(there);
+    lose_replies(&h);
+    export(&h, update(), "a.jpg", b"edit", "u1");
+    let shown = texts(&h.host.open_panel(PANEL_ID).unwrap());
+    assert!(shown.contains("/api/v2/image/IMG1"), "{shown}");
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn nothing_is_imported_while_a_photo_is_being_replaced() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    h.ledger.on_import(|_, _, _| {
+        Ok(MatchReport {
+            matched: 1,
+            plan: "plan".into(),
+            ..MatchReport::default()
+        })
+    });
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    h.smug.on_backup(move |_, folder, _| {
+        entered_tx.send(()).unwrap();
+        wait.lock().unwrap().recv().unwrap();
+        Ok(Saved {
+            path: folder.join("a.jpg"),
+            md5: md5_bytes(b"original-on-smugmug"),
+        })
+    });
+    let press = |button: &str| {
+        let seen = count_panel_updates(&h.host.wait_for(|_| true));
+        h.host.click(PANEL_ID, button).unwrap();
+        let recorded = h.host.wait_for(|r| count_panel_updates(r) > seen);
+        texts(&latest_panel_update(&recorded).unwrap())
+    };
+    h.host.open_panel(PANEL_ID).unwrap();
+    for (control, path) in [
+        ("lightroom-catalog", "/tmp/a.lrcat"),
+        ("rawmakase-catalog", "/tmp/a.rawmakase"),
+    ] {
+        h.host.change(PANEL_ID, control, json!(path)).unwrap();
+    }
+    press("check");
+
+    begin(&h, "1", update());
+    file(&h, "1", 0, "a.jpg", b"edit", "u1");
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shown = press("import");
+    assert!(shown.contains("photos are being sent"), "{shown}");
+    assert_eq!(h.ledger.import_calls.lock().unwrap().len(), 1);
+    release.send(()).unwrap();
+    assert_eq!(end(&h, "1", 1)[0].result, Sent::Sent);
+
+    press("import");
+    assert_eq!(h.ledger.import_calls.lock().unwrap().len(), 2);
     h.host.finish().unwrap();
 }
