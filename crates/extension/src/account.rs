@@ -3,7 +3,7 @@
 use crate::redact::redact;
 use crate::{CompletedSignIn, PendingSignIn, SignIn};
 use contract::{
-    AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
+    AccessToken, Album, ApiKey, Child, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
@@ -106,8 +106,30 @@ impl SmugMug for RedactingClient {
         self.map(self.inner.albums(stop))
     }
 
-    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError> {
-        self.map(self.inner.create_album(name, stop))
+    fn top_folder(&self, stop: &AtomicBool) -> Result<String, SmugError> {
+        self.map(self.inner.top_folder(stop))
+    }
+
+    fn children(&self, node: &str, stop: &AtomicBool) -> Result<Vec<Child>, SmugError> {
+        self.map(self.inner.children(node, stop))
+    }
+
+    fn create_gallery(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<Album, SmugError> {
+        self.map(self.inner.create_gallery(parent, name, stop))
+    }
+
+    fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<String, SmugError> {
+        self.map(self.inner.create_folder(parent, name, stop))
     }
 
     fn upload(

@@ -405,7 +405,7 @@ fn a_look_at_a_replacement_says_what_smugmug_holds() {
     for (bytes, says) in [
         (&b"edit"[..], "holds the new file"),
         (b"someone else's", "holds something else"),
-        (b"original-on-smugmug", "holds the file that was backed up"),
+        (b"original-on-smugmug", "holds the file from before"),
     ] {
         *holds.lock().unwrap() = bytes.to_vec();
         let shown = texts(&click(&h, "look", id, ""));

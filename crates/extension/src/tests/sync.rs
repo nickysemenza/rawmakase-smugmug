@@ -308,7 +308,8 @@ fn each_gallery_is_compared_with_its_own_images() {
     }
     refresh(&*app, &*h.ledger).unwrap();
     // The second gallery holds the very file of photo 4.
-    h.smug.on_album_images(|album, _| {
+    let smug = h.smug.clone();
+    h.smug.on_album_images(move |album, _| {
         let there = FoundImage {
             image: RemoteImage {
                 uri: "/api/v2/image/OLD".into(),
@@ -318,7 +319,9 @@ fn each_gallery_is_compared_with_its_own_images() {
             processing: false,
             name: "other.jpg".into(),
         };
-        Ok(match album.ends_with("NEW2") {
+        let albums = smug.albums.lock().unwrap();
+        let bob = albums.iter().any(|a| a.uri == album && a.name == "Bob");
+        Ok(match bob {
             true => vec![there],
             false => Vec::new(),
         })

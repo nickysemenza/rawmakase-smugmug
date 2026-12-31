@@ -75,13 +75,13 @@ pub(crate) struct Destination {
 }
 
 enum Action {
-    Sync(Sync),
+    Sync(Galleries),
     UpdatePublished,
     AddToGallery(Album),
 }
 
 /// What the collections said when the export began.
-struct Sync {
+struct Galleries {
     catalog: PathBuf,
     view: CatalogView,
     work: Work,
@@ -380,7 +380,7 @@ impl Shared {
     /// Sends what the collections asked for this photo when the export began.
     fn sync(
         &self,
-        sync: &Sync,
+        sync: &Galleries,
         photo_uuid: &str,
         copies: Vec<PublishedCopy>,
         file: &Path,
@@ -421,7 +421,7 @@ impl Shared {
     /// Uploads a photo to its collection's gallery.
     fn publish(
         &self,
-        sync: &Sync,
+        sync: &Galleries,
         photo_uuid: &str,
         collection: i64,
         file: &Snapshot,
@@ -440,7 +440,7 @@ impl Shared {
     }
 
     /// The collection's gallery, created if it is a new collection.
-    fn gallery_of(&self, sync: &Sync, collection: i64) -> Result<Album, Stop> {
+    fn gallery_of(&self, sync: &Galleries, collection: i64) -> Result<Album, Stop> {
         let path = &sync.work.places[&collection];
         if let Some(uri) = sync.view.remembered.links.get(&collection) {
             let album = sync.albums.get(uri).cloned();
@@ -1045,7 +1045,7 @@ impl Destination {
         cx: &Context,
         client: &dyn SmugMug,
         ledger: &dyn Ledger,
-    ) -> Result<Sync, RemoteError> {
+    ) -> Result<Galleries, RemoteError> {
         let unavailable = |why: String| RemoteError::new(ErrorCode::Unavailable, why);
         let setup = |why: String| RemoteError::new(ErrorCode::NeedsSetup, why);
         let catalog = (self.app)(cx.data_dir()).catalog().map_err(unavailable)?;
@@ -1067,7 +1067,7 @@ impl Destination {
             )));
         }
         let albums = client.albums(cx.cancel_flag()).map_err(smug_begin_error)?;
-        Ok(Sync {
+        Ok(Galleries {
             catalog,
             work: plan::work(&view),
             ids: view.uuids.iter().map(|(id, u)| (u.clone(), *id)).collect(),

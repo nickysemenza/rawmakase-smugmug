@@ -234,6 +234,7 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
         .iter()
         .map(|(collection, album)| (album.as_str(), *collection))
         .collect();
+    let mut taken: BTreeSet<i64> = view.remembered.links.keys().copied().collect();
     for gallery in view.galleries.iter().filter(|g| !g.photos.is_empty()) {
         let path = plan::trimmed(gallery.path.as_deref().unwrap_or_default());
         let collection = match linked.get(gallery.album.as_str()) {
@@ -242,11 +243,12 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
                 done.unplaced += 1;
                 continue;
             }
-            None => match place(&mut tree, &view, root, &path)? {
+            None => match place(&mut tree, &view, &taken, root, &path)? {
                 Some(collection) => {
                     ledger
                         .link(&view.id, collection, &gallery.album, &path)
                         .map_err(told)?;
+                    taken.insert(collection);
                     collection
                 }
                 None => {
@@ -345,6 +347,7 @@ pub(crate) fn find_unlinked(client: &dyn SmugMug, done: &mut Refreshed, stop: &A
 fn place(
     tree: &mut Tree<'_>,
     view: &CatalogView,
+    linked: &BTreeSet<i64>,
     root: i64,
     path: &[String],
 ) -> Result<Option<i64>, String> {
@@ -363,10 +366,7 @@ fn place(
         return Ok(None);
     }
     let found = tree.collection(name, parent)?;
-    Ok(
-        found
-            .filter(|id| !view.members.contains_key(id) && !view.remembered.links.contains_key(id)),
-    )
+    Ok(found.filter(|id| !view.members.contains_key(id) && !linked.contains(id)))
 }
 
 #[derive(PartialEq, Eq)]

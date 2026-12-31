@@ -200,9 +200,10 @@ pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
     let taken_back = seen(list) - members(list);
     let unmarked = &taken_back & &known.marked;
 
-    // One that is no longer edited stays known until it is off the list, or it
-    // would pass for one added by hand.
-    now.listed = &edited | &(&known.listed & members(list));
+    // One that no longer has to be sent stays known until it is off the list, or
+    // it would pass for one added by hand.
+    let listed = &(&known.listed | &known.marked) | &now.marked;
+    now.listed = &edited | &(&listed & members(list));
 
     let own = [EDITED, NEW, NEVER].map(|name| own_list(view, name));
     for id in places(view).into_keys().chain(own.into_iter().flatten()) {

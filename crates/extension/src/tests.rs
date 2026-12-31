@@ -956,9 +956,13 @@ fn manifest_parses_and_matches_program() {
     assert_eq!(dest.options[0].id, "action");
     assert_eq!(
         dest.options[0].control,
-        SettingControl::Segmented(vec!["Update published".into(), "Add to gallery".into()])
+        SettingControl::Segmented(vec![
+            "Sync galleries".into(),
+            "Update published".into(),
+            "Add to gallery".into()
+        ])
     );
-    assert_eq!(dest.options[0].default, json!("Update published"));
+    assert_eq!(dest.options[0].default, json!("Sync galleries"));
     assert_eq!(dest.options[1].id, "gallery");
     assert_eq!(dest.options[1].control, SettingControl::Text);
     assert_eq!(

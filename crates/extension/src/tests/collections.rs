@@ -224,7 +224,9 @@ fn a_photo_in_two_galleries_is_listed_until_both_have_the_edit() {
     app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
     let note = |image: &str| ledger.store.note_exported("u1", image, AT + 5).unwrap();
     note("/api/v2/image/K9");
-    assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 1);
+    let done = refresh(&app, &*ledger).unwrap();
+    // Both galleries have the same name, and a collection stands for one only.
+    assert_eq!((done.edited.len(), done.blocked.len()), (1, 1));
     note("/api/v2/image/K1");
     assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 0);
     assert_eq!(app.tree()[EDITED], [0; 0]);
@@ -474,7 +476,7 @@ fn a_catalog_without_published_photos_is_left_alone() {
     let (_dir, app, _) = setup();
     let ledger = FakeLedger::new(Arc::default());
     let why = refresh(&app, &*ledger).unwrap_err();
-    assert!(why.contains("None of the published photos"), "{why}");
+    assert!(why.contains("nothing to go by yet"), "{why}");
     assert_eq!(app.take_changes(), [""; 0]);
 }
 
@@ -485,7 +487,7 @@ fn a_common_file_name_is_found_past_the_first_page() {
         "UPDATE photos SET id = id + 5000;
          UPDATE photo_uuids SET photo = photo + 5000;
          WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 1209)
-         INSERT INTO photos SELECT i, 'x' || i || '1.NEF', '', NULL, NULL FROM n;",
+         INSERT INTO photos SELECT i, 'x' || i || '1.NEF', '', NULL, '', NULL FROM n;",
     );
     assert_eq!(refresh(&app, &*ledger).unwrap().added["Trip"].len(), 2);
 }
