@@ -5,28 +5,260 @@ use crate::parse::{
     parse_privacy, req_str,
 };
 use contract::{Album, Child, ChildKind, FoundImage, RemoteImage, SmugError};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Page size requested when walking complete listings with `start` and `count`.
 const LIST_PAGE_SIZE: u64 = 200;
+
+struct PageCursor<'a> {
+    uri: &'a str,
+    list_key: &'a str,
+    kind: &'a str,
+    expected_start: u64,
+    expected_total: Option<u64>,
+    seen_rows: u64,
+}
+
+impl<'a> PageCursor<'a> {
+    fn err(&self, detail: impl std::fmt::Display) -> SmugError {
+        SmugError::Unreachable(format!("{} listing {detail}", self.kind))
+    }
+
+    fn check_header(&mut self, page: &RawPage) -> Result<(), SmugError> {
+        let resp_path = page
+            .uri
+            .split_once('?')
+            .map_or(page.uri.as_str(), |(p, _)| p);
+        if resp_path != self.uri {
+            return Err(self.err(format!("answered for {} instead of {}", page.uri, self.uri)));
+        }
+        if page.locator != self.list_key {
+            return Err(self.err(format!(
+                "had Locator {} instead of {}",
+                page.locator, self.list_key
+            )));
+        }
+        if let Some(prev) = self.expected_total {
+            if page.pages.total != prev {
+                return Err(self.err(format!("total changed from {prev} to {}", page.pages.total)));
+            }
+        } else {
+            self.expected_total = Some(page.pages.total);
+        }
+        if page.pages.start != self.expected_start {
+            return Err(self.err(format!(
+                "page started at {} instead of {}",
+                page.pages.start, self.expected_start
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates one page and returns its rows and reported count, or `None` for
+    /// a confirmed empty listing (`Pages.Total == 0`).
+    fn take_rows(&mut self, page: RawPage) -> Result<Option<(Vec<Value>, u64)>, SmugError> {
+        self.check_header(&page)?;
+        let pages = page.pages;
+        if pages.total == 0 {
+            if page.items.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                return Err(self.err("returned rows despite Pages.Total == 0"));
+            }
+            if pages.count != 0 {
+                return Err(self.err("reported non-zero Pages.Count with Pages.Total == 0"));
+            }
+            return Ok(None);
+        }
+
+        let rows = match page.items {
+            Some(rows) if !rows.is_empty() && pages.count != 0 => rows,
+            _ => {
+                return Err(self.err(format!(
+                    "page at start={} came back empty early (got {} of {})",
+                    self.expected_start, self.seen_rows, pages.total
+                )));
+            }
+        };
+        if rows.len() as u64 != pages.count {
+            return Err(self.err(format!(
+                "page at start={} had {} rows but Pages.Count was {}",
+                self.expected_start,
+                rows.len(),
+                pages.count
+            )));
+        }
+        let new_seen = self
+            .seen_rows
+            .checked_add(pages.count)
+            .ok_or_else(|| self.err("count overflowed"))?;
+        if new_seen > pages.total {
+            return Err(self.err(format!(
+                "returned {new_seen} rows, more than Pages.Total ({})",
+                pages.total
+            )));
+        }
+        Ok(Some((rows, pages.count)))
+    }
+
+    /// Advances past `count` processed rows. Returns `true` when all rows are seen.
+    fn advance(&mut self, count: u64) -> Result<bool, SmugError> {
+        self.seen_rows += count;
+        if self.seen_rows == self.expected_total.unwrap_or(0) {
+            return Ok(true);
+        }
+        self.expected_start = self
+            .expected_start
+            .checked_add(count)
+            .ok_or_else(|| self.err("start offset overflowed"))?;
+        Ok(false)
+    }
+}
+
+fn parse_child_row(
+    node: &str,
+    raw: Value,
+    seen_keys: &mut HashSet<String>,
+) -> Result<Option<Child>, String> {
+    let child = ApiNode::parse(&raw)?;
+    let Some(uri_id) = parse_node_uri(&child.uri) else {
+        return Err(format!("child node has invalid URI: {}", child.uri));
+    };
+    if uri_id != child.node_id {
+        return Err(format!(
+            "child node {} has NodeID {} that does not fit its URI",
+            child.uri, child.node_id
+        ));
+    }
+    if let Some(ref actual_parent) = child.uris.parent_node
+        && actual_parent != node
+    {
+        return Err(format!(
+            "child node {} belongs to {actual_parent} instead of {node}",
+            child.uri
+        ));
+    }
+    if !seen_keys.insert(child.node_id.clone()) {
+        return Err(format!(
+            "child node {} appeared twice in {node}",
+            child.node_id
+        ));
+    }
+
+    let what = match child.node_type.as_str() {
+        "Folder" => ChildKind::Folder,
+        "Album" => {
+            let album_uri = child
+                .uris
+                .album
+                .as_deref()
+                .ok_or_else(|| format!("gallery node {} is missing Uris.Album", child.uri))?;
+            if parse_album_uri(album_uri).is_none() {
+                return Err(format!(
+                    "gallery node {} has invalid album URI: {album_uri}",
+                    child.uri
+                ));
+            }
+            ChildKind::Gallery {
+                album: Album {
+                    uri: album_uri.to_string(),
+                    name: child.name.clone(),
+                    url: child.web_uri.unwrap_or_default(),
+                },
+                privacy: parse_privacy(child.privacy.as_deref()),
+            }
+        }
+        _ => ChildKind::Other,
+    };
+    Ok(Some(Child {
+        node: child.uri,
+        name: child.name,
+        what,
+    }))
+}
+
+fn parse_album_image_row(
+    album: &str,
+    expected_album_key: &str,
+    md5_filter: Option<&str>,
+    raw: Value,
+    seen_keys: &mut HashSet<String>,
+) -> Result<Option<FoundImage>, String> {
+    let img = ApiAlbumImage::parse(&raw)?;
+    if !is_valid_key(&img.image_key)
+        || !album_image_uri_matches(&img.uri, expected_album_key, &img.image_key)
+    {
+        return Err(format!(
+            "album image {} ({}) does not match album {album}",
+            img.uri, img.image_key
+        ));
+    }
+    if !seen_keys.insert(img.image_key.clone()) {
+        return Err(format!("image {} appeared twice in {album}", img.image_key));
+    }
+    // Videos count toward `Pages.Total` above, then stay out of the answer.
+    if img.is_video {
+        return Ok(None);
+    }
+    let md5 = img
+        .archived_md5
+        .as_deref()
+        .filter(|m| is_valid_md5_hex(m))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if let Some(want) = md5_filter
+        && !md5.eq_ignore_ascii_case(want)
+    {
+        return Ok(None);
+    }
+    Ok(Some(FoundImage {
+        image: RemoteImage {
+            uri: format!("/api/v2/image/{}", img.image_key),
+            url: img.web_uri,
+        },
+        md5,
+        processing: img.is_processing,
+        name: img.file_name.unwrap_or_default(),
+    }))
+}
+
+fn parse_album_row(raw: Value, seen_keys: &mut HashSet<String>) -> Result<Option<Album>, String> {
+    let album = ApiAlbumSummary::parse(&raw)?;
+    let Some(uri_key) = parse_album_uri(&album.uri) else {
+        return Err(format!("album has invalid URI: {}", album.uri));
+    };
+    if uri_key != album.album_key {
+        return Err(format!(
+            "album {} has AlbumKey {} that does not fit its URI",
+            album.uri, album.album_key
+        ));
+    }
+    if !seen_keys.insert(album.album_key) {
+        return Err(format!("album {} appeared twice", album.uri));
+    }
+    Ok(Some(Album {
+        uri: album.uri,
+        name: album.name,
+        url: album.web_uri,
+    }))
+}
 
 impl Client {
     async fn authuser_uri(&self, key: &str, stop: &AtomicBool) -> Result<String, SmugError> {
         let auth = self
             .read_json_safe(stop, "/api/v2!authuser", &[("_verbosity", "1")])
             .await?;
-        let auth_obj = as_object(&auth, "authuser response").map_err(SmugError::Unreachable)?;
-        let user_val = auth_obj
-            .get("User")
-            .ok_or_else(|| SmugError::Unreachable("authuser response missing User".to_string()))?;
-        let user_obj = as_object(user_val, "User").map_err(SmugError::Unreachable)?;
-        let uris_val = user_obj
-            .get("Uris")
-            .ok_or_else(|| SmugError::Unreachable("authuser User missing Uris".to_string()))?;
-        let uris_obj = as_object(uris_val, "User.Uris").map_err(SmugError::Unreachable)?;
-        req_str(uris_obj, key, "User.Uris")
-            .map(ToOwned::to_owned)
+        as_object(&auth, "authuser response")
+            .and_then(|o| {
+                o.get("User")
+                    .ok_or_else(|| "authuser response missing User".into())
+            })
+            .and_then(|v| as_object(v, "User"))
+            .and_then(|o| {
+                o.get("Uris")
+                    .ok_or_else(|| "authuser User missing Uris".into())
+            })
+            .and_then(|v| as_object(v, "User.Uris"))
+            .and_then(|o| req_str(o, key, "User.Uris"))
             .map_err(SmugError::Unreachable)
     }
 
@@ -42,12 +274,17 @@ impl Client {
         mut parse_row: F,
     ) -> Result<Vec<T>, SmugError>
     where
-        F: FnMut(serde_json::Value, &mut HashSet<String>) -> Result<Option<T>, SmugError>,
+        F: FnMut(Value, &mut HashSet<String>) -> Result<Option<T>, String>,
     {
         let count_str = LIST_PAGE_SIZE.to_string();
-        let mut expected_start: u64 = 1;
-        let mut expected_total: Option<u64> = None;
-        let mut seen_rows: u64 = 0;
+        let mut cursor = PageCursor {
+            uri,
+            list_key,
+            kind,
+            expected_start: 1,
+            expected_total: None,
+            seen_rows: 0,
+        };
         let mut seen_keys = HashSet::new();
         let mut out = Vec::new();
 
@@ -55,110 +292,27 @@ impl Client {
             if stop.load(Ordering::Relaxed) {
                 return Err(SmugError::Cancelled);
             }
-            let start_str = expected_start.to_string();
+            let start_str = cursor.expected_start.to_string();
             let params = [
                 ("start", start_str.as_str()),
                 ("count", count_str.as_str()),
                 ("_verbosity", "1"),
             ];
             let payload = self.read_json_safe(stop, uri, &params).await?;
-            let RawPage {
-                uri: resp_uri,
-                locator,
-                items,
-                pages,
-            } = RawPage::parse(payload, list_key, kind).map_err(SmugError::Unreachable)?;
-
-            let resp_path = resp_uri
-                .split_once('?')
-                .map_or(resp_uri.as_str(), |(path, _)| path);
-            if resp_path != uri {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing answered for {resp_uri} instead of {uri}"
-                )));
-            }
-            if locator != list_key {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing had Locator {locator} instead of {list_key}"
-                )));
-            }
-
-            if let Some(prev_total) = expected_total {
-                if pages.total != prev_total {
-                    return Err(SmugError::Unreachable(format!(
-                        "{kind} listing total changed from {prev_total} to {}",
-                        pages.total
-                    )));
-                }
-            } else {
-                expected_total = Some(pages.total);
-            }
-
-            if pages.start != expected_start {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing page started at {} instead of {expected_start}",
-                    pages.start
-                )));
-            }
-
-            if pages.total == 0 {
-                if items.as_ref().is_some_and(|rows| !rows.is_empty()) {
-                    return Err(SmugError::Unreachable(format!(
-                        "{kind} listing returned rows despite Pages.Total == 0"
-                    )));
-                }
-                if pages.count != 0 {
-                    return Err(SmugError::Unreachable(format!(
-                        "{kind} listing reported non-zero Pages.Count with Pages.Total == 0"
-                    )));
-                }
+            let page = RawPage::parse(payload, list_key, kind).map_err(SmugError::Unreachable)?;
+            let Some((rows, count)) = cursor.take_rows(page)? else {
                 return Ok(Vec::new());
-            }
-
-            let Some(rows) = items else {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing page at start={expected_start} came back empty early (got {seen_rows} of {})",
-                    pages.total
-                )));
             };
-            if rows.is_empty() || pages.count == 0 {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing page at start={expected_start} came back empty early (got {seen_rows} of {})",
-                    pages.total
-                )));
-            }
-            if rows.len() as u64 != pages.count {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing page at start={expected_start} had {} rows but Pages.Count was {}",
-                    rows.len(),
-                    pages.count
-                )));
-            }
-
-            let new_seen = seen_rows.checked_add(pages.count).ok_or_else(|| {
-                SmugError::Unreachable(format!("{kind} listing count overflowed"))
-            })?;
-            if new_seen > pages.total {
-                return Err(SmugError::Unreachable(format!(
-                    "{kind} listing returned {new_seen} rows, more than Pages.Total ({})",
-                    pages.total
-                )));
-            }
-
             for raw in rows {
-                if let Some(item) = parse_row(raw, &mut seen_keys)? {
+                if let Some(item) =
+                    parse_row(raw, &mut seen_keys).map_err(SmugError::Unreachable)?
+                {
                     out.push(item);
                 }
             }
-
-            seen_rows = new_seen;
-            if seen_rows == pages.total {
+            if cursor.advance(count)? {
                 return Ok(out);
             }
-
-            expected_start = expected_start.checked_add(pages.count).ok_or_else(|| {
-                SmugError::Unreachable(format!("{kind} listing start offset overflowed"))
-            })?;
         }
     }
 
@@ -168,73 +322,12 @@ impl Client {
         stop: &AtomicBool,
     ) -> Result<Vec<Child>, SmugError> {
         let uri = format!("{node}!children");
-        self.fetch_complete_listing(&uri, "Node", "folder children", stop, |raw, seen_keys| {
-            let child = ApiNode::parse(&raw).map_err(SmugError::Unreachable)?;
-            let Some(uri_id) = parse_node_uri(&child.uri) else {
-                return Err(SmugError::Unreachable(format!(
-                    "child node has invalid URI: {}",
-                    child.uri
-                )));
-            };
-            if !is_valid_key(&child.node_id) || uri_id != child.node_id {
-                return Err(SmugError::Unreachable(format!(
-                    "child node {} has NodeID {} that does not fit its URI",
-                    child.uri, child.node_id
-                )));
-            }
-            if let Some(ref actual_parent) = child.uris.parent_node
-                && actual_parent != node
-            {
-                return Err(SmugError::Unreachable(format!(
-                    "child node {} belongs to {actual_parent} instead of {node}",
-                    child.uri
-                )));
-            }
-            if !seen_keys.insert(child.node_id.clone()) {
-                return Err(SmugError::Unreachable(format!(
-                    "child node {} appeared twice in {node}",
-                    child.node_id
-                )));
-            }
-
-            let what = match child.node_type.as_str() {
-                "Folder" => ChildKind::Folder,
-                "Album" => {
-                    let Some(album_uri) = child.uris.album.as_deref() else {
-                        return Err(SmugError::Unreachable(format!(
-                            "gallery node {} is missing Uris.Album",
-                            child.uri
-                        )));
-                    };
-                    if parse_album_uri(album_uri).is_none() {
-                        return Err(SmugError::Unreachable(format!(
-                            "gallery node {} has invalid album URI: {album_uri}",
-                            child.uri
-                        )));
-                    }
-                    ChildKind::Gallery {
-                        album: Album {
-                            uri: album_uri.to_string(),
-                            name: child.name.clone(),
-                            url: child.web_uri.unwrap_or_default(),
-                        },
-                        privacy: parse_privacy(child.privacy.as_deref()),
-                    }
-                }
-                _ => ChildKind::Other,
-            };
-
-            Ok(Some(Child {
-                node: child.uri,
-                name: child.name,
-                what,
-            }))
+        self.fetch_complete_listing(&uri, "Node", "folder children", stop, |raw, seen| {
+            parse_child_row(node, raw, seen)
         })
         .await
     }
 
-    /// Lists non-video photos in `album` across every page, verifying the listing
-    /// is complete and optionally filtering by `md5_filter`.
     pub(crate) fn list_album_images(
         &self,
         album: &str,
@@ -261,47 +354,7 @@ impl Client {
             "AlbumImage",
             "album images",
             stop,
-            |raw, seen_keys| {
-                let img = ApiAlbumImage::parse(&raw).map_err(SmugError::Unreachable)?;
-                if !is_valid_key(&img.image_key)
-                    || !album_image_uri_matches(&img.uri, expected_album_key, &img.image_key)
-                {
-                    return Err(SmugError::Unreachable(format!(
-                        "album image {} ({}) does not match album {album}",
-                        img.uri, img.image_key
-                    )));
-                }
-                if !seen_keys.insert(img.image_key.clone()) {
-                    return Err(SmugError::Unreachable(format!(
-                        "image {} appeared twice in {album}",
-                        img.image_key
-                    )));
-                }
-                // Videos count toward `Pages.Total` above, then stay out of the answer.
-                if img.is_video {
-                    return Ok(None);
-                }
-                let md5 = img
-                    .archived_md5
-                    .as_deref()
-                    .filter(|m| is_valid_md5_hex(m))
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                if let Some(want) = md5_filter
-                    && !md5.eq_ignore_ascii_case(want)
-                {
-                    return Ok(None);
-                }
-                Ok(Some(FoundImage {
-                    image: RemoteImage {
-                        uri: format!("/api/v2/image/{}", img.image_key),
-                        url: img.web_uri,
-                    },
-                    md5,
-                    processing: img.is_processing,
-                    name: img.file_name.unwrap_or_default(),
-                }))
-            },
+            |raw, seen| parse_album_image_row(album, expected_album_key, md5_filter, raw, seen),
         ))
     }
 
@@ -316,33 +369,8 @@ impl Client {
                     "authuser returned invalid UserAlbums URI: {albums_uri}"
                 )));
             }
-            self.fetch_complete_listing(&albums_uri, "Album", "albums", stop, |raw, seen_keys| {
-                let album = ApiAlbumSummary::parse(&raw).map_err(SmugError::Unreachable)?;
-                let Some(uri_key) = parse_album_uri(&album.uri) else {
-                    return Err(SmugError::Unreachable(format!(
-                        "album has invalid URI: {}",
-                        album.uri
-                    )));
-                };
-                if !is_valid_key(&album.album_key) || uri_key != album.album_key {
-                    return Err(SmugError::Unreachable(format!(
-                        "album {} has AlbumKey {} that does not fit its URI",
-                        album.uri, album.album_key
-                    )));
-                }
-                if !seen_keys.insert(album.album_key) {
-                    return Err(SmugError::Unreachable(format!(
-                        "album {} appeared twice",
-                        album.uri
-                    )));
-                }
-                Ok(Some(Album {
-                    uri: album.uri,
-                    name: album.name,
-                    url: album.web_uri,
-                }))
-            })
-            .await
+            self.fetch_complete_listing(&albums_uri, "Album", "albums", stop, parse_album_row)
+                .await
         })
     }
 
@@ -358,15 +386,16 @@ impl Client {
                 )));
             };
 
-            let node_payload = self
+            let payload = self
                 .read_json_safe(stop, &node_uri, &[("_verbosity", "1")])
                 .await?;
-            let node_obj =
-                as_object(&node_payload, "root node response").map_err(SmugError::Unreachable)?;
-            let node_val = node_obj.get("Node").ok_or_else(|| {
-                SmugError::Unreachable("root node response missing Node".to_string())
-            })?;
-            let node = ApiNode::parse(node_val).map_err(SmugError::Unreachable)?;
+            let node = as_object(&payload, "root node response")
+                .and_then(|o| {
+                    o.get("Node")
+                        .ok_or_else(|| "root node response missing Node".to_string())
+                })
+                .and_then(ApiNode::parse)
+                .map_err(SmugError::Unreachable)?;
             if node.uri != node_uri || node.node_id != expected_id {
                 return Err(SmugError::Unreachable(format!(
                     "root node {} ({}) did not match {node_uri}",

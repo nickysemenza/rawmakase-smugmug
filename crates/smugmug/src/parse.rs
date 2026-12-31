@@ -1,4 +1,5 @@
 use contract::{Privacy, SmugError};
+use serde_json::{Map, Value};
 use smugmug_api::v2::Image;
 
 pub(crate) fn is_valid_key(key: &str) -> bool {
@@ -33,24 +34,20 @@ pub(crate) fn parse_image_uri(uri: &str) -> Option<(&str, String)> {
 
 /// Parses `/api/v2/album/<alphanumeric key>` into `<key>`.
 pub(crate) fn parse_album_uri(uri: &str) -> Option<&str> {
-    let key = uri.strip_prefix("/api/v2/album/")?;
-    is_valid_key(key).then_some(key)
+    uri.strip_prefix("/api/v2/album/")
+        .filter(|key| is_valid_key(key))
 }
 
 /// Parses `/api/v2/node/<alphanumeric id>` into `<id>`.
 pub(crate) fn parse_node_uri(uri: &str) -> Option<&str> {
-    let id = uri.strip_prefix("/api/v2/node/")?;
-    is_valid_key(id).then_some(id)
+    uri.strip_prefix("/api/v2/node/")
+        .filter(|id| is_valid_key(id))
 }
 
 pub(crate) fn is_valid_user_albums_uri(uri: &str) -> bool {
-    let Some(nick) = uri
-        .strip_prefix("/api/v2/user/")
+    uri.strip_prefix("/api/v2/user/")
         .and_then(|s| s.strip_suffix("!albums"))
-    else {
-        return false;
-    };
-    !nick.is_empty() && !nick.contains(['/', '?', '#', '!'])
+        .is_some_and(|nick| !nick.is_empty() && !nick.contains(['/', '?', '#', '!']))
 }
 
 pub(crate) fn parse_privacy(raw: Option<&str>) -> Privacy {
@@ -62,65 +59,43 @@ pub(crate) fn parse_privacy(raw: Option<&str>) -> Privacy {
     }
 }
 
-pub(crate) fn as_object<'a>(
-    val: &'a serde_json::Value,
-    what: &str,
-) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+pub(crate) fn as_object<'a>(val: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
     val.as_object()
         .ok_or_else(|| format!("{what} is not a JSON object"))
 }
 
-pub(crate) fn req_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    what: &str,
-) -> Result<&'a str, String> {
+pub(crate) fn req_str(obj: &Map<String, Value>, key: &str, what: &str) -> Result<String, String> {
     obj.get(key)
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
         .ok_or_else(|| format!("{what} missing string field {key}"))
 }
 
-fn opt_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    what: &str,
-) -> Result<Option<&'a str>, String> {
+fn opt_str(obj: &Map<String, Value>, key: &str, what: &str) -> Result<Option<String>, String> {
     match obj.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("{what} field {key} is not a string")),
     }
 }
 
-fn req_bool(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    what: &str,
-) -> Result<bool, String> {
+fn req_bool(obj: &Map<String, Value>, key: &str, what: &str) -> Result<bool, String> {
     obj.get(key)
-        .and_then(serde_json::Value::as_bool)
+        .and_then(Value::as_bool)
         .ok_or_else(|| format!("{what} missing boolean field {key}"))
 }
 
-fn opt_bool(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    what: &str,
-) -> Result<Option<bool>, String> {
+fn opt_bool(obj: &Map<String, Value>, key: &str, what: &str) -> Result<Option<bool>, String> {
     match obj.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("{what} field {key} is not a boolean")),
     }
 }
 
-fn req_u64(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    what: &str,
-) -> Result<u64, String> {
+fn req_u64(obj: &Map<String, Value>, key: &str, what: &str) -> Result<u64, String> {
     obj.get(key)
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .ok_or_else(|| format!("{what} missing non-negative integer field {key}"))
 }
 
@@ -133,30 +108,26 @@ pub(crate) struct ApiPages {
 pub(crate) struct RawPage {
     pub(crate) uri: String,
     pub(crate) locator: String,
-    pub(crate) items: Option<Vec<serde_json::Value>>,
+    pub(crate) items: Option<Vec<Value>>,
     pub(crate) pages: ApiPages,
 }
 
 impl RawPage {
-    pub(crate) fn parse(
-        response: serde_json::Value,
-        list_key: &str,
-        kind: &str,
-    ) -> Result<Self, String> {
+    pub(crate) fn parse(response: Value, list_key: &str, kind: &str) -> Result<Self, String> {
         let mut obj = match response {
-            serde_json::Value::Object(map) => map,
+            Value::Object(map) => map,
             _ => return Err(format!("{kind} listing Response is not a JSON object")),
         };
         let what = format!("{kind} listing");
-        let uri = req_str(&obj, "Uri", &what)?.to_string();
-        let locator = req_str(&obj, "Locator", &what)?.to_string();
+        let uri = req_str(&obj, "Uri", &what)?;
+        let locator = req_str(&obj, "Locator", &what)?;
         let items = match obj.remove(list_key) {
             None => None,
-            Some(serde_json::Value::Array(arr)) => Some(arr),
+            Some(Value::Array(arr)) => Some(arr),
             Some(_) => return Err(format!("{what} field {list_key} is not an array")),
         };
         let pages = match obj.remove("Pages") {
-            Some(serde_json::Value::Object(p)) => ApiPages {
+            Some(Value::Object(p)) => ApiPages {
                 total: req_u64(&p, "Total", "Pages")?,
                 start: req_u64(&p, "Start", "Pages")?,
                 count: req_u64(&p, "Count", "Pages")?,
@@ -191,37 +162,30 @@ pub(crate) struct ApiNode {
 }
 
 impl ApiNode {
-    pub(crate) fn parse(val: &serde_json::Value) -> Result<Self, String> {
+    pub(crate) fn parse(val: &Value) -> Result<Self, String> {
         let obj = as_object(val, "Node")?;
-        let uri = req_str(obj, "Uri", "Node")?.to_string();
-        let name = req_str(obj, "Name", "Node")?.to_string();
-        let node_type = req_str(obj, "Type", "Node")?.to_string();
+        let node_type = req_str(obj, "Type", "Node")?;
         if node_type.is_empty() {
             return Err("Node has empty Type".to_string());
         }
-        let node_id = req_str(obj, "NodeID", "Node")?.to_string();
-        let privacy = opt_str(obj, "Privacy", "Node")?.map(ToOwned::to_owned);
-        let web_uri = opt_str(obj, "WebUri", "Node")?.map(ToOwned::to_owned);
-        let is_root = opt_bool(obj, "IsRoot", "Node")?;
         let uris = match obj.get("Uris") {
-            None | Some(serde_json::Value::Null) => ApiNodeUris::default(),
-            Some(serde_json::Value::Object(u)) => ApiNodeUris {
-                album: opt_str(u, "Album", "Node.Uris")?.map(ToOwned::to_owned),
+            None | Some(Value::Null) => ApiNodeUris::default(),
+            Some(Value::Object(u)) => ApiNodeUris {
+                album: opt_str(u, "Album", "Node.Uris")?,
                 // SmugMug mostly gives `<this node>!parent`, which says nothing.
                 parent_node: opt_str(u, "ParentNode", "Node.Uris")?
-                    .filter(|parent| !parent.ends_with("!parent"))
-                    .map(ToOwned::to_owned),
+                    .filter(|parent| !parent.ends_with("!parent")),
             },
             Some(_) => return Err("Node.Uris is not a JSON object".to_string()),
         };
         Ok(Self {
-            uri,
-            name,
+            uri: req_str(obj, "Uri", "Node")?,
+            name: req_str(obj, "Name", "Node")?,
             node_type,
-            privacy,
-            node_id,
-            web_uri,
-            is_root,
+            privacy: opt_str(obj, "Privacy", "Node")?,
+            node_id: req_str(obj, "NodeID", "Node")?,
+            web_uri: opt_str(obj, "WebUri", "Node")?,
+            is_root: opt_bool(obj, "IsRoot", "Node")?,
             uris,
         })
     }
@@ -238,14 +202,14 @@ pub(crate) struct ApiAlbumImage {
 }
 
 impl ApiAlbumImage {
-    pub(crate) fn parse(val: &serde_json::Value) -> Result<Self, String> {
+    pub(crate) fn parse(val: &Value) -> Result<Self, String> {
         let obj = as_object(val, "AlbumImage")?;
         Ok(Self {
-            uri: req_str(obj, "Uri", "AlbumImage")?.to_string(),
-            image_key: req_str(obj, "ImageKey", "AlbumImage")?.to_string(),
-            web_uri: opt_str(obj, "WebUri", "AlbumImage")?.map(ToOwned::to_owned),
-            file_name: opt_str(obj, "FileName", "AlbumImage")?.map(ToOwned::to_owned),
-            archived_md5: opt_str(obj, "ArchivedMD5", "AlbumImage")?.map(ToOwned::to_owned),
+            uri: req_str(obj, "Uri", "AlbumImage")?,
+            image_key: req_str(obj, "ImageKey", "AlbumImage")?,
+            web_uri: opt_str(obj, "WebUri", "AlbumImage")?,
+            file_name: opt_str(obj, "FileName", "AlbumImage")?,
+            archived_md5: opt_str(obj, "ArchivedMD5", "AlbumImage")?,
             is_processing: req_bool(obj, "Processing", "AlbumImage")?,
             is_video: req_bool(obj, "IsVideo", "AlbumImage")?,
         })
@@ -261,16 +225,14 @@ pub(crate) struct ApiAlbumSummary {
 }
 
 impl ApiAlbumSummary {
-    pub(crate) fn parse(val: &serde_json::Value) -> Result<Self, String> {
+    pub(crate) fn parse(val: &Value) -> Result<Self, String> {
         let obj = as_object(val, "Album")?;
         Ok(Self {
-            uri: req_str(obj, "Uri", "Album")?.to_string(),
-            album_key: req_str(obj, "AlbumKey", "Album")?.to_string(),
-            name: req_str(obj, "Name", "Album")?.to_string(),
-            web_uri: opt_str(obj, "WebUri", "Album")?
-                .unwrap_or_default()
-                .to_string(),
-            privacy: opt_str(obj, "Privacy", "Album")?.map(ToOwned::to_owned),
+            uri: req_str(obj, "Uri", "Album")?,
+            album_key: req_str(obj, "AlbumKey", "Album")?,
+            name: req_str(obj, "Name", "Album")?,
+            web_uri: opt_str(obj, "WebUri", "Album")?.unwrap_or_default(),
+            privacy: opt_str(obj, "Privacy", "Album")?,
         })
     }
 }
@@ -281,13 +243,12 @@ pub(crate) fn album_image_uri_matches(
     expected_album_key: &str,
     expected_image_key: &str,
 ) -> bool {
-    let Some((album_key, image_tail)) = album_image_uri
+    album_image_uri
         .strip_prefix("/api/v2/album/")
         .and_then(|rest| rest.split_once("/image/"))
-    else {
-        return false;
-    };
-    album_key == expected_album_key && parse_image_tail(image_tail) == Some(expected_image_key)
+        .is_some_and(|(album_key, tail)| {
+            album_key == expected_album_key && parse_image_tail(tail) == Some(expected_image_key)
+        })
 }
 
 pub(crate) fn verify_image_identity(

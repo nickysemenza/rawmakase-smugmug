@@ -15,6 +15,59 @@ const SETTLING: [u32; 4] = [25, 50, 100, 200];
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+struct ArchiveSpec {
+    size: u64,
+    md5: String,
+    safe_name: String,
+}
+
+enum DownloadOutcome {
+    Saved(Saved),
+    Mismatch,
+    Retry(SmugMugError),
+}
+
+fn validate_archive_image(
+    img: &Image,
+    image_uri: &str,
+    expected_key: &str,
+    expected_canonical: &str,
+) -> Result<ArchiveSpec, SmugError> {
+    verify_image_identity(img, expected_key, expected_canonical)?;
+
+    if img.is_video {
+        return Err(SmugError::Refused(format!(
+            "image {image_uri} is a video, not a photo"
+        )));
+    }
+    if img.is_processing {
+        return Err(SmugError::Refused(format!(
+            "image {image_uri} is still processing on SmugMug"
+        )));
+    }
+    if img.archived_uri.as_deref().is_none_or(str::is_empty) {
+        return Err(SmugError::NotFound(format!(
+            "image {image_uri} has no ArchivedUri"
+        )));
+    }
+    let Some(size) = img.archived_size.filter(|&s| s > 0) else {
+        return Err(SmugError::Uncertain(format!(
+            "image {image_uri} is missing a positive ArchivedSize"
+        )));
+    };
+    let Some(raw_md5) = img.archived_md5.as_deref().filter(|m| is_valid_md5_hex(m)) else {
+        return Err(SmugError::Uncertain(format!(
+            "image {image_uri} is missing a valid 32-hex ArchivedMD5"
+        )));
+    };
+
+    Ok(ArchiveSpec {
+        size,
+        md5: raw_md5.to_ascii_lowercase(),
+        safe_name: sanitize_remote_filename(&img.file_name, &img.image_key, &img.format),
+    })
+}
+
 impl Client {
     pub(crate) fn save_original_to(
         &self,
@@ -55,82 +108,20 @@ impl Client {
             let img = self
                 .read(stop, || Image::from_uri(self.api.clone(), image))
                 .await?;
-
-            verify_image_identity(&img, expected_key, &expected_canonical)?;
-
-            if img.is_video {
-                return Err(SmugError::Refused(format!(
-                    "image {image} is a video, not a photo"
-                )));
-            }
-            if img.is_processing {
-                return Err(SmugError::Refused(format!(
-                    "image {image} is still processing on SmugMug"
-                )));
-            }
-            if img.archived_uri.as_deref().is_none_or(str::is_empty) {
-                return Err(SmugError::NotFound(format!(
-                    "image {image} has no ArchivedUri"
-                )));
-            }
-            let Some(expected_size) = img.archived_size.filter(|&s| s > 0) else {
-                return Err(SmugError::Uncertain(format!(
-                    "image {image} is missing a positive ArchivedSize"
-                )));
-            };
-            let Some(raw_md5) = img.archived_md5.as_deref().filter(|m| is_valid_md5_hex(m)) else {
-                return Err(SmugError::Uncertain(format!(
-                    "image {image} is missing a valid 32-hex ArchivedMD5"
-                )));
-            };
-            let expected_md5 = raw_md5.to_ascii_lowercase();
-
+            let spec = validate_archive_image(&img, image, expected_key, &expected_canonical)?;
             ensure_dir_durable(folder, &mut sync_dir)
                 .map_err(|err| SmugError::Refused(format!("preparing the backup folder: {err}")))?;
-            let safe_name = sanitize_remote_filename(&img.file_name, &img.image_key, &img.format);
 
             for attempt in 0..=MAX_RETRIES {
                 if stop.load(Ordering::Relaxed) {
                     return Err(SmugError::Cancelled);
                 }
-                let (tmp_path, std_file) = create_temp_file_in(folder)?;
-                let mut guard = TempFileGuard::new(tmp_path.clone());
-                let mut async_file = tokio::fs::File::from_std(std_file);
-
-                let dl = run_cancellable(stop, async {
-                    let download = img.download_archive_to_writer(&mut async_file);
-                    Ok(limited(self.transfer_limit, download).await)
-                })
-                .await?;
-
-                match dl {
-                    Ok(downloaded) => {
-                        if downloaded.bytes != expected_size || downloaded.md5 != expected_md5 {
-                            return Ok(None);
-                        }
-                        async_file.sync_all().await.map_err(|err| {
-                            SmugError::Refused(format!("syncing downloaded original: {err}"))
-                        })?;
-                        drop(async_file);
-                        let final_path = place_unique_file(&tmp_path, folder, &safe_name)?;
-                        guard.disarm();
-                        return Ok(Some(Saved {
-                            path: final_path,
-                            md5: expected_md5,
-                        }));
-                    }
-                    Err(err) => {
-                        drop(async_file);
-                        drop(guard);
-                        let mapped = map_error(&err);
-                        let retryable = match err {
-                            SmugMugError::ChecksumMismatch { .. }
-                            | SmugMugError::SizeMismatch { .. } => return Ok(None),
-                            SmugMugError::Io(_) => false,
-                            _ => err.outcome() == RequestOutcome::NeverSent,
-                        };
-                        if !retryable || attempt == MAX_RETRIES {
-                            return Err(mapped);
+                match self.download_attempt(&img, &spec, folder, stop).await? {
+                    DownloadOutcome::Saved(saved) => return Ok(Some(saved)),
+                    DownloadOutcome::Mismatch => return Ok(None),
+                    DownloadOutcome::Retry(err) => {
+                        if attempt == MAX_RETRIES {
+                            return Err(map_error(&err));
                         }
                         self.back_off(stop, attempt, &err).await?;
                     }
@@ -139,25 +130,65 @@ impl Client {
             unreachable!("loop returns on final attempt")
         })
     }
-}
 
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
+    async fn download_attempt(
+        &self,
+        img: &Image,
+        spec: &ArchiveSpec,
+        folder: &Path,
+        stop: &AtomicBool,
+    ) -> Result<DownloadOutcome, SmugError> {
+        let (tmp_path, std_file) = create_temp_file_in(folder)?;
+        let mut guard = TempFileGuard(Some(tmp_path.clone()));
+        let mut async_file = tokio::fs::File::from_std(std_file);
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        let dl = run_cancellable(stop, async {
+            Ok(limited(
+                self.transfer_limit,
+                img.download_archive_to_writer(&mut async_file),
+            )
+            .await)
+        })
+        .await?;
+
+        match dl {
+            Ok(downloaded) => {
+                if downloaded.bytes != spec.size || downloaded.md5 != spec.md5 {
+                    return Ok(DownloadOutcome::Mismatch);
+                }
+                async_file.sync_all().await.map_err(|err| {
+                    SmugError::Refused(format!("syncing downloaded original: {err}"))
+                })?;
+                drop(async_file);
+                let final_path =
+                    place_unique_file_with(&tmp_path, folder, &spec.safe_name, |src, dst| {
+                        fs::hard_link(src, dst)
+                    })?;
+                guard.0 = None;
+                Ok(DownloadOutcome::Saved(Saved {
+                    path: final_path,
+                    md5: spec.md5.clone(),
+                }))
+            }
+            Err(SmugMugError::ChecksumMismatch { .. } | SmugMugError::SizeMismatch { .. }) => {
+                Ok(DownloadOutcome::Mismatch)
+            }
+            Err(err)
+                if !matches!(err, SmugMugError::Io(_))
+                    && err.outcome() == RequestOutcome::NeverSent =>
+            {
+                Ok(DownloadOutcome::Retry(err))
+            }
+            Err(err) => Err(map_error(&err)),
+        }
     }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
 }
+
+struct TempFileGuard(Option<PathBuf>);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
+        if let Some(path) = self.0.take() {
             let _ = fs::remove_file(path);
         }
     }
@@ -213,10 +244,6 @@ fn create_temp_file_in(folder: &Path) -> Result<(PathBuf, fs::File), SmugError> 
     ))
 }
 
-fn place_unique_file(tmp: &Path, folder: &Path, file_name: &str) -> Result<PathBuf, SmugError> {
-    place_unique_file_with(tmp, folder, file_name, |src, dst| fs::hard_link(src, dst))
-}
-
 fn place_unique_file_with<F>(
     tmp: &Path,
     folder: &Path,
@@ -226,7 +253,10 @@ fn place_unique_file_with<F>(
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    let (stem, ext) = split_stem_ext(file_name);
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, ext),
+        _ => (file_name, ""),
+    };
     for idx in 0..10_000u32 {
         let candidate_name = if idx == 0 {
             file_name.to_string()
@@ -263,19 +293,11 @@ where
     ))
 }
 
-fn split_stem_ext(file_name: &str) -> (&str, &str) {
-    match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, ext),
-        _ => (file_name, ""),
-    }
-}
-
-/// Sanitizes a remote SmugMug `FileName` into a single safe local file name component.
-pub(crate) fn sanitize_remote_filename(remote_name: &str, image_key: &str, format: &str) -> String {
+fn sanitize_remote_filename(remote_name: &str, image_key: &str, format: &str) -> String {
     let tail = remote_name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = tail
         .chars()
-        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.');
 
@@ -283,30 +305,30 @@ pub(crate) fn sanitize_remote_filename(remote_name: &str, image_key: &str, forma
         let mut comps = Path::new(trimmed).components();
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
     };
-
     if is_safe_single {
         return trimmed.to_string();
     }
 
     let safe_key: String = image_key
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .collect();
-    let safe_key = if safe_key.is_empty() {
-        "image".to_string()
-    } else {
-        safe_key
-    };
     let safe_ext: String = format
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if safe_ext.is_empty() {
-        format!("{safe_key}.bin")
+    let key = if safe_key.is_empty() {
+        "image"
     } else {
-        format!("{safe_key}.{safe_ext}")
-    }
+        &safe_key
+    };
+    let ext = if safe_ext.is_empty() {
+        "bin"
+    } else {
+        &safe_ext
+    };
+    format!("{key}.{ext}")
 }
 
 #[cfg(test)]

@@ -1,22 +1,6 @@
 use contract::SmugError;
 use smugmug_api::v2::{RequestOutcome, SmugMugError};
 
-const AUTH_DECLINE_PHRASES: &[&str] = &[
-    "unauthorized",
-    "invalid token",
-    "invalid oauth",
-    "login required",
-    "forbidden",
-    "permission denied",
-];
-
-const NOT_FOUND_DECLINE_PHRASES: &[&str] = &[
-    "not found",
-    "does not exist",
-    "invalid album",
-    "invalid image",
-];
-
 pub(crate) fn map_error(err: &SmugMugError) -> SmugError {
     match err {
         SmugMugError::Auth(msg) => SmugError::Auth(msg.clone()),
@@ -89,14 +73,26 @@ fn classify_upload_declined(code: Option<u32>, message: &str) -> SmugError {
         Some(c) => format!("code {c}: {message}"),
         None => message.to_string(),
     };
+    let auth = [
+        "unauthorized",
+        "invalid token",
+        "invalid oauth",
+        "login required",
+        "forbidden",
+        "permission denied",
+    ];
     if matches!(code, Some(401 | 403 | 1 | 2 | 18 | 30 | 31))
-        || AUTH_DECLINE_PHRASES.iter().any(|p| lower.contains(p))
+        || auth.iter().any(|p| lower.contains(p))
     {
         return SmugError::Auth(detail);
     }
-    if matches!(code, Some(404 | 4 | 15 | 29))
-        || NOT_FOUND_DECLINE_PHRASES.iter().any(|p| lower.contains(p))
-    {
+    let not_found = [
+        "not found",
+        "does not exist",
+        "invalid album",
+        "invalid image",
+    ];
+    if matches!(code, Some(404 | 4 | 15 | 29)) || not_found.iter().any(|p| lower.contains(p)) {
         return SmugError::NotFound(detail);
     }
     SmugError::Refused(detail)

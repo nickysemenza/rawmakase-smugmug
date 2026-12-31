@@ -123,8 +123,15 @@ impl Client {
                 Ok(value) => return Ok(value),
                 Err(err) => err,
             };
-            let retryable = err.outcome() != RequestOutcome::Declined && !is_local(&err);
-            if !retryable || attempt == MAX_RETRIES {
+            // Failures on this side won't change on retry.
+            let local = matches!(
+                err,
+                SmugMugError::Io(_)
+                    | SmugMugError::InvalidInput(_)
+                    | SmugMugError::UrlParsing(_)
+                    | SmugMugError::JsonSerialization(_)
+            );
+            if err.outcome() == RequestOutcome::Declined || local || attempt == MAX_RETRIES {
                 return Err(map_error(&err));
             }
             self.back_off(stop, attempt, &err).await?;
@@ -163,7 +170,15 @@ impl Client {
         attempt: u32,
         err: &SmugMugError,
     ) -> Result<(), SmugError> {
-        let delay = compute_backoff(self.retry_base_delay, attempt, err.retry_after_seconds());
+        let delay = match err.retry_after_seconds() {
+            Some(secs) => Duration::from_secs(secs).min(MAX_RETRY_AFTER),
+            None => {
+                let factor = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+                self.retry_base_delay
+                    .saturating_mul(factor)
+                    .min(MAX_RETRY_AFTER)
+            }
+        };
         self.pause(stop, delay).await
     }
 
@@ -186,25 +201,6 @@ pub(crate) async fn limited<T>(
             limit.as_secs()
         )))
     })
-}
-
-/// Failures on this side, which trying again won't change.
-fn is_local(err: &SmugMugError) -> bool {
-    matches!(
-        err,
-        SmugMugError::Io(_)
-            | SmugMugError::InvalidInput(_)
-            | SmugMugError::UrlParsing(_)
-            | SmugMugError::JsonSerialization(_)
-    )
-}
-
-fn compute_backoff(base: Duration, attempt: u32, retry_after_secs: Option<u64>) -> Duration {
-    if let Some(secs) = retry_after_secs {
-        return Duration::from_secs(secs).min(MAX_RETRY_AFTER);
-    }
-    let factor = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    base.saturating_mul(factor).min(MAX_RETRY_AFTER)
 }
 
 impl SmugMug for Client {
