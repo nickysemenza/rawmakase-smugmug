@@ -9,9 +9,7 @@ pub(crate) fn is_valid_md5_hex(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses `/api/v2/image/<alphanumeric key>[-<digits>]` into `(key, canonical_uri)`.
-pub(crate) fn parse_image_uri(uri: &str) -> Option<(&str, String)> {
-    let tail = uri.strip_prefix("/api/v2/image/")?;
+fn parse_image_tail(tail: &str) -> Option<&str> {
     if tail.contains(['/', '?', '#']) {
         return None;
     }
@@ -24,9 +22,12 @@ pub(crate) fn parse_image_uri(uri: &str) -> Option<(&str, String)> {
         }
         None => tail,
     };
-    if !is_valid_key(key) {
-        return None;
-    }
+    is_valid_key(key).then_some(key)
+}
+
+/// Parses `/api/v2/image/<alphanumeric key>[-<digits>]` into `(key, canonical_uri)`.
+pub(crate) fn parse_image_uri(uri: &str) -> Option<(&str, String)> {
+    let key = parse_image_tail(uri.strip_prefix("/api/v2/image/")?)?;
     Some((key, format!("/api/v2/image/{key}")))
 }
 
@@ -280,25 +281,13 @@ pub(crate) fn album_image_uri_matches(
     expected_album_key: &str,
     expected_image_key: &str,
 ) -> bool {
-    let Some(rest) = album_image_uri.strip_prefix("/api/v2/album/") else {
+    let Some((album_key, image_tail)) = album_image_uri
+        .strip_prefix("/api/v2/album/")
+        .and_then(|rest| rest.split_once("/image/"))
+    else {
         return false;
     };
-    let Some((album_key, image_tail)) = rest.split_once("/image/") else {
-        return false;
-    };
-    if album_key != expected_album_key || image_tail.contains(['/', '?', '#']) {
-        return false;
-    }
-    let image_key = match image_tail.split_once('-') {
-        Some((key, serial)) => {
-            if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            key
-        }
-        None => image_tail,
-    };
-    image_key == expected_image_key
+    album_key == expected_album_key && parse_image_tail(image_tail) == Some(expected_image_key)
 }
 
 pub(crate) fn verify_image_identity(

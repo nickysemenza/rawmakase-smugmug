@@ -1,6 +1,22 @@
 use contract::SmugError;
 use smugmug_api::v2::{RequestOutcome, SmugMugError};
 
+const AUTH_DECLINE_PHRASES: &[&str] = &[
+    "unauthorized",
+    "invalid token",
+    "invalid oauth",
+    "login required",
+    "forbidden",
+    "permission denied",
+];
+
+const NOT_FOUND_DECLINE_PHRASES: &[&str] = &[
+    "not found",
+    "does not exist",
+    "invalid album",
+    "invalid image",
+];
+
 pub(crate) fn map_error(err: &SmugMugError) -> SmugError {
     match err {
         SmugMugError::Auth(msg) => SmugError::Auth(msg.clone()),
@@ -14,22 +30,12 @@ pub(crate) fn map_error(err: &SmugMugError) -> SmugError {
             SmugError::Unreachable("service unavailable (503)".to_string())
         }
         SmugMugError::UploadDeclined { code, message } => classify_upload_declined(*code, message),
-        SmugMugError::ApiResponse(code, message) => match *code {
-            401 | 403 => SmugError::Auth(format!("HTTP {code}: {message}")),
-            404 => SmugError::NotFound(format!("HTTP {code}: {message}")),
-            429 | 503 => SmugError::Unreachable(format!("HTTP {code}: {message}")),
-            400..=499 => SmugError::Refused(format!("HTTP {code}: {message}")),
-            _ => SmugError::Uncertain(format!("HTTP {code}: {message}")),
-        },
+        SmugMugError::ApiResponse(code, message) => {
+            classify_http_status(*code, format!("HTTP {code}: {message}"))
+        }
         SmugMugError::Request(req_err) => {
             if let Some(status) = req_err.status() {
-                match status.as_u16() {
-                    401 | 403 => SmugError::Auth(req_err.to_string()),
-                    404 => SmugError::NotFound(req_err.to_string()),
-                    429 | 503 => SmugError::Unreachable(req_err.to_string()),
-                    400..=499 => SmugError::Refused(req_err.to_string()),
-                    _ => SmugError::Uncertain(req_err.to_string()),
-                }
+                classify_http_status(u32::from(status.as_u16()), req_err.to_string())
             } else if err.outcome() == RequestOutcome::NeverSent {
                 SmugError::Unreachable(req_err.to_string())
             } else {
@@ -67,6 +73,16 @@ pub(crate) fn map_send_error(err: &SmugMugError) -> SmugError {
     }
 }
 
+fn classify_http_status(code: u32, detail: String) -> SmugError {
+    match code {
+        401 | 403 => SmugError::Auth(detail),
+        404 => SmugError::NotFound(detail),
+        429 | 503 => SmugError::Unreachable(detail),
+        400..=499 => SmugError::Refused(detail),
+        _ => SmugError::Uncertain(detail),
+    }
+}
+
 fn classify_upload_declined(code: Option<u32>, message: &str) -> SmugError {
     let lower = message.to_ascii_lowercase();
     let detail = match code {
@@ -74,20 +90,12 @@ fn classify_upload_declined(code: Option<u32>, message: &str) -> SmugError {
         None => message.to_string(),
     };
     if matches!(code, Some(401 | 403 | 1 | 2 | 18 | 30 | 31))
-        || lower.contains("unauthorized")
-        || lower.contains("invalid token")
-        || lower.contains("invalid oauth")
-        || lower.contains("login required")
-        || lower.contains("forbidden")
-        || lower.contains("permission denied")
+        || AUTH_DECLINE_PHRASES.iter().any(|p| lower.contains(p))
     {
         return SmugError::Auth(detail);
     }
     if matches!(code, Some(404 | 4 | 15 | 29))
-        || lower.contains("not found")
-        || lower.contains("does not exist")
-        || lower.contains("invalid album")
-        || lower.contains("invalid image")
+        || NOT_FOUND_DECLINE_PHRASES.iter().any(|p| lower.contains(p))
     {
         return SmugError::NotFound(detail);
     }

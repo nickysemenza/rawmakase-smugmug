@@ -56,59 +56,18 @@ impl SignIn {
             .map_err(|err| SmugError::Unreachable(format!("reading loopback port: {err}")))?
             .port();
         let callback = format!("http://127.0.0.1:{port}/");
-
         let runtime = build_runtime()?;
-        let req_url = oauth_endpoint(&endpoints.oauth, REQUEST_TOKEN_PATH);
 
-        let token_res = runtime.block_on(limited(
-            READ_LIMIT,
-            oauth1_request_token_with_url(
-                &req_url,
-                &api_key.key,
-                &api_key.secret,
-                &callback,
-                Some(USER_AGENT),
-            ),
-        ));
-
-        match token_res {
-            Ok(request_token) => {
-                let authorize_url = build_authorize_url(&endpoints.oauth, &request_token)?;
-                Ok(Self {
-                    api_key,
-                    endpoints,
-                    request_token,
-                    authorize_url,
-                    callback_url: Some(callback),
-                    listener: Some(listener),
-                    read_limit: READ_LIMIT,
-                })
+        match request_token(&runtime, &endpoints.oauth, &api_key, &callback) {
+            Ok(token) => {
+                Self::from_request_token(api_key, endpoints, token, Some((callback, listener)))
             }
             Err(SmugMugError::Auth(_)) => {
                 // Loopback callback may have been refused; fall back to out-of-band PIN flow.
                 drop(listener);
-                let request_token = runtime
-                    .block_on(limited(
-                        READ_LIMIT,
-                        oauth1_request_token_with_url(
-                            &req_url,
-                            &api_key.key,
-                            &api_key.secret,
-                            "oob",
-                            Some(USER_AGENT),
-                        ),
-                    ))
+                let token = request_token(&runtime, &endpoints.oauth, &api_key, "oob")
                     .map_err(|err| map_error(&err))?;
-                let authorize_url = build_authorize_url(&endpoints.oauth, &request_token)?;
-                Ok(Self {
-                    api_key,
-                    endpoints,
-                    request_token,
-                    authorize_url,
-                    callback_url: None,
-                    listener: None,
-                    read_limit: READ_LIMIT,
-                })
+                Self::from_request_token(api_key, endpoints, token, None)
             }
             Err(err) => Err(map_error(&err)),
         }
@@ -125,27 +84,29 @@ impl SignIn {
         endpoints: Endpoints,
     ) -> Result<Self, SmugError> {
         let runtime = build_runtime()?;
-        let req_url = oauth_endpoint(&endpoints.oauth, REQUEST_TOKEN_PATH);
-        let request_token = runtime
-            .block_on(limited(
-                READ_LIMIT,
-                oauth1_request_token_with_url(
-                    &req_url,
-                    &api_key.key,
-                    &api_key.secret,
-                    "oob",
-                    Some(USER_AGENT),
-                ),
-            ))
+        let token = request_token(&runtime, &endpoints.oauth, &api_key, "oob")
             .map_err(|err| map_error(&err))?;
-        let authorize_url = build_authorize_url(&endpoints.oauth, &request_token)?;
+        Self::from_request_token(api_key, endpoints, token, None)
+    }
+
+    fn from_request_token(
+        api_key: ApiKey,
+        endpoints: Endpoints,
+        request_token: OAuth1Token,
+        loopback: Option<(String, TcpListener)>,
+    ) -> Result<Self, SmugError> {
+        let base = oauth_endpoint(&endpoints.oauth, AUTHORIZE_PATH);
+        let authorize_url = oauth1_authorize_url_with_base(&base, &request_token, "Full", "Modify")
+            .map_err(|err| map_error(&err))?
+            .into();
+        let (callback_url, listener) = loopback.unzip();
         Ok(Self {
             api_key,
             endpoints,
             request_token,
             authorize_url,
-            callback_url: None,
-            listener: None,
+            callback_url,
+            listener,
             read_limit: READ_LIMIT,
         })
     }
@@ -228,8 +189,7 @@ impl SignIn {
         if trimmed.is_empty() {
             return Err(SmugError::Auth("verification code is empty".to_string()));
         }
-        let never_stop = AtomicBool::new(false);
-        self.exchange_verifier(trimmed, &never_stop)
+        self.exchange_verifier(trimmed, &AtomicBool::new(false))
     }
 
     fn exchange_verifier(
@@ -239,29 +199,45 @@ impl SignIn {
     ) -> Result<AccessToken, SmugError> {
         let runtime = build_runtime()?;
         let access_url = oauth_endpoint(&self.endpoints.oauth, ACCESS_TOKEN_PATH);
-        let token = runtime.block_on(async {
-            let result = run_cancellable(stop, async {
-                Ok(limited(
-                    self.read_limit,
-                    oauth1_access_token_with_url(
-                        &access_url,
-                        &self.api_key.key,
-                        &self.api_key.secret,
-                        &self.request_token,
-                        verifier,
-                        Some(USER_AGENT),
-                    ),
-                )
-                .await)
-            })
-            .await?;
-            result.map_err(|err| map_error(&err))
-        })?;
+        let token = runtime.block_on(run_cancellable(stop, async {
+            limited(
+                self.read_limit,
+                oauth1_access_token_with_url(
+                    &access_url,
+                    &self.api_key.key,
+                    &self.api_key.secret,
+                    &self.request_token,
+                    verifier,
+                    Some(USER_AGENT),
+                ),
+            )
+            .await
+            .map_err(|err| map_error(&err))
+        }))?;
         Ok(AccessToken {
             token: token.token,
             secret: token.secret,
         })
     }
+}
+
+fn request_token(
+    runtime: &tokio::runtime::Runtime,
+    origin: &str,
+    api_key: &ApiKey,
+    callback: &str,
+) -> Result<OAuth1Token, SmugMugError> {
+    let url = oauth_endpoint(origin, REQUEST_TOKEN_PATH);
+    runtime.block_on(limited(
+        READ_LIMIT,
+        oauth1_request_token_with_url(
+            &url,
+            &api_key.key,
+            &api_key.secret,
+            callback,
+            Some(USER_AGENT),
+        ),
+    ))
 }
 
 enum CallbackOutcome {
@@ -295,20 +271,15 @@ fn handle_callback_connection(mut stream: TcpStream, expected_token: &str) -> Ca
         }
     }
 
+    let mut bad_request = |msg: &str| {
+        write_http_response(&mut stream, "400 Bad Request", ERR_HTML);
+        CallbackOutcome::Failed(SmugError::Auth(msg.to_string()))
+    };
+
     match received_token.as_deref() {
         Some(tok) if tok == expected_token => {}
-        Some(_) => {
-            write_http_response(&mut stream, "400 Bad Request", ERR_HTML);
-            return CallbackOutcome::Failed(SmugError::Auth(
-                "callback oauth_token did not match request token".to_string(),
-            ));
-        }
-        None => {
-            write_http_response(&mut stream, "400 Bad Request", ERR_HTML);
-            return CallbackOutcome::Failed(SmugError::Auth(
-                "callback missing oauth_token".to_string(),
-            ));
-        }
+        Some(_) => return bad_request("callback oauth_token did not match request token"),
+        None => return bad_request("callback missing oauth_token"),
     }
 
     match verifier.filter(|v| !v.is_empty()) {
@@ -316,12 +287,7 @@ fn handle_callback_connection(mut stream: TcpStream, expected_token: &str) -> Ca
             write_http_response(&mut stream, "200 OK", OK_HTML);
             CallbackOutcome::Verifier(v)
         }
-        None => {
-            write_http_response(&mut stream, "400 Bad Request", ERR_HTML);
-            CallbackOutcome::Failed(SmugError::Auth(
-                "callback missing oauth_verifier".to_string(),
-            ))
-        }
+        None => bad_request("callback missing oauth_verifier"),
     }
 }
 
@@ -376,11 +342,4 @@ fn decode_form_component(input: &str) -> String {
 
 fn oauth_endpoint(origin: &str, path: &str) -> String {
     format!("{}{}", origin.trim_end_matches('/'), path)
-}
-
-fn build_authorize_url(origin: &str, token: &OAuth1Token) -> Result<String, SmugError> {
-    let base = oauth_endpoint(origin, AUTHORIZE_PATH);
-    let url = oauth1_authorize_url_with_base(&base, token, "Full", "Modify")
-        .map_err(|err| map_error(&err))?;
-    Ok(url.into())
 }
