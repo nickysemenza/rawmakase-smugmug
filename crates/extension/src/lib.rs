@@ -153,35 +153,39 @@ pub(crate) fn extension_with_hooks(
     let process_lock = Arc::new(ProcessLock::default());
     let photo_locks = Arc::new(PhotoLocks::default());
     let redactor = Arc::new(Redactor::default());
-    let destination = delivery::Destination {
+    let panel = Arc::new(panel::Inner {
         smugmug: smugmug.clone(),
         ledger: ledger.clone(),
-        process_lock: process_lock.clone(),
-        photo_locks: photo_locks.clone(),
-        redactor: redactor.clone(),
-        open: Default::default(),
-        started: delivery::unix_time(std::time::SystemTime::now()),
-        latest: None,
-    };
-    let panel = Arc::new(panel::Inner {
-        smugmug,
-        ledger,
         sign_in,
         opener,
         app,
-        process_lock,
-        photo_locks,
-        redactor,
+        process_lock: process_lock.clone(),
+        photo_locks: photo_locks.clone(),
+        redactor: redactor.clone(),
         quitting: quitting.clone(),
         state: Default::default(),
     });
+    let destination = delivery::Destination {
+        smugmug,
+        ledger,
+        process_lock,
+        photo_locks,
+        redactor,
+        open: Default::default(),
+        started: delivery::unix_time(std::time::SystemTime::now()),
+        latest: None,
+        sent: Box::new({
+            let panel = panel.clone();
+            move |cx| panel.start_refresh(cx, false)
+        }),
+    };
     Extension::new()
         .export_destination(DESTINATION_ID, destination)
         .panel(PANEL_ID, panel::AccountPanel(panel.clone()))
         .command(REFRESH_ID, {
             let panel = panel.clone();
             move |cx: &Context, _: CommandRun| {
-                panel.start_refresh(cx);
+                panel.start_refresh(cx, true);
                 Ok(Value::Null)
             }
         })

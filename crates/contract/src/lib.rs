@@ -236,8 +236,8 @@ pub struct Gallery {
 pub struct CatalogView {
     /// How many photos the catalog has, published or not.
     pub photos: usize,
-    /// The id and file name of one published photo.
-    pub sample: Option<(i64, String)>,
+    /// The published photos' file names, by id.
+    pub names: BTreeMap<i64, String>,
     pub galleries: Vec<Gallery>,
     /// Published photos edited since what SmugMug has was exported.
     pub edited: BTreeSet<i64>,

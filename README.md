@@ -9,9 +9,9 @@ A [RAWmakase](https://github.com/pch/rawmakase) extension that publishes exports
 - **Add to gallery** uploads an export and records which photo it came from.
 - **Update published** replaces the photo in every gallery it's in. The original on SmugMug is downloaded and checked first.
 - **Bring in Lightroom galleries** reads a Lightroom Classic catalog's SmugMug galleries and matches them to a RAWmakase catalog imported from it.
-- **Refresh collections** keeps a SmugMug set in the Library's Collections: one collection per gallery, and **Needs republishing** with the published photos you've edited since. Select everything in there and export with **Update published**.
+- **Refresh collections** keeps a SmugMug set in the Library's Collections: one collection per gallery, and **Needs republishing** with the published photos you've edited since. Select everything in there and export with **Update published**. It also runs by itself after each export that sent something.
 
-Extensions can't reach collections yet, so Refresh goes through RAWmakase's external control. Turn on **Allow local scripts and applications** in Preferences > General > Scripting first. RAWmakase refuses changes while Preferences is open, so a refresh you start there goes ahead once you close it. You can also give **Refresh SmugMug Collections** a keyboard shortcut.
+Extensions can't reach collections yet, so Refresh goes through RAWmakase's external control. Turn on **Allow local scripts and applications** in Preferences > General > Scripting first. RAWmakase refuses changes while Preferences is open, so a refresh you start there goes ahead once you close it. You can also give **Refresh SmugMug Collections** a keyboard shortcut. Preferences > Extensions > SmugMug lists the photos and galleries behind the last refresh.
 
 Refresh doesn't notice an edit you reset to the original or replaced with **Read Metadata from Files**, or a changed title or caption. It can list a photo that is up to date, for example one you edited just before exporting it. If you leave Develop right after an edit, give RAWmakase a second to save it before you refresh. It never takes a photo out of a gallery's collection.
 

@@ -60,8 +60,9 @@ pub(crate) fn read(ledger: &Transaction<'_>, rawmakase: &Path) -> Result<Catalog
             continue;
         };
         photos.push(photo.id);
-        view.sample
-            .get_or_insert_with(|| (photo.id, photo.filename.clone()));
+        view.names
+            .entry(photo.id)
+            .or_insert_with(|| photo.filename.clone());
         // Both are whole seconds, so the same one can hide a later edit.
         if photo.edited.is_some() && photo.edited >= exported {
             view.edited.insert(photo.id);

@@ -3,8 +3,9 @@
 //! reach collections, so this goes through RAWmakase's external control, as
 //! `rawmakase control` does. It only adds to the galleries' collections.
 use contract::{CatalogView, Ledger};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -93,16 +94,37 @@ impl App for Control {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+/// What a refresh did, kept until the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Refreshed {
-    /// Published photos edited since.
-    pub(crate) edited: usize,
-    /// Photos added to galleries' collections.
-    pub(crate) added: usize,
+    /// Published photos edited since, each with its galleries.
+    pub(crate) edited: Vec<(String, Vec<String>)>,
+    /// Photos added to galleries' collections, by gallery.
+    pub(crate) added: BTreeMap<String, Vec<String>>,
     /// Galleries whose folders aren't known.
     pub(crate) unplaced: usize,
     /// Galleries whose name is taken by something that isn't a collection.
-    pub(crate) blocked: usize,
+    pub(crate) blocked: Vec<String>,
+}
+
+const LAST: &str = "last-refresh.json";
+
+impl Refreshed {
+    /// The app stops this program when idle, so what the panel shows is kept
+    /// in a file. It is only for show: one that can't be written is no loss.
+    pub(crate) fn save(&self, data_dir: &Path) {
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = std::fs::write(data_dir.join(LAST), json);
+        }
+    }
+
+    pub(crate) fn last(data_dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(data_dir.join(LAST)).ok()?).ok()
+    }
+}
+
+fn gallery_name(path: &[String]) -> String {
+    path.join(" › ")
 }
 
 /// Waits until the app takes changes: it refuses them while Preferences, with
@@ -139,10 +161,13 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     let view = ledger.view(&path).map_err(|e| e.to_string())?;
     let mut tree = Tree::read(app, &path, &view)?;
 
-    let mut done = Refreshed {
-        edited: view.edited.len(),
-        ..Default::default()
-    };
+    let name_of = |id: &i64| view.names.get(id).cloned().unwrap_or_default();
+    let mut done = Refreshed::default();
+    for id in &view.edited {
+        let galleries = view.galleries.iter().filter(|g| g.photos.contains(id));
+        let galleries = galleries.filter_map(|g| g.path.as_deref().map(gallery_name));
+        done.edited.push((name_of(id), galleries.collect()));
+    }
     let root = tree
         .set(ROOT, None)?
         .ok_or_else(|| format!("There is already a collection named {ROOT}; rename it first."))?;
@@ -159,7 +184,8 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     tree.change("add_to_collection", edited, &new)?;
 
     for gallery in view.galleries.iter().filter(|g| !g.photos.is_empty()) {
-        let Some((name, folders)) = gallery.path.as_ref().and_then(|p| p.split_last()) else {
+        let path = gallery.path.as_deref().unwrap_or_default();
+        let Some((name, folders)) = path.split_last() else {
             done.unplaced += 1;
             continue;
         };
@@ -175,7 +201,7 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
             None => None,
         };
         let Some(collection) = collection.filter(|c| *c != edited) else {
-            done.blocked += 1;
+            done.blocked.push(gallery_name(path));
             continue;
         };
         let members = view.members.get(&collection).unwrap_or(&none);
@@ -186,7 +212,10 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
             .filter(|p| !members.contains(p) && added.insert((collection, *p)))
             .collect();
         tree.change("add_to_collection", collection, &new)?;
-        done.added += new.len();
+        if !new.is_empty() {
+            let names = done.added.entry(gallery_name(path)).or_default();
+            names.extend(new.iter().map(name_of));
+        }
     }
     Ok(done)
 }
@@ -205,20 +234,21 @@ struct Tree<'a> {
     app: &'a dyn App,
     catalog: &'a Path,
     photos: usize,
-    sample: &'a (i64, String),
+    /// The id and file name of a published photo.
+    sample: (i64, &'a str),
     entries: Entries,
 }
 
 impl<'a> Tree<'a> {
     fn read(app: &'a dyn App, catalog: &'a Path, view: &'a CatalogView) -> Result<Self, String> {
-        let sample = view.sample.as_ref().ok_or(
+        let sample = view.names.iter().next().ok_or(
             "None of the published photos are in the open catalog. Run Check and Import first.",
         )?;
         let tree = Self {
             app,
             catalog,
             photos: view.photos,
-            sample,
+            sample: (*sample.0, sample.1),
             entries: Self::entries(app)?,
         };
         let as_read = tree.entries.iter().all(|((parent, _), entry)| {
@@ -264,7 +294,7 @@ impl<'a> Tree<'a> {
             let request = json!({"cmd": "photos", "query": name, "offset": offset, "limit": PAGE});
             let found = self.app.ask(request)?;
             let photos = found["photos"].as_array().ok_or(UNREADABLE)?;
-            let is_it = |p: &Value| p["id"].as_i64() == Some(*id) && p["filename"] == name.as_str();
+            let is_it = |p: &Value| p["id"].as_i64() == Some(id) && p["filename"] == name;
             if photos.iter().any(is_it) {
                 return Ok(true);
             }

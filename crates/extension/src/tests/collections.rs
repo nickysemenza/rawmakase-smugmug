@@ -195,7 +195,9 @@ fn a_photo_is_listed_from_its_edit_until_it_is_published_again() {
          UPDATE photos SET edited_at = '2026-12-31 02:00:00' WHERE id IN (2, 3);",
     );
     let done = refresh(&app, &*ledger).unwrap();
-    assert_eq!((done.edited, done.added), (1, 2));
+    assert_eq!(done.edited, [("2.NEF".into(), vec!["Trip".to_string()])]);
+    let added = ["1.NEF", "2.NEF"].map(String::from).to_vec();
+    assert_eq!(done.added, BTreeMap::from([("Trip".into(), added)]));
     // Photo 3 was edited too, but isn't published.
     assert_eq!(app.tree()[EDITED], [2]);
 
@@ -210,7 +212,7 @@ fn a_photo_is_listed_from_its_edit_until_it_is_published_again() {
     // Nothing new, nothing touched.
     app.take_changes();
     let again = refresh(&app, &*ledger).unwrap();
-    assert_eq!((again.edited, again.added), (1, 0));
+    assert_eq!((again.edited.len(), again.added.len()), (1, 0));
     assert_eq!(app.take_changes(), [""; 0]);
 }
 
@@ -221,9 +223,9 @@ fn a_photo_in_two_galleries_is_listed_until_both_have_the_edit() {
     app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
     let note = |image: &str| ledger.store.note_exported("u1", image, AT + 5).unwrap();
     note("/api/v2/image/K9");
-    assert_eq!(refresh(&app, &*ledger).unwrap().edited, 1);
+    assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 1);
     note("/api/v2/image/K1");
-    assert_eq!(refresh(&app, &*ledger).unwrap().edited, 0);
+    assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 0);
     assert_eq!(app.tree()[EDITED], [0; 0]);
 }
 
@@ -234,7 +236,7 @@ fn galleries_only_gain_photos_and_keep_what_the_person_added() {
         "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'), (51, 'Trip', 50, 'collection');
          INSERT INTO collection_photos VALUES (51, 1), (51, 4);",
     );
-    assert_eq!(refresh(&app, &*ledger).unwrap().added, 1);
+    assert_eq!(refresh(&app, &*ledger).unwrap().added["Trip"], ["2.NEF"]);
     let tree = app.tree();
     assert_eq!(tree["SmugMug/Trip"], [1, 2, 4]);
     assert_eq!(tree.len(), 2);
@@ -285,14 +287,12 @@ fn a_taken_name_is_reported_and_nothing_goes_there() {
     assert_eq!(app.take_changes(), [""; 0]);
 }
 
-#[test]
-fn the_command_asks_the_app_over_its_control_socket() {
-    let (dir, app, ledger) = setup();
-    let app = Arc::new(app);
+/// Answers on a control socket, as `app_dir` then says.
+fn serve(app: &Arc<FakeApp>, app_dir: &Path) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let write = |name: &str, value: Value| {
-        std::fs::write(dir.path().join(name), value.to_string()).unwrap();
+        std::fs::write(app_dir.join(name), value.to_string()).unwrap();
     };
     write(
         "control.json",
@@ -322,6 +322,13 @@ fn the_command_asks_the_app_over_its_control_socket() {
             writeln!(stream, "{reply}").unwrap();
         }
     });
+}
+
+#[test]
+fn the_command_asks_the_app_over_its_control_socket() {
+    let (dir, app, ledger) = setup();
+    let app = Arc::new(app);
+    serve(&app, dir.path());
     let data_dir = dir.path().join("extension-data/dev.nickysemenza.smugmug");
     let control = AppControl::new(&data_dir);
     let why = control.ask(json!({"cmd": "refuse"})).unwrap_err();
@@ -329,7 +336,7 @@ fn the_command_asks_the_app_over_its_control_socket() {
     wait_until_ready(&control, &AtomicBool::new(false)).unwrap();
     let done = refresh(&control, &*ledger).unwrap();
     let expected = Refreshed {
-        added: 2,
+        added: BTreeMap::from([("Trip".into(), vec!["1.NEF".into(), "2.NEF".into()])]),
         ..Default::default()
     };
     assert_eq!(done, expected);
@@ -478,7 +485,7 @@ fn a_common_file_name_is_found_past_the_first_page() {
          WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 1209)
          INSERT INTO photos SELECT i, 'x' || i || '1.NEF', '', NULL, NULL FROM n;",
     );
-    assert_eq!(refresh(&app, &*ledger).unwrap().added, 2);
+    assert_eq!(refresh(&app, &*ledger).unwrap().added["Trip"].len(), 2);
 }
 
 #[test]
@@ -524,5 +531,62 @@ fn the_import_starts_out_with_the_open_catalog() {
     assert_eq!(reopened().as_deref(), Some("/mine.rawmakase"));
     choose(Value::Null);
     assert_eq!(reopened().as_deref(), Some("/b.rawmakase"));
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn the_panel_breaks_the_last_refresh_down_even_after_a_restart() {
+    let h = Harness::new();
+    let many = (0..60).map(|n| (format!("P{n}.NEF"), vec!["Travel › Rome".into()]));
+    let photos = (0..12).map(|n| format!("A{n}.NEF")).collect();
+    let done = Refreshed {
+        edited: many.collect(),
+        added: BTreeMap::from([("Best".into(), photos)]),
+        unplaced: 0,
+        blocked: vec!["Taken".into()],
+    };
+    // As the run of this program before left it.
+    done.save(h.data_dir.path());
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let shown = serde_json::to_string(&panel).unwrap();
+    for text in [
+        "60 photos need republishing · 12 photos added to galleries · 1 gallery skipped",
+        "Needs republishing (60)",
+        "P0.NEF",
+        "Travel › Rome",
+        "and 10 more",
+        "Added to galleries (12)",
+        "A9.NEF and 2 more",
+        "Skipped galleries (1)",
+    ] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    assert!(!shown.contains("P50.NEF"));
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn an_export_takes_its_photos_off_the_list_without_a_word() {
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    app.sql("UPDATE photos SET edited_at = '2026-01-01 00:00:00' WHERE id = 1");
+    h.ledger.add_copy(PublishedCopy {
+        photo_uuid: "u1".into(),
+        album: TRIP.into(),
+        image: "/api/v2/image/K1".into(),
+        url: None,
+    });
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[EDITED], [1]);
+
+    h.begin(1, json!({"action": "Update published"})).unwrap();
+    h.file(0, "a.jpg", Some("u1")).unwrap();
+    assert_eq!(h.end(1, false).unwrap().files[0].result, Sent::Sent);
+    let recorded = h.host.wait_for(|r| count_panel_updates(r) >= 1);
+    assert_eq!(app.tree()[EDITED], [0; 0]);
+    let told = |r: &Recorded| matches!(r, Recorded::Request { method, .. } if method == "notify");
+    assert!(!recorded.iter().any(told));
     h.host.finish().unwrap();
 }

@@ -65,6 +65,8 @@ pub(crate) struct Destination {
     /// When this program started, in seconds since 1970.
     pub(crate) started: i64,
     pub(crate) latest: Option<Latest>,
+    /// Called after an export that sent something.
+    pub(crate) sent: Box<dyn Fn(&Context) + Send + Sync>,
 }
 
 enum Action {
@@ -669,6 +671,10 @@ impl ExportDestination for Destination {
             .ok_or_else(|| unknown(&end.delivery))?;
         let ended = delivery.finish(cx, &end, &self.redactor);
         self.heard();
+        let sent = |ended: &ExportEnded| ended.files.iter().any(|f| f.result == Sent::Sent);
+        if ended.as_ref().is_ok_and(sent) {
+            (self.sent)(cx);
+        }
         ended.map_err(|e| self.redactor.error(e))
     }
 

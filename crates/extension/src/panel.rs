@@ -102,7 +102,7 @@ pub(crate) struct PanelState {
 
     refreshing: bool,
     /// What the last refresh did, or why it stopped.
-    refreshed: Option<Result<String, String>>,
+    refreshed: Option<Result<Refreshed, String>>,
 
     lightroom_path: Option<PathBuf>,
     /// The open catalog, unless the person chose another.
@@ -449,8 +449,9 @@ impl Inner {
     }
 
     /// Brings the open catalog's SmugMug collections up to date, once
-    /// Preferences is closed. The app then says how it went.
-    pub(crate) fn start_refresh(self: &Arc<Self>, cx: &Context) {
+    /// Preferences is closed. With `tell`, the app then says how it went; after
+    /// an export that would hide what the app says of the export.
+    pub(crate) fn start_refresh(self: &Arc<Self>, cx: &Context, tell: bool) {
         let secret = setting(cx.settings(), SETTING_API_SECRET);
         self.redactor.learn(cx.data_dir(), &secret);
         let mut state = self.lock();
@@ -468,19 +469,20 @@ impl Inner {
             let _process = inner.process_lock.acquire(&data_dir)?;
             let ledger =
                 (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
-            collections::refresh(&*app, &*ledger)
+            let done = collections::refresh(&*app, &*ledger)?;
+            done.save(&data_dir);
+            Ok(done)
         };
         let host = cx.host().clone();
         let started = self.spawn(cx, "smugmug-refresh", work, move |inner, state, outcome| {
             state.refreshing = false;
-            let outcome = outcome.map(|done| format_refreshed(&done));
             let (level, text) = match &outcome {
-                Ok(done) => (Level::Info, done),
-                Err(why) => (Level::Error, why),
+                Ok(done) => (Level::Info, format_refreshed(done)),
+                Err(why) => (Level::Error, why.clone()),
             };
-            let text = inner.redactor.line(text, MAX_TOLD);
+            let text = inner.redactor.line(&text, MAX_TOLD);
             // Sent apart: the app may answer only once the state is free.
-            if !inner.quitting.load(Ordering::Relaxed) {
+            if tell && !inner.quitting.load(Ordering::Relaxed) {
                 std::thread::spawn(move || host.notify(level, &text));
             }
             state.refreshed = Some(outcome);
@@ -601,6 +603,9 @@ impl Panel for AccountPanel {
                 Err(e) => state.account_error = Some(e.to_string()),
             }
         }
+        if state.refreshed.is_none() && !state.refreshing {
+            state.refreshed = Refreshed::last(cx.data_dir()).map(Ok);
+        }
         if !state.rawmakase_chosen && state.job.is_none() {
             let open = (self.0.app)(cx.data_dir()).catalog().ok();
             if state.rawmakase_path != open {
@@ -648,7 +653,7 @@ impl Panel for AccountPanel {
             CTRL_SIGN_IN => self.0.start_sign_in(cx),
             CTRL_CANCEL_SIGN_IN => self.0.cancel_sign_in(),
             CTRL_SIGN_OUT => self.0.sign_out(cx.data_dir()),
-            CTRL_REFRESH => self.0.start_refresh(cx),
+            CTRL_REFRESH => self.0.start_refresh(cx, true),
             CTRL_CHECK => self.0.start_import(cx, ImportJob::Checking),
             CTRL_IMPORT => self.0.start_import(cx, ImportJob::Importing),
             _ if control.contains(SEND) => {
@@ -681,15 +686,15 @@ fn approved_plan(state: &PanelState) -> Option<&str> {
 }
 
 fn format_refreshed(done: &Refreshed) -> String {
-    let mut says = match done.edited {
+    let mut says = match done.edited.len() {
         0 => "Nothing needs republishing".to_string(),
         n => format!(
             "{n} {} republishing",
             plural(n, "photo needs", "photos need")
         ),
     };
-    if done.added > 0 {
-        let n = done.added;
+    let n: usize = done.added.values().map(Vec::len).sum();
+    if n > 0 {
         says += &format!(
             " · {n} {} to galleries",
             plural(n, "photo added", "photos added")
@@ -702,12 +707,49 @@ fn format_refreshed(done: &Refreshed) -> String {
             " · {n} {galleries} skipped: run Check and Import once more to learn their folders"
         );
     }
-    if done.blocked > 0 {
-        let n = done.blocked;
+    let n = done.blocked.len();
+    if n > 0 {
         let galleries = plural(n, "gallery", "galleries");
         says += &format!(" · {n} {galleries} skipped: something else has the name");
     }
     says
+}
+
+/// The most photos or galleries a list in the panel names.
+const MAX_ROWS: usize = 50;
+const MAX_NAMES: usize = 10;
+
+/// The photos and galleries behind [`format_refreshed`]'s counts.
+fn refreshed_details(done: &Refreshed) -> Vec<Control> {
+    let mut lists = Vec::new();
+    let mut list = |title: &str, count: usize, rows: Vec<Control>| {
+        let more = rows.len().saturating_sub(MAX_ROWS);
+        let mut rows: Vec<Control> = rows.into_iter().take(MAX_ROWS).collect();
+        if more > 0 {
+            rows.push(help_control(&format!("and {more} more")));
+        }
+        if !rows.is_empty() {
+            lists.push(section_control(&format!("{title} ({count})"), rows));
+        }
+    };
+    let edited = done.edited.iter();
+    let edited = edited.map(|(photo, galleries)| label_control(photo, &named(galleries)));
+    list("Needs republishing", done.edited.len(), edited.collect());
+    let added = done.added.iter();
+    let added = added.map(|(gallery, photos)| label_control(gallery, &named(photos)));
+    let count = done.added.values().map(Vec::len).sum();
+    list("Added to galleries", count, added.collect());
+    let blocked = done.blocked.iter().map(|gallery| help_control(gallery));
+    list("Skipped galleries", done.blocked.len(), blocked.collect());
+    lists
+}
+
+fn named(names: &[String]) -> String {
+    let mut text = names[..names.len().min(MAX_NAMES)].join(", ");
+    if names.len() > MAX_NAMES {
+        text += &format!(" and {} more", names.len() - MAX_NAMES);
+    }
+    text
 }
 
 fn image_key(image: &RemoteImage) -> &str {
@@ -860,7 +902,10 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         collections.push(help_control("Close Preferences and it goes ahead."));
     }
     match &state.refreshed {
-        Some(Ok(done)) => collections.push(label_control("Result", done)),
+        Some(Ok(done)) => {
+            collections.push(label_control("Last refresh", &format_refreshed(done)));
+            collections.extend(refreshed_details(done));
+        }
         Some(Err(why)) => collections.push(help_control(why)),
         None => {}
     }
