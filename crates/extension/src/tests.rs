@@ -2,6 +2,7 @@ mod cases;
 mod collections;
 mod decisions;
 mod guards;
+mod holds;
 mod rechecks;
 mod redesign;
 mod sync;
