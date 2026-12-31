@@ -21,9 +21,9 @@ Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever delet
 |---|---|
 | Needs publishing | Photos in a gallery's collection that aren't in the gallery yet |
 | Needs republishing | Published photos you've edited since. Add one yourself to send it again. |
-| Never published | Photos held back from new uploads to any gallery: those already in the collections, unpublished, at the first refresh, and any you add. Existing published copies are still updated. To publish a held photo after all, add it to Needs publishing. |
+| Never published | Photos held back from new Sync uploads: those already in the collections, unpublished, at the first refresh, and any you add. Existing published copies are still updated. To publish a held photo after all, add it to Needs publishing. |
 
-A hold is on the photo itself, not a single collection. A held photo stays out of every gallery, including ones it joins later, and survives deleting, renaming, or undoing collections until you add it to Needs publishing, which lets it go to every gallery whose collection it is in. Never published shows every held photo in the open catalog. These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it.
+A hold is on the photo itself, not a single collection, and applies to **Sync galleries**. A held photo stays out of every gallery synced from collections, including ones it joins later, and survives deleting, renaming, or undoing collections until you add it to Needs publishing, which lets it go to every gallery whose collection it is in. **Add to gallery** sends the photo to the gallery you picked anyway, and leaves it held for other galleries. Never published shows every held photo in the open catalog. These lists react to photos you add. Taking one out of Never published changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it.
 
 Select the photos in the first two lists and export with **Sync galleries**. A refresh runs by itself after each export that sent something.
 
@@ -31,7 +31,10 @@ Extensions can't reach collections yet, so Refresh goes through RAWmakase's exte
 
 Good to know:
 
-- A collection stays linked to its gallery when either is renamed.
+- A renamed gallery collection stays linked if it still has at least half of that gallery's published photos in the catalog; otherwise Refresh leaves it out and asks in Preferences (**Still <gallery>** or **Something else**).
+- If one of the three lists is renamed or moved out of the SmugMug set, Refresh and Sync stop until you put it back or choose in Preferences (**It's still the list** or **It's my own collection**).
+- Moving or renaming the catalog file keeps its links, lists, and pending decisions as long as at least one list or link matches by name and the catalog's counts haven't gone back; otherwise it starts over as another catalog while keeping holds and marks.
+- Restoring an older catalog keeps its links and checks each list and collection the same way, while holding all unpublished photos in galleries' collections and everything in Never published until you release them.
 - If SmugMug already has a gallery with a collection's name, nothing is sent until you choose **Link to this gallery** in Preferences. That includes a collection you deleted and made again. Only the first refresh links by name: always after updating from a build that already kept these collections, otherwise only if the collection has a photo from the gallery.
 - An edited photo is replaced only in galleries whose collection it's in.
 - Sync reads the collections again right before each photo goes out. A photo you took out or set aside after starting the export stays out.

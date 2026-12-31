@@ -541,6 +541,10 @@ impl Shared {
             let view = view.map_err(Stop::unread)?.ok_or_else(|| {
                 Stop::failed("the catalog changed, nothing was sent; refresh, then export again")
             })?;
+            let doubts = plan::list_doubts(&view);
+            if !doubts.is_empty() {
+                return Err(Stop::failed(plan::list_doubt_message(&doubts)));
+            }
             let observed = plan::observe(&view);
             if !plan::has_changes(&view.remembered, &observed) {
                 let work = plan::work(&view);
@@ -554,6 +558,7 @@ impl Shared {
                 Err(collections::ObserveError::Stale(_))
                     if attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
+                    collections::stale_backoff(attempt);
                     continue;
                 }
                 Err(e) => return Err(Stop::failed(e.into_message())),
@@ -684,6 +689,7 @@ impl Shared {
                                 if collections::is_retryable(&e)
                                     && attempt + 1 < collections::MAX_STALE_RETRIES =>
                             {
+                                collections::stale_backoff(attempt);
                                 continue;
                             }
                             Err(_) => return self.ledger.settle_creation(creation, true),
@@ -775,6 +781,7 @@ impl Shared {
                     if collections::is_retryable(&e)
                         && attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
+                    collections::stale_backoff(attempt);
                     continue;
                 }
                 claim => {
@@ -983,6 +990,7 @@ impl Shared {
                     if collections::is_retryable(&e)
                         && attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
+                    collections::stale_backoff(attempt);
                     continue;
                 }
                 claim => {
@@ -1409,6 +1417,10 @@ impl Destination {
             let view = view.ok_or_else(|| {
                 setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
             })?;
+            let doubts = plan::list_doubts(&view);
+            if !doubts.is_empty() {
+                return Err(setup(plan::list_doubt_message(&doubts)));
+            }
             let now = plan::observe(&view);
             if !plan::has_changes(&view.remembered, &now) {
                 observed = Some(view);
@@ -1422,6 +1434,7 @@ impl Destination {
                 Err(collections::ObserveError::Stale(_))
                     if attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
+                    collections::stale_backoff(attempt);
                     continue;
                 }
                 Err(e) => return Err(unavailable(e.into_message())),

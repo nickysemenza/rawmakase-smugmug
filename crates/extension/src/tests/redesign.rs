@@ -167,15 +167,17 @@ impl Ledger for PausingObserve {
         revision: i64,
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
+        link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
         lists: &BTreeMap<i64, contract::OwnList>,
-        list_known: &BTreeMap<i64, BTreeSet<i64>>,
+        list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
         self.inner.seed(
             catalog,
             revision,
             fingerprint,
             links,
+            link_names,
             held,
             lists,
             list_known,
@@ -215,7 +217,7 @@ impl Ledger for PausingObserve {
         catalog: &CatalogId,
         revision: i64,
         list: i64,
-        photos: &BTreeSet<i64>,
+        photos: &BTreeMap<i64, bool>,
     ) -> Result<i64, LedgerError> {
         self.inner.placing(catalog, revision, list, photos)
     }
@@ -249,6 +251,29 @@ impl Ledger for PausingObserve {
             creation,
             owner,
         )
+    }
+    fn resolve_list(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+    ) -> Result<i64, LedgerError> {
+        self.inner
+            .resolve_list(catalog, revision, fingerprint, collection, new_name)
+    }
+    fn resolve_link(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+        hold: &BTreeSet<i64>,
+    ) -> Result<i64, LedgerError> {
+        self.inner
+            .resolve_link(catalog, revision, fingerprint, collection, new_name, hold)
     }
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
         self.inner.unmark(photo_uuid)
@@ -430,6 +455,12 @@ fn a_list_that_was_deleted_and_brought_back_is_still_the_plugins() {
         "INSERT INTO collections SELECT * FROM gone;
          INSERT INTO collection_photos SELECT * FROM gone_photos;",
     );
+    let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
+    assert!(
+        err.message.contains("Needs publishing is now called Foo"),
+        "{err:?}"
+    );
+    answer_doubt(&h, "keep-list-", "It's still the list");
     let result = sync(&h, &[3]);
     assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
 }
@@ -452,6 +483,12 @@ fn duplicate_own_lists_both_count_and_are_reported() {
     // Photo 3 added to Former, photo 4 added to current Never published.
     put(&app, "Former", 3);
     put(&app, "Never published", 4);
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(
+        err.contains("Never published is now called Former"),
+        "{err}"
+    );
+    answer_doubt(&h, "keep-list-", "It's still the list");
     let done = refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(done.duplicate_lists.len(), 1, "{done:?}");
     assert!(
@@ -483,6 +520,12 @@ fn a_reused_former_list_id_in_a_restored_catalog_is_blocked_and_reported() {
          UPDATE collections SET name = 'Vacation' WHERE name = 'Never published';",
     );
     put(&app, "Vacation", 3);
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(
+        err.contains("Never published is now called Vacation"),
+        "{err}"
+    );
+    answer_doubt(&h, "retire-list-", "It's my own collection");
     let done = refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(done.blocked_lists.len(), 1, "{done:?}");
     assert!(
@@ -601,6 +644,12 @@ fn refresh_after_restoring_catalog_never_links_reused_former_list_id() {
                                         (52, 'Friends', 50, 'collection');
          INSERT INTO collection_photos VALUES (52, 4);",
     );
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(
+        err.contains("Needs republishing is now called Friends"),
+        "{err}"
+    );
+    answer_doubt(&h, "retire-list-", "It's my own collection");
     let done = refresh(&*app, &*h.ledger).unwrap();
     let after = h.ledger.view(&app.catalog).unwrap();
     assert!(

@@ -33,6 +33,18 @@ impl fmt::Display for StaleCatalog {
 }
 impl std::error::Error for StaleCatalog {}
 
+/// The catalog was busy while a ledger write checked it; wait outside the
+/// transaction and try again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogBusy;
+
+impl fmt::Display for CatalogBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The RAWmakase catalog is busy; try again.")
+    }
+}
+impl std::error::Error for CatalogBusy {}
+
 /// The record belongs to another SmugMug member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrongOwner {
@@ -358,10 +370,11 @@ pub struct CollectionEntry {
 /// A collection id that is or was one of the plugin's own lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnList {
-    /// The canonical name the plugin gave this list.
+    /// The canonical role (`Needs republishing`, `Needs publishing`, `Never published`).
     pub name: String,
-    /// Still active as one of the plugin's lists; false once retired by a
-    /// reseed, e.g. when an older catalog is restored and may reuse the id.
+    /// The name it had at the last look (or accepted by the person).
+    pub seen: String,
+    /// Still active as one of the plugin's lists; false once retired.
     pub active: bool,
 }
 
@@ -375,15 +388,19 @@ pub struct Gate {
 }
 
 /// What the record remembers about one catalog's collections. All of it is by
-/// the catalog's ids, and empty for a catalog it doesn't know, except `held`
-/// (keyed by photo UUID) and `lists` (every list id ever owned in this
-/// catalog).
+/// the catalog's ids, and empty for another catalog, except `held` and `marked`
+/// (keyed by photo UUID).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remembered {
     /// A refresh has finished at least once. Until then `seed` starts over.
     pub known: bool,
     /// The last refresh finished, so a sync may send.
     pub ready: bool,
+    /// Counts went back on the same catalog, so refresh must hold unpublished
+    /// photos and reset counts before sync may send.
+    pub restored: bool,
+    /// The catalog file moved and matched by name; next observe updates its path.
+    pub moved: bool,
     /// The record was version 4 when it was opened (kept Needs republishing
     /// without remembering which collection it is), and no refresh has finished
     /// since.
@@ -391,16 +408,18 @@ pub struct Remembered {
     /// Monotonic revision bumped by every change to remembered state.
     pub revision: i64,
     /// Every collection id that ever was one of the plugin's lists in this
-    /// catalog, with its name and whether it is still active.
+    /// catalog, with its role, last-seen name, and whether it is still active.
     pub lists: BTreeMap<i64, OwnList>,
     /// The gallery each collection stands for. One to one.
     pub links: BTreeMap<i64, String>,
-    /// Photos held back from new uploads to any gallery.
+    /// The name each linked collection had at the last look.
+    pub link_names: BTreeMap<i64, String>,
+    /// Photos held back from new Sync uploads.
     pub held: BTreeSet<i64>,
-    /// What the plugin knows to be in each of its own lists (what it put there,
-    /// plus what it has already taken in as the person's). An addition is news
-    /// exactly when it isn't here.
-    pub list_known: BTreeMap<i64, BTreeSet<i64>>,
+    /// What the plugin knows to be in each of its own lists (`photo -> confirmed`),
+    /// where `confirmed` is set once the app confirmed the addition or a look saw
+    /// it there. News ignores unconfirmed entries; "taken out" counts confirmed only.
+    pub list_known: BTreeMap<i64, BTreeMap<i64, bool>>,
     /// Photos the person wants published again, edited or not.
     pub marked: BTreeSet<i64>,
 }
@@ -413,7 +432,9 @@ pub struct Observed {
     pub gone: BTreeSet<i64>,
     /// New links. Either side already linked otherwise is an error.
     pub links: BTreeMap<i64, String>,
-    /// Photos newly held back from new uploads.
+    /// Updated last-seen names for existing or new links.
+    pub link_names: BTreeMap<i64, String>,
+    /// Photos newly held back from new Sync uploads.
     pub hold: BTreeSet<i64>,
     /// Photos released from a hold.
     pub release: BTreeSet<i64>,
@@ -422,7 +443,11 @@ pub struct Observed {
     /// Photos whose manual mark was taken back.
     pub unmarked: BTreeSet<i64>,
     /// Takes the place of what was known to be in the plugin's own lists.
-    pub list_known: BTreeMap<i64, BTreeSet<i64>>,
+    pub list_known: BTreeMap<i64, BTreeMap<i64, bool>>,
+    /// Absent own lists to retire without forgetting their ids.
+    pub retire_lists: BTreeSet<i64>,
+    /// Resets remembered counts to the restored catalog's counts and clears `ready`.
+    pub restored: bool,
 }
 
 /// What a finished refresh left in the plugin's own lists.
@@ -548,13 +573,9 @@ pub trait Ledger: Send + Sync {
     /// remembered is left out if the file is another one or its counts went
     /// back, except its `revision` and `legacy`.
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
-    /// Starts remembering a catalog, in place of whatever was remembered:
-    /// `links`, additional photos to hold (never removing existing holds), the
-    /// active own lists to keep (retiring any others for this catalog without
-    /// forgetting their ids), and what is already known to be in those kept
-    /// lists. Refused with `StaleRevision` if the remembered revision moved, or
-    /// `StaleCatalog` if `fingerprint` is given and the catalog changed before
-    /// commit. Returns the new revision.
+    /// Starts remembering a catalog, in place of whatever was remembered.
+    /// Another catalog drops every remembered id; the same catalog keeps
+    /// `lists` (retiring any others). Holds and marks always survive.
     #[allow(clippy::too_many_arguments)]
     fn seed(
         &self,
@@ -562,13 +583,14 @@ pub trait Ledger: Send + Sync {
         revision: i64,
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
+        link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
         lists: &BTreeMap<i64, OwnList>,
-        list_known: &BTreeMap<i64, BTreeSet<i64>>,
+        list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError>;
-    /// The rest are errors unless `catalog` is the one that was seeded, its
-    /// counts haven't gone back, and its remembered revision matches
-    /// `revision`. They record its new counts and return the new revision.
+    /// Records what was observed. Accepts a moved catalog if it matches by name
+    /// and counts didn't go back, or a restored catalog when `observed.restored`
+    /// is set. Returns the new revision.
     fn observe(
         &self,
         catalog: &CatalogId,
@@ -586,13 +608,13 @@ pub trait Ledger: Send + Sync {
         finished: Option<&Placed>,
     ) -> Result<i64, LedgerError>;
     /// Replaces what is known to be in the plugin's own list `list` with
-    /// `photos`. Returns the new revision.
+    /// `photos` (`photo -> confirmed`). Returns the new revision.
     fn placing(
         &self,
         catalog: &CatalogId,
         revision: i64,
         list: i64,
-        photos: &BTreeSet<i64>,
+        photos: &BTreeMap<i64, bool>,
     ) -> Result<i64, LedgerError>;
     /// Remembers the plugin's own list `name` at `collection`, keeping any
     /// earlier collection ids that ever were lists. Returns the new revision.
@@ -619,6 +641,29 @@ pub trait Ledger: Send + Sync {
         path: &[String],
         creation: Option<i64>,
         owner: Option<&str>,
+    ) -> Result<i64, LedgerError>;
+    /// Answers a list-in-doubt question: `Some(name)` keeps it active under its
+    /// new remembered name; `None` retires its id so nothing is ever published
+    /// from it. Returns the new revision.
+    fn resolve_list(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+    ) -> Result<i64, LedgerError>;
+    /// Answers a link-in-doubt question: `Some(name)` keeps the link under its
+    /// new remembered name; `None` drops the link and holds `hold`. Returns the
+    /// new revision.
+    fn resolve_link(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+        hold: &BTreeSet<i64>,
     ) -> Result<i64, LedgerError>;
     /// The photo went out again to all its galleries.
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError>;

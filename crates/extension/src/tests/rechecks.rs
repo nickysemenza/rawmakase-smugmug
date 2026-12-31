@@ -243,7 +243,14 @@ fn a_renamed_list_isnt_published_after_a_new_start() {
     app.sql("UPDATE collections SET name='Queue' WHERE name='Needs publishing'; UPDATE collections SET name='Moved' WHERE name='Trip'; UPDATE collections SET name='Other' WHERE name='Best'");
     take(&app, "Moved", 1);
     take(&app, "Other", 2);
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(
+        err.contains("Needs publishing is now called Queue"),
+        "{err}"
+    );
+    answer_doubt(&h, "retire-list-", "It's my own collection");
     let now = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(now.link_doubts.len(), 2, "{now:?}");
     let tree = app.tree();
     let result = sync(&h, &[3]);
     assert!(

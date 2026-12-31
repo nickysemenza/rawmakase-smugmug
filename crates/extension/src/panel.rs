@@ -42,6 +42,11 @@ const CTRL_MORE_LINKS: &str = "more-links";
 /// Settle the creation whose id follows.
 const CREATED: &str = "created-";
 const NOT_CREATED: &str = "not-created-";
+/// Resolve a list or link in doubt whose collection id follows.
+const KEEP_LIST: &str = "keep-list-";
+const RETIRE_LIST: &str = "retire-list-";
+const KEEP_LINK: &str = "keep-link-";
+const DROP_LINK: &str = "drop-link-";
 
 /// The longest message to the app, in bytes.
 const MAX_TOLD: usize = 512;
@@ -59,6 +64,7 @@ const MAX_SHOWN_IMAGES: usize = 20;
 /// The app refuses a panel of more than 1000 controls, hidden ones included.
 const MAX_SHOWN_CREATIONS: usize = 50;
 const MAX_SHOWN_LINKS: usize = 50;
+const MAX_SHOWN_DOUBTS: usize = 50;
 
 pub(crate) struct AccountPanel(pub(crate) Arc<Inner>);
 
@@ -105,6 +111,17 @@ enum Choice {
     SendAgain,
 }
 
+struct CatalogDoubts {
+    catalog: PathBuf,
+    lists: Vec<plan::ListDoubt>,
+    links: Vec<plan::LinkDoubt>,
+}
+
+enum DoubtAction {
+    List { seen: plan::ListDoubt, keep: bool },
+    Link { seen: plan::LinkDoubt, keep: bool },
+}
+
 #[derive(Default)]
 pub(crate) struct PanelState {
     /// The page the person chose; until then it depends on whether they are
@@ -130,6 +147,8 @@ pub(crate) struct PanelState {
     links_from: usize,
     /// What the last refresh did, or why it stopped.
     refreshed: Option<Result<Refreshed, String>>,
+    /// Lists and links in doubt for the open catalog.
+    doubts: Option<CatalogDoubts>,
 
     lightroom_path: Option<PathBuf>,
     /// The open catalog, unless the person chose another.
@@ -595,6 +614,7 @@ impl Inner {
                 if let Ok(ledger) = (inner.ledger)(&dir) {
                     state.record = Record::read(&*ledger);
                 }
+                state.doubts = inner.read_doubts(&dir);
                 let (level, text) = match &outcome {
                     Ok(done) => (Level::Info, format_refreshed(done)),
                     Err(why) => (Level::Error, why.clone()),
@@ -726,6 +746,159 @@ impl Inner {
                     if collections::is_retryable(&e)
                         && attempt + 1 < collections::MAX_STALE_RETRIES =>
                 {
+                    collections::stale_backoff(attempt);
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(CHANGED.into())
+    }
+
+    fn read_doubts(&self, data_dir: &Path) -> Option<CatalogDoubts> {
+        let catalog = (self.app)(data_dir).catalog().ok()?;
+        let ledger = (self.ledger)(data_dir).ok()?;
+        let view = ledger.view(&catalog).ok()?;
+        Some(CatalogDoubts {
+            catalog,
+            lists: plan::list_doubts(&view),
+            links: plan::link_doubts(&view),
+        })
+    }
+
+    fn start_resolve_doubt(
+        self: &Arc<Self>,
+        cx: &Context,
+        collection: i64,
+        is_list: bool,
+        keep: bool,
+    ) {
+        let mut state = self.lock();
+        if state.deciding || state.refreshing {
+            return;
+        }
+        let Some((catalog, action)) = state.doubts.as_ref().and_then(|d| {
+            let action = if is_list {
+                let seen = d.lists.iter().find(|l| l.collection == collection)?.clone();
+                if keep && !seen.in_root {
+                    return None;
+                }
+                DoubtAction::List { seen, keep }
+            } else {
+                let seen = d.links.iter().find(|l| l.collection == collection)?.clone();
+                if keep && seen.current_kind != "collection" {
+                    return None;
+                }
+                DoubtAction::Link { seen, keep }
+            };
+            Some((d.catalog.clone(), action))
+        }) else {
+            return;
+        };
+        state.deciding = true;
+        state.send_status = None;
+        drop(state);
+
+        let (data_dir, dir) = (cx.data_dir().to_path_buf(), cx.data_dir().to_path_buf());
+        let work = move |inner: &Self| inner.resolve_doubt(&data_dir, &catalog, &action);
+        let started = self.spawn(
+            cx.host(),
+            "smugmug-doubt",
+            work,
+            move |inner, state, outcome| {
+                state.deciding = false;
+                state.doubts = inner.read_doubts(&dir);
+                match outcome {
+                    Ok(()) if is_list => {
+                        if matches!(state.refreshed, Some(Err(_)))
+                            && state.doubts.as_ref().is_none_or(|d| d.lists.is_empty())
+                        {
+                            state.refreshed = None;
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(why) => state.send_status = Some(why),
+                }
+                true
+            },
+        );
+        if let Err(why) = started {
+            let mut state = self.lock();
+            state.deciding = false;
+            state.send_status = Some(why);
+        }
+    }
+
+    fn resolve_doubt(
+        &self,
+        data_dir: &Path,
+        catalog: &Path,
+        action: &DoubtAction,
+    ) -> Result<(), String> {
+        const CHANGED: &str = "That collection changed. Refresh and look again.";
+        let _process = self.process_lock.acquire(data_dir)?;
+        let ledger =
+            (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            if (self.app)(data_dir).catalog()? != catalog {
+                return Err(CHANGED.into());
+            }
+            let view = ledger.view(catalog).map_err(|e| e.to_string())?;
+            let res = match action {
+                DoubtAction::List { seen, keep } => {
+                    let ok = plan::list_doubts(&view)
+                        .into_iter()
+                        .find(|d| d.collection == seen.collection)
+                        .is_some_and(|now| now == *seen && (!keep || now.in_root));
+                    if !ok {
+                        return Err(CHANGED.into());
+                    }
+                    ledger.resolve_list(
+                        &view.id,
+                        view.remembered.revision,
+                        Some(&view.fingerprint),
+                        seen.collection,
+                        keep.then_some(seen.current_name.as_str()),
+                    )
+                }
+                DoubtAction::Link { seen, keep } => {
+                    let ok = plan::link_doubts(&view)
+                        .into_iter()
+                        .find(|d| d.collection == seen.collection)
+                        .is_some_and(|now| {
+                            now == *seen && (!keep || now.current_kind == "collection")
+                        });
+                    if !ok {
+                        return Err(CHANGED.into());
+                    }
+                    let hold = if *keep {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        view.members
+                            .get(&seen.collection)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|p| view.uuids.contains_key(p))
+                            .collect()
+                    };
+                    ledger.resolve_link(
+                        &view.id,
+                        view.remembered.revision,
+                        Some(&view.fingerprint),
+                        seen.collection,
+                        keep.then_some(seen.current_name.as_str()),
+                        &hold,
+                    )
+                }
+            };
+            match res {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if collections::is_retryable(&e)
+                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    collections::stale_backoff(attempt);
                     continue;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -886,6 +1059,7 @@ impl Panel for AccountPanel {
         if state.refreshed.is_none() && !state.refreshing {
             state.refreshed = Refreshed::last(cx.data_dir()).map(Ok);
         }
+        state.doubts = self.0.read_doubts(cx.data_dir());
         if !state.rawmakase_chosen && state.job.is_none() {
             let open = (self.0.app)(cx.data_dir()).catalog().ok();
             if state.rawmakase_path != open {
@@ -960,6 +1134,14 @@ impl Panel for AccountPanel {
                 let id = |verb: &str| control.strip_prefix(verb)?.parse().ok();
                 if let Some(collection) = id(LINK) {
                     self.0.start_link(cx, collection);
+                } else if let Some(collection) = id(KEEP_LIST) {
+                    self.0.start_resolve_doubt(cx, collection, true, true);
+                } else if let Some(collection) = id(RETIRE_LIST) {
+                    self.0.start_resolve_doubt(cx, collection, true, false);
+                } else if let Some(collection) = id(KEEP_LINK) {
+                    self.0.start_resolve_doubt(cx, collection, false, true);
+                } else if let Some(collection) = id(DROP_LINK) {
+                    self.0.start_resolve_doubt(cx, collection, false, false);
                 } else if let Some(creation) = id(CREATED) {
                     self.0.start_settle(cx, creation, true);
                 } else if let Some(creation) = id(NOT_CREATED) {
@@ -1030,6 +1212,7 @@ fn format_refreshed(done: &Refreshed) -> String {
     says.extend(skipped(done));
     says.extend(done.duplicate_lists.iter().cloned());
     says.extend(done.blocked_lists.iter().cloned());
+    says.extend(done.link_doubts.iter().cloned());
     says.join(" · ")
 }
 
@@ -1071,8 +1254,12 @@ fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Co
     let edited = edited.map(|(photo, galleries)| format!("{photo}: {}", named(galleries)));
     row("To republish", photos(done.edited.len()), edited.collect());
     if done.aside > 0 {
-        let help = "Held back from new uploads to any gallery. To publish one, add it to Needs publishing.";
+        let help = "Held back from new Sync uploads. To publish one, add it to Needs publishing.";
         row(plan::NEVER, photos(done.aside), vec![help.into()]);
+    }
+    if !done.link_doubts.is_empty() {
+        let total = format!("{} left out", done.link_doubts.len(),);
+        row("In doubt", total, done.link_doubts.clone());
     }
     if !done.duplicate_lists.is_empty() {
         let total = format!(
@@ -1306,6 +1493,70 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         && let Some(status) = &state.send_status
     {
         sync.push(help_control(status));
+    }
+
+    if let Some(doubts) = &state.doubts
+        && (!doubts.lists.is_empty() || !doubts.links.is_empty())
+    {
+        let mut items = Vec::new();
+        let mut shown = 0usize;
+        let total = doubts.lists.len() + doubts.links.len();
+        for d in &doubts.lists {
+            if shown >= MAX_SHOWN_DOUBTS {
+                break;
+            }
+            items.push(label_control("List", &plan::list_doubt_text(d)));
+            if d.in_root {
+                items.push(button_control(
+                    &format!("{KEEP_LIST}{}", d.collection),
+                    "It's still the list",
+                    busy_sending,
+                ));
+            }
+            items.push(button_control(
+                &format!("{RETIRE_LIST}{}", d.collection),
+                "It's my own collection",
+                busy_sending,
+            ));
+            shown += 1;
+        }
+        for d in &doubts.links {
+            if shown >= MAX_SHOWN_DOUBTS {
+                break;
+            }
+            let text = if d.current_kind == "collection" {
+                format!(
+                    "{} used to be {}. Nothing is sent for it until you choose.",
+                    d.current_name, d.gallery
+                )
+            } else {
+                format!(
+                    "{} (was {}) is no longer a collection.",
+                    d.current_name, d.gallery
+                )
+            };
+            items.push(label_control("Gallery", &text));
+            if d.current_kind == "collection" {
+                items.push(button_control(
+                    &format!("{KEEP_LINK}{}", d.collection),
+                    &format!("Still {}", d.gallery),
+                    busy_sending,
+                ));
+            }
+            items.push(button_control(
+                &format!("{DROP_LINK}{}", d.collection),
+                "Something else",
+                busy_sending,
+            ));
+            shown += 1;
+        }
+        if total > MAX_SHOWN_DOUBTS {
+            items.push(help_control(&format!(
+                "…and {} more",
+                total - MAX_SHOWN_DOUBTS
+            )));
+        }
+        sync.push(section_control("Collections to confirm", items));
     }
 
     match &state.refreshed {

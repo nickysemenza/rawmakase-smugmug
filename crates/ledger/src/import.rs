@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use contract::{LedgerError, MatchReport, PublishedCopy};
+use contract::{CatalogBusy, LedgerError, MatchReport, PublishedCopy};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -772,6 +772,23 @@ pub(crate) fn open_catalog_readonly(
     path: &Path,
     app_name: &str,
 ) -> Result<Connection, LedgerError> {
+    open_catalog_readonly_inner(path, app_name, false)
+}
+
+/// Opens a catalog read-only without waiting on SQLite locks; returns
+/// `CatalogBusy` immediately if a writer holds the catalog or its journal.
+pub(crate) fn open_catalog_readonly_nowait(
+    path: &Path,
+    app_name: &str,
+) -> Result<Connection, LedgerError> {
+    open_catalog_readonly_inner(path, app_name, true)
+}
+
+fn open_catalog_readonly_inner(
+    path: &Path,
+    app_name: &str,
+    nowait: bool,
+) -> Result<Connection, LedgerError> {
     let meta = fs::metadata(path).map_err(|e| {
         err(format!(
             "cannot open {app_name} catalog {}: {e}",
@@ -808,6 +825,9 @@ pub(crate) fn open_catalog_readonly(
 
     let journal_path = sidecar_path(path, "-journal");
     if file_is_nonempty(&journal_path) {
+        if nowait {
+            return Err(Box::new(CatalogBusy));
+        }
         return Err(err(format!(
             "cannot safely read {app_name} catalog read-only while an active journal file exists; \
              close {app_name} and try again"
@@ -820,6 +840,9 @@ pub(crate) fn open_catalog_readonly(
     let shm_exists = shm_path.exists();
 
     if wal_nonempty && !shm_exists {
+        if nowait {
+            return Err(Box::new(CatalogBusy));
+        }
         return Err(err(format!(
             "cannot safely read {app_name} catalog read-only because an uncheckpointed WAL file \
              exists without a WAL index; close {app_name} and try again"
@@ -832,16 +855,20 @@ pub(crate) fn open_catalog_readonly(
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    let conn =
-        Connection::open_with_flags(&uri, flags).map_err(|e| map_catalog_err(e, app_name))?;
-    conn.busy_timeout(CATALOG_BUSY_TIMEOUT)
-        .map_err(|e| map_catalog_err(e, app_name))?;
+    let map_err = |e| map_catalog_err_mode(e, app_name, nowait);
+    let conn = Connection::open_with_flags(&uri, flags).map_err(map_err)?;
+    conn.busy_timeout(if nowait {
+        Duration::ZERO
+    } else {
+        CATALOG_BUSY_TIMEOUT
+    })
+    .map_err(map_err)?;
     conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(|e| map_catalog_err(e, app_name))?;
+        .map_err(map_err)?;
 
     let _: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-        .map_err(|e| map_catalog_err(e, app_name))?;
+        .map_err(map_err)?;
 
     Ok(conn)
 }
@@ -885,39 +912,59 @@ fn file_is_nonempty(path: &Path) -> bool {
 }
 
 pub(crate) fn map_catalog_err(e: rusqlite::Error, app_name: &str) -> LedgerError {
-    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &e
-        && matches!(
+    map_catalog_err_mode(e, app_name, false)
+}
+
+pub(crate) fn map_catalog_err_mode(
+    e: rusqlite::Error,
+    app_name: &str,
+    nowait: bool,
+) -> LedgerError {
+    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &e {
+        if nowait
+            && matches!(
+                ffi_err.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            )
+        {
+            return Box::new(CatalogBusy);
+        }
+        if matches!(
             ffi_err.code,
             ErrorCode::DatabaseBusy
                 | ErrorCode::DatabaseLocked
                 | ErrorCode::ReadOnly
                 | ErrorCode::CannotOpen
                 | ErrorCode::FileLockingProtocolFailed
-        )
-    {
-        return err(format!(
-            "cannot safely read {app_name} catalog read-only ({e}); close {app_name} and try again"
-        ));
+        ) {
+            return err(format!(
+                "cannot safely read {app_name} catalog read-only ({e}); close {app_name} and try again"
+            ));
+        }
     }
     err(format!("error reading {app_name} catalog: {e}"))
 }
 
-fn table_names(conn: &Connection, app_name: &str) -> Result<HashSet<String>, LedgerError> {
+fn table_names(
+    conn: &Connection,
+    app_name: &str,
+    nowait: bool,
+) -> Result<HashSet<String>, LedgerError> {
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
-        .map_err(|e| map_catalog_err(e, app_name))?;
+        .map_err(|e| map_catalog_err_mode(e, app_name, nowait))?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| map_catalog_err(e, app_name))?;
+        .map_err(|e| map_catalog_err_mode(e, app_name, nowait))?;
     let mut names = HashSet::new();
     for row in rows {
-        names.insert(row.map_err(|e| map_catalog_err(e, app_name))?);
+        names.insert(row.map_err(|e| map_catalog_err_mode(e, app_name, nowait))?);
     }
     Ok(names)
 }
 
 fn validate_lightroom_catalog(conn: &Connection) -> Result<(), LedgerError> {
-    let tables = table_names(conn, "Lightroom")?;
+    let tables = table_names(conn, "Lightroom", false)?;
     let required = [
         "AgRemotePhoto",
         "AgLibraryPublishedCollection",
@@ -947,7 +994,14 @@ fn validate_lightroom_catalog(conn: &Connection) -> Result<(), LedgerError> {
 }
 
 pub(crate) fn validate_rawmakase_catalog(conn: &Connection) -> Result<(), LedgerError> {
-    let tables = table_names(conn, "RAWmakase")?;
+    validate_rawmakase_catalog_mode(conn, false)
+}
+
+pub(crate) fn validate_rawmakase_catalog_mode(
+    conn: &Connection,
+    nowait: bool,
+) -> Result<(), LedgerError> {
+    let tables = table_names(conn, "RAWmakase", nowait)?;
     let has_photos = tables.contains("photos");
     let has_uuids = tables.contains("photo_uuids");
     if has_photos && has_uuids {

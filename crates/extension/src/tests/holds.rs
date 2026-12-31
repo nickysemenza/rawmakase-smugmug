@@ -50,14 +50,25 @@ fn a_renamed_list_brought_back_after_a_refresh_is_no_gallery() {
     );
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
-    // Undo add, Undo create, Undo delete. The app keeps a high water counter.
+    // Undo add, Undo create, Undo delete, and include unheld photo 4 to prove
+    // the former list can never become a gallery.
     app.sql("INSERT INTO meta SELECT 'collection_id_high',cast(max(id) as text) FROM collections;
          DELETE FROM collection_photos WHERE collection IN (SELECT id FROM collections WHERE name='Never published');
          DELETE FROM collections WHERE name='Never published';
          INSERT INTO collections SELECT * FROM gone;
-         INSERT INTO collection_photos SELECT id,3 FROM gone;");
+         INSERT INTO collection_photos SELECT id,3 FROM gone;
+         INSERT INTO collection_photos SELECT id,4 FROM gone;");
     let tree = app.tree();
-    let result = sync(&h, &[3]);
+    let err = h.begin(2, json!({"action": "Sync galleries"})).unwrap_err();
+    assert!(
+        err.message
+            .contains("Never published is now called Do not send"),
+        "{err:?} {tree:?}"
+    );
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+    answer_doubt(&h, "retire-list-", "It's my own collection");
+    refresh(&*app, &*h.ledger).unwrap();
+    let result = sync(&h, &[3, 4]);
     assert!(sends(&h).is_empty(), "{:?} {tree:?} {result:?}", sends(&h));
 }
 
@@ -92,8 +103,13 @@ fn a_renamed_collection_without_its_photos_stays_linked() {
     take(&app, "Summer", 1);
     take(&app, "Summer", 2);
     let done = refresh(&*app, &*h.ledger).unwrap();
-    let tree = app.tree();
+    assert_eq!(done.link_doubts.len(), 1, "{done:?}");
+    assert!(app.tree()["SmugMug/Summer"].is_empty());
     put(&app, "Summer", 3);
+    let skipped = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {skipped:?}", sends(&h));
+    answer_doubt(&h, "keep-link-", "Still Trip");
+    let tree = app.tree();
     let result = sync(&h, &[3]);
     assert!(
         sends(&h).len() == 1 && sends(&h)[0].contains(TRIP),
@@ -230,6 +246,9 @@ fn starting_over_makes_no_gallery_of_a_renamed_list() {
     refresh(&*app, &*h.ledger).unwrap();
     app.sql("UPDATE collections SET name='Queue' WHERE name='Never published'");
     app.sql("UPDATE meta SET value='500'");
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(err.contains("Never published is now called Queue"), "{err}");
+    answer_doubt(&h, "retire-list-", "It's my own collection");
     refresh(&*app, &*h.ledger).unwrap();
     let tree = app.tree();
     put(&app, "Needs publishing", 3);
@@ -406,6 +425,12 @@ fn a_catalog_that_was_renamed_keeps_its_lists_and_decisions() {
     app.sql(&format!("VACUUM INTO '{}'", renamed.display()));
     let app = Arc::new(FakeApp::open(renamed));
     serve(&app, h.data_dir.path());
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(
+        err.contains("Needs publishing is now called Later"),
+        "{err}"
+    );
+    answer_doubt(&h, "retire-list-", "It's my own collection");
     let done = refresh(&*app, &*h.ledger).unwrap();
     let tree = app.tree();
     assert_eq!((&tree[NEVER], &tree[EDITED]), (&vec![3], &vec![1]));

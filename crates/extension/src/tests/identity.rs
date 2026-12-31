@@ -299,3 +299,70 @@ fn restored_catalog_reusing_a_list_id_does_not_release_held_photo() {
         sends(&h)
     );
 }
+
+#[test]
+fn list_moved_out_of_smugmug_offers_only_retire_and_stale_choice_is_refused() {
+    let (h, app) = synced();
+    app.sql("UPDATE collections SET parent=NULL WHERE name='Never published'");
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(err.contains("moved out of the SmugMug set"), "{err}");
+
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let mut buttons = Vec::new();
+    collect_buttons(&panel, &mut buttons);
+    assert!(
+        !buttons.iter().any(|(id, _)| id.starts_with("keep-list-")),
+        "moved-out list must not offer keep-list: {buttons:?}"
+    );
+    let retire_id = buttons
+        .iter()
+        .find(|(id, _)| id.starts_with("retire-list-"))
+        .unwrap()
+        .0
+        .clone();
+
+    // Change the collection after the panel showed it: click must not take effect.
+    app.sql("UPDATE collections SET name='Renamed' WHERE name='Never published'");
+    let before = count_panel_updates(&h.host.recorded());
+    h.host.click(PANEL_ID, &retire_id).unwrap();
+    h.host.wait_for(|r| count_panel_updates(r) > before);
+    assert!(
+        refresh(&*app, &*h.ledger).is_err(),
+        "stale click must not have retired the changed list"
+    );
+
+    // Reopen panel to see the current name, then retire cleanly.
+    answer_doubt(&h, "retire-list-", "It's my own collection");
+    refresh(&*app, &*h.ledger).unwrap();
+}
+
+#[test]
+fn moving_to_unrelated_catalog_drops_remembered_ids_and_keeps_holds_and_marks() {
+    let (h, app) = synced();
+    put(&app, "Never published", 3);
+    put(&app, "Needs republishing", 1);
+    refresh(&*app, &*h.ledger).unwrap();
+
+    // Open a different catalog where nothing matches by name.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Arc::new(FakeApp::new(other_dir.path()));
+    other.sql(
+        "INSERT INTO collections VALUES (1, 'SmugMug', NULL, 'set'), (2, 'BrandNew', 1, 'collection');
+         INSERT INTO collection_photos VALUES (2, 4);",
+    );
+    serve(&other, h.data_dir.path());
+
+    let before = h.ledger.view(&other.catalog).unwrap();
+    assert!(!before.remembered.known);
+    assert!(before.remembered.lists.is_empty());
+    assert!(before.remembered.links.is_empty());
+    assert!(before.remembered.held.contains(&3));
+    assert!(before.remembered.marked.contains(&1));
+
+    refresh(&*other, &*h.ledger).unwrap();
+    let after = h.ledger.view(&other.catalog).unwrap();
+    assert!(after.remembered.held.contains(&3));
+    assert!(after.remembered.held.contains(&4));
+    assert!(after.remembered.marked.contains(&1));
+}

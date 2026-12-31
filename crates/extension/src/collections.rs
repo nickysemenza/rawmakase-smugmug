@@ -7,8 +7,8 @@ use crate::galleries::{self, Found, say, show};
 use crate::plan::{self, Work};
 use crate::redact::Redactor;
 use contract::{
-    CatalogId, CatalogView, Ledger, LedgerError, Placed, Remembered, SmugMug, StaleCatalog,
-    StaleRevision, safe_url,
+    CatalogBusy, CatalogId, CatalogView, Ledger, LedgerError, Placed, Remembered, SmugMug,
+    StaleCatalog, StaleRevision, safe_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -128,6 +128,8 @@ pub(crate) struct Refreshed {
     pub(crate) blocked_lists: Vec<String>,
     /// Plugin lists that currently exist more than once in the catalog.
     pub(crate) duplicate_lists: Vec<String>,
+    /// Linked collections left out because their identity is in doubt.
+    pub(crate) link_doubts: Vec<String>,
     /// When it finished, in seconds since 1970.
     pub(crate) at: i64,
     /// The collections behind `create`, to look for on SmugMug.
@@ -208,10 +210,10 @@ pub(crate) fn settled(
     loop {
         let view = ledger.view(path)?;
         if view.remembered.ready {
-            return Ok(Some(view).filter(|view| !plan::is_other(view)));
+            return Ok(Some(view));
         }
         let over = since.elapsed() >= patience || stop.load(Ordering::Relaxed);
-        if !view.remembered.known || over {
+        if !view.remembered.known || view.remembered.restored || over {
             return Ok(None);
         }
         std::thread::sleep(BETWEEN_LOOKS / 5);
@@ -219,7 +221,11 @@ pub(crate) fn settled(
 }
 
 pub(crate) fn is_retryable(err: &LedgerError) -> bool {
-    err.is::<StaleRevision>() || err.is::<StaleCatalog>()
+    err.is::<StaleRevision>() || err.is::<StaleCatalog>() || err.is::<CatalogBusy>()
+}
+
+pub(crate) fn stale_backoff(attempt: usize) {
+    std::thread::sleep(STALE_BACKOFF * (attempt as u32 + 1));
 }
 
 pub(crate) enum ObserveError {
@@ -268,7 +274,7 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
         match refresh_once(app, ledger) {
             Ok(done) => return Ok(done),
             Err(ObserveError::Stale(_)) if attempt + 1 < MAX_STALE_RETRIES => {
-                std::thread::sleep(STALE_BACKOFF * (attempt as u32 + 1));
+                stale_backoff(attempt);
             }
             Err(e) => return Err(e.into_message()),
         }
@@ -293,19 +299,24 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
     };
     let mut view = read()?;
     Tree::read(app, &path, &view).map_err(ObserveError::Other)?;
+    // Stop before changing anything if any active own list is in doubt.
+    let list_doubts = plan::list_doubts(&view);
+    if !list_doubts.is_empty() {
+        return Err(ObserveError::Other(plan::list_doubt_message(&list_doubts)));
+    }
     // All of this comes first, so that what this run adds is never taken for
     // something the person did.
-    if !view.remembered.known || plan::is_other(&view) {
-        plan::forget(&mut view);
-        let (links, new_held, list_known) = plan::seed(&view);
+    if !view.remembered.known {
+        let (links, link_names, new_held, lists, list_known) = plan::seed(&view);
         let rev = ledger
             .seed(
                 &view.id,
                 view.remembered.revision,
                 Some(&view.fingerprint),
                 &links,
+                &link_names,
                 &new_held,
-                &view.remembered.lists,
+                &lists,
                 &list_known,
             )
             .map_err(ledger_err)?;
@@ -314,10 +325,13 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
         view.remembered = Remembered {
             known: false,
             ready: false,
+            restored: false,
+            moved: false,
             legacy: view.remembered.legacy,
             revision: rev,
-            lists: view.remembered.lists,
+            lists,
             links,
+            link_names,
             held,
             list_known,
             marked: view.remembered.marked,
@@ -348,12 +362,19 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
         let listed = view.members.get(&list).unwrap_or(&none);
         let stale: Vec<i64> = listed.difference(wanted).copied().collect();
         let missing: Vec<i64> = wanted.difference(listed).copied().collect();
+        let confirmed_map = |photos: &BTreeSet<i64>, is_confirmed: &dyn Fn(i64) -> bool| {
+            photos
+                .iter()
+                .map(|&p| (p, is_confirmed(p)))
+                .collect::<BTreeMap<i64, bool>>()
+        };
         if name == plan::NEVER {
             // Drop removals from list_known BEFORE asking the app so an
             // interrupted removal leaves the photo held if found there again.
             if !stale.is_empty() || !missing.is_empty() {
+                let during = confirmed_map(wanted, &|p| listed.contains(&p));
                 rev = ledger
-                    .placing(&tree.id(&view), rev, list, wanted)
+                    .placing(&tree.id(&view), rev, list, &during)
                     .map_err(ledger_err)?;
             }
             tree.change("remove_from_collection", list, &stale)
@@ -361,32 +382,48 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
             tree.change("add_to_collection", list, &missing)
                 .map_err(ObserveError::Other)?;
         } else {
-            // Keep removals known until the app confirms, then drop them at once.
+            // Keep removals known until the app confirms; mark additions
+            // unconfirmed until the app confirms them.
             if !stale.is_empty() || !missing.is_empty() {
-                let known_during: BTreeSet<i64> = listed | wanted;
+                let both: BTreeSet<i64> = listed | wanted;
+                let during = confirmed_map(&both, &|p| listed.contains(&p));
                 rev = ledger
-                    .placing(&tree.id(&view), rev, list, &known_during)
+                    .placing(&tree.id(&view), rev, list, &during)
                     .map_err(ledger_err)?;
             }
             tree.change("remove_from_collection", list, &stale)
                 .map_err(ObserveError::Other)?;
             if !stale.is_empty() {
+                let after_remove = confirmed_map(wanted, &|p| listed.contains(&p));
                 rev = ledger
-                    .placing(&tree.id(&view), rev, list, wanted)
+                    .placing(&tree.id(&view), rev, list, &after_remove)
                     .map_err(ledger_err)?;
             }
             tree.change("add_to_collection", list, &missing)
                 .map_err(ObserveError::Other)?;
+            if !missing.is_empty() {
+                let after_add = confirmed_map(wanted, &|_| true);
+                rev = ledger
+                    .placing(&tree.id(&view), rev, list, &after_add)
+                    .map_err(ledger_err)?;
+            }
         }
         placed.lists.insert(list, wanted.clone());
     }
 
+    let doubted_albums: BTreeSet<String> = plan::link_doubts(&view)
+        .into_iter()
+        .map(|d| d.album)
+        .collect();
     let mut linked: BTreeMap<String, i64> = BTreeMap::new();
     for (collection, album) in &view.remembered.links {
         linked.insert(album.clone(), *collection);
     }
     let ambiguous = plan::ambiguous(&view);
     for gallery in view.galleries.iter().filter(|g| !g.images.is_empty()) {
+        if doubted_albums.contains(&gallery.album) {
+            continue;
+        }
         let path = plan::trimmed(gallery.path.as_deref().unwrap_or_default());
         let collection = match linked.get(&gallery.album) {
             Some(collection) => *collection,
@@ -551,6 +588,12 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
             names.len(),
             name,
             names.join(", ")
+        ));
+    }
+    for d in plan::link_doubts(view) {
+        done.link_doubts.push(format!(
+            "{} (was {}) was left out — choose what it is in Preferences > Extensions > SmugMug.",
+            d.current_name, d.gallery
         ));
     }
     done

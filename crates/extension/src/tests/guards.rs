@@ -14,30 +14,7 @@ fn redactor() -> Redactor {
 
 #[test]
 fn a_catalog_from_before_the_refresh_made_its_collections_is_refused() {
-    let h = Harness::new();
-    let app = Arc::new(FakeApp::new(h.data_dir.path()));
-    serve(&app, h.data_dir.path());
-    let mut best = album_at("/api/v2/album/Best");
-    best.name = "Best".into();
-    h.smug.set_albums(vec![album_at(TRIP), best.clone()]);
-    upload(&h.ledger, "u1", TRIP, "K1");
-    let mark = h.ledger.store.mark().unwrap();
-    let s = went(
-        h.ledger
-            .store
-            .begin_upload("u2", &best, "2.jpg", "k2", mark, "nicky", None),
-    );
-    h.ledger
-        .store
-        .finish_upload(
-            s.id,
-            &RemoteImage {
-                uri: "/api/v2/image/K2".into(),
-                url: None,
-            },
-        )
-        .unwrap();
-    refresh(&*app, &*h.ledger).unwrap();
+    let (h, app) = synced();
     let before = h.ledger.view(&app.catalog).unwrap();
     let trip_id = before
         .collections
@@ -45,19 +22,20 @@ fn a_catalog_from_before_the_refresh_made_its_collections_is_refused() {
         .find(|(_, c)| c.name == "Trip")
         .unwrap()
         .0;
-    let best_id = before
-        .collections
-        .iter()
-        .find(|(_, c)| c.name == "Best")
-        .unwrap()
-        .0;
-    app.sql(&format!("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),({trip_id},'Private',1,'collection'),({best_id},'Other',1,'collection'); INSERT INTO collection_photos VALUES ({trip_id},3);"));
-    let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
-    assert!(err.message.contains("refresh first"), "{err:?}");
-    // The next refresh takes it for what it is: nothing in it is news.
+    app.sql(&format!("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),({trip_id},'Private',1,'collection'); INSERT INTO collection_photos VALUES ({trip_id},3);"));
+    // Private has Trip's id without its name or photos: left out, nothing published.
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!((done.publish.len(), done.link_doubts.len()), (0, 1));
+    assert_eq!(app.tree()["SmugMug/Private"], [3]);
+    // Once the person says "Something else", its photos become held and nothing goes out.
+    answer_doubt(&h, "drop-link-", "Something else");
     let done = refresh(&*app, &*h.ledger).unwrap();
     assert_eq!((done.aside, done.publish.len()), (1, 0));
     assert_eq!(app.tree()["SmugMug/Private"], [3]);
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
 }
 
 #[test]
@@ -127,11 +105,18 @@ fn nothing_goes_in_a_folder_that_was_never_confirmed() {
 
 #[test]
 fn a_renamed_list_is_still_the_plugins_own() {
-    let (_dir, app, ledger) = setup();
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    upload(&h.ledger, "u1", TRIP, "K1");
+    upload(&h.ledger, "u2", TRIP, "K2");
     app.sql("INSERT INTO collections VALUES (50,'SmugMug',NULL,'set'),(51,'Trip',50,'collection'); INSERT INTO collection_photos VALUES (51,3);");
-    refresh(&app, &*ledger).unwrap();
+    refresh(&*app, &*h.ledger).unwrap();
     app.sql("UPDATE collections SET name='Saved' WHERE name='Never published'");
-    let done = refresh(&app, &*ledger).unwrap();
+    let err = refresh(&*app, &*h.ledger).unwrap_err();
+    assert!(err.contains("Never published is now called Saved"), "{err}");
+    answer_doubt(&h, "keep-list-", "It's still the list");
+    let done = refresh(&*app, &*h.ledger).unwrap();
     assert!(done.publish.is_empty(), "{done:?}");
 }
 
@@ -341,7 +326,11 @@ fn a_refresh_that_failed_lets_nothing_be_sent() {
     assert!(refresh(&*app, &*h.ledger).is_err());
     put(&app, "Never published", 3);
     let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
-    assert!(err.message.contains("refresh first"), "{err:?}");
+    assert!(
+        err.message
+            .contains("Needs publishing is no longer a collection"),
+        "{err:?}"
+    );
 }
 
 #[test]

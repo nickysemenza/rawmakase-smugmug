@@ -646,15 +646,17 @@ impl Ledger for FakeLedger {
         revision: i64,
         fingerprint: Option<&str>,
         links: &BTreeMap<i64, String>,
+        link_names: &BTreeMap<i64, String>,
         held: &BTreeSet<i64>,
         lists: &BTreeMap<i64, contract::OwnList>,
-        list_known: &BTreeMap<i64, BTreeSet<i64>>,
+        list_known: &BTreeMap<i64, BTreeMap<i64, bool>>,
     ) -> Result<i64, LedgerError> {
         self.store.seed(
             catalog,
             revision,
             fingerprint,
             links,
+            link_names,
             held,
             lists,
             list_known,
@@ -695,7 +697,7 @@ impl Ledger for FakeLedger {
         catalog: &CatalogId,
         revision: i64,
         list: i64,
-        photos: &BTreeSet<i64>,
+        photos: &BTreeMap<i64, bool>,
     ) -> Result<i64, LedgerError> {
         self.store.placing(catalog, revision, list, photos)
     }
@@ -721,6 +723,31 @@ impl Ledger for FakeLedger {
             creation,
             owner,
         )
+    }
+
+    fn resolve_list(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+    ) -> Result<i64, LedgerError> {
+        self.store
+            .resolve_list(catalog, revision, fingerprint, collection, new_name)
+    }
+
+    fn resolve_link(
+        &self,
+        catalog: &CatalogId,
+        revision: i64,
+        fingerprint: Option<&str>,
+        collection: i64,
+        new_name: Option<&str>,
+        hold: &BTreeSet<i64>,
+    ) -> Result<i64, LedgerError> {
+        self.store
+            .resolve_link(catalog, revision, fingerprint, collection, new_name, hold)
     }
 
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
@@ -1018,6 +1045,35 @@ fn collect_texts(controls: &[Control], out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+fn collect_buttons(controls: &[Control], out: &mut Vec<(String, String)>) {
+    for c in controls {
+        match &c.kind {
+            ControlKind::Section { controls, .. } => collect_buttons(controls, out),
+            ControlKind::Button { title } => {
+                if let Some(id) = &c.id {
+                    out.push((id.clone(), title.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn answer_doubt(h: &Harness, prefix: &str, expected_title: &str) {
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let mut buttons = Vec::new();
+    collect_buttons(&panel, &mut buttons);
+    let (id, title) = buttons
+        .iter()
+        .find(|(id, _)| id.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no button starting with {prefix} in {buttons:?}"));
+    assert_eq!(title, expected_title, "{buttons:?}");
+    let before = count_panel_updates(&h.host.recorded());
+    h.host.click(PANEL_ID, id).unwrap();
+    h.host.wait_for(|r| count_panel_updates(r) > before);
 }
 
 fn latest_panel_update(recorded: &[Recorded]) -> Option<Vec<Control>> {

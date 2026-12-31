@@ -202,6 +202,7 @@ pub(crate) fn claimed<T>(
                 if collections::is_retryable(&e)
                     && attempt + 1 < collections::MAX_STALE_RETRIES =>
             {
+                collections::stale_backoff(attempt);
                 continue;
             }
             Err(e) if e.is::<WrongOwner>() => {

@@ -1,6 +1,7 @@
 //! What a refresh lists and a sync sends, worked out from one reading of the
 //! catalog and what the record remembers of it. Nothing here changes anything.
-use contract::{CatalogView, CollectionEntry, Observed, Remembered};
+use crate::galleries::show;
+use contract::{CatalogView, CollectionEntry, Observed, OwnList, Remembered};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The set the galleries' collections are in.
@@ -13,6 +14,34 @@ pub(crate) const NEVER: &str = "Never published";
 pub(crate) const OWN: [&str; 3] = [EDITED, NEW, NEVER];
 
 type Photos = BTreeSet<i64>;
+type KnownMap = BTreeMap<i64, BTreeMap<i64, bool>>;
+
+/// An active own list whose id exists, but not as a collection with its
+/// remembered name directly in the SmugMug set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListDoubt {
+    pub(crate) collection: i64,
+    pub(crate) role: String,
+    pub(crate) seen: String,
+    pub(crate) current_name: String,
+    pub(crate) current_parent: Option<i64>,
+    pub(crate) current_kind: String,
+    pub(crate) in_root: bool,
+}
+
+/// A linked collection whose id exists, but was renamed without keeping at
+/// least half of its gallery's published photos in the catalog (or is no
+/// longer a collection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkDoubt {
+    pub(crate) collection: i64,
+    pub(crate) album: String,
+    pub(crate) gallery: String,
+    pub(crate) seen: String,
+    pub(crate) current_name: String,
+    pub(crate) current_parent: Option<i64>,
+    pub(crate) current_kind: String,
+}
 
 /// What is to be sent. Photos and collections are the catalog's ids.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,8 +65,158 @@ pub(crate) struct Work {
     pub(crate) unlinked: BTreeSet<i64>,
 }
 
+/// Whether an active remembered own list is still itself.
+pub(crate) fn list_is_itself(view: &CatalogView, id: i64, list: &OwnList) -> bool {
+    view.collections.get(&id).is_some_and(|c| {
+        c.kind == "collection"
+            && c.name == list.seen
+            && c.parent
+                .and_then(|p| view.collections.get(&p))
+                .is_some_and(is_root)
+    })
+}
+
+/// Whether a remembered link is still itself (when its collection exists).
+pub(crate) fn link_is_itself(view: &CatalogView, id: i64, album: &str) -> bool {
+    let Some(c) = view.collections.get(&id) else {
+        return false;
+    };
+    if c.kind != "collection" {
+        return false;
+    }
+    if view.remembered.link_names.get(&id).map(String::as_str) == Some(c.name.as_str()) {
+        return true;
+    }
+    let Some(gallery) = view.galleries.iter().find(|g| g.album == album) else {
+        return false;
+    };
+    let total = gallery.images.len();
+    if total == 0 {
+        return false;
+    }
+    let members = view.members.get(&id);
+    let present = gallery
+        .images
+        .keys()
+        .filter(|p| members.is_some_and(|m| m.contains(p)))
+        .count();
+    present * 2 >= total
+}
+
+/// Active own lists that currently exist in the catalog but are in doubt.
+pub(crate) fn list_doubts(view: &CatalogView) -> Vec<ListDoubt> {
+    let mut out = Vec::new();
+    for (&id, list) in &view.remembered.lists {
+        if !list.active {
+            continue;
+        }
+        let Some(c) = view.collections.get(&id) else {
+            continue;
+        };
+        if list_is_itself(view, id, list) {
+            continue;
+        }
+        let in_root = c.kind == "collection"
+            && c.parent
+                .and_then(|p| view.collections.get(&p))
+                .is_some_and(is_root);
+        out.push(ListDoubt {
+            collection: id,
+            role: list.name.clone(),
+            seen: list.seen.clone(),
+            current_name: c.name.clone(),
+            current_parent: c.parent,
+            current_kind: c.kind.clone(),
+            in_root,
+        });
+    }
+    out
+}
+
+/// Linked collections that currently exist in the catalog but are in doubt.
+pub(crate) fn link_doubts(view: &CatalogView) -> Vec<LinkDoubt> {
+    let mut out = Vec::new();
+    for (&id, album) in &view.remembered.links {
+        let Some(c) = view.collections.get(&id) else {
+            continue;
+        };
+        if link_is_itself(view, id, album) {
+            continue;
+        }
+        let seen = view
+            .remembered
+            .link_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let gallery = view
+            .galleries
+            .iter()
+            .find(|g| g.album == *album)
+            .and_then(|g| g.path.as_deref())
+            .map(show)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!seen.is_empty()).then(|| seen.clone()))
+            .unwrap_or_else(|| "the gallery".into());
+        out.push(LinkDoubt {
+            collection: id,
+            album: album.clone(),
+            gallery,
+            seen,
+            current_name: c.name.clone(),
+            current_parent: c.parent,
+            current_kind: c.kind.clone(),
+        });
+    }
+    out
+}
+
+/// Short description of why a list is in doubt.
+pub(crate) fn list_doubt_text(d: &ListDoubt) -> String {
+    if d.in_root {
+        format!("{} is now called {}.", d.seen, d.current_name)
+    } else if d.current_kind == "collection" && d.current_name == d.seen {
+        format!("{} was moved out of the SmugMug set.", d.seen)
+    } else if d.current_kind == "collection" {
+        format!(
+            "{} is now called {} outside the SmugMug set.",
+            d.seen, d.current_name
+        )
+    } else {
+        format!("{} is no longer a collection.", d.seen)
+    }
+}
+
+/// Plain message explaining why Refresh or Sync stopped for list doubts.
+pub(crate) fn list_doubt_message(doubts: &[ListDoubt]) -> String {
+    let Some(first) = doubts.first() else {
+        return String::new();
+    };
+    let action = if first.in_root {
+        "Rename it back"
+    } else if first.current_kind == "collection" && first.current_name == first.seen {
+        "Move it back"
+    } else if first.current_kind == "collection" {
+        "Move and rename it back"
+    } else {
+        "Put it back"
+    };
+    let head = format!(
+        "{} {action}, or choose what it is in Preferences > Extensions > SmugMug.",
+        list_doubt_text(first)
+    );
+    if doubts.len() > 1 {
+        format!("{head} ({} more lists to confirm.)", doubts.len() - 1)
+    } else {
+        head
+    }
+}
+
 pub(crate) fn work(view: &CatalogView) -> Work {
-    let places = places(view);
+    let doubted = link_doubts(view);
+    let doubted_cols: BTreeSet<i64> = doubted.iter().map(|d| d.collection).collect();
+    let doubted_albums: BTreeSet<&str> = doubted.iter().map(|d| d.album.as_str()).collect();
+    let places = places(view, &doubted_cols);
     let known = &view.remembered;
     let linked: BTreeSet<&String> = known.links.values().collect();
     let unlinked = view.galleries.iter().filter(|g| !linked.contains(&g.album));
@@ -57,6 +236,9 @@ pub(crate) fn work(view: &CatalogView) -> Work {
     }
     work.aside = known.held.clone();
     for gallery in &view.galleries {
+        if doubted_albums.contains(gallery.album.as_str()) {
+            continue;
+        }
         let mut links = known.links.iter();
         let linked = links.find(|(id, album)| **album == gallery.album && places.contains_key(id));
         let members = linked.and_then(|(id, _)| view.members.get(id));
@@ -90,41 +272,27 @@ fn unpublished(view: &CatalogView, collection: i64, album: Option<&String>) -> P
     photos
 }
 
-/// Every existing active collection id for the plugin's `name` list.
+/// Every existing active collection id for the plugin's `name` list that is itself.
 pub(crate) fn active_lists(view: &CatalogView, name: &str) -> Vec<i64> {
     view.remembered
         .lists
         .iter()
-        .filter(|(id, list)| {
-            list.active
-                && list.name == name
-                && view
-                    .collections
-                    .get(id)
-                    .is_some_and(|c| c.kind == "collection")
-        })
+        .filter(|(id, list)| list.active && list.name == name && list_is_itself(view, **id, list))
         .map(|(&id, _)| id)
         .collect()
 }
 
-/// The plugin's own list that it once named `name`, chosen as current.
-/// Prefers one still named `name` directly under the SmugMug set, then the
-/// newest id.
+/// The plugin's own list for role `name`, chosen as current.
+/// Prefers one still named `name`, then the newest id.
 pub(crate) fn own_list(view: &CatalogView, name: &str) -> Option<i64> {
     let mut lists = active_lists(view, name);
     if lists.is_empty() {
         return None;
     }
-    let exact = |&id: &i64| {
-        view.collections.get(&id).is_some_and(|c| {
-            let parent = c.parent.and_then(|p| view.collections.get(&p));
-            c.name == name && parent.is_some_and(is_root)
-        })
-    };
     lists
         .iter()
         .copied()
-        .filter(exact)
+        .filter(|id| view.collections.get(id).is_some_and(|c| c.name == name))
         .max()
         .or_else(|| lists.pop())
 }
@@ -171,7 +339,6 @@ fn collection_path(view: &CatalogView, id: i64) -> Option<Vec<String>> {
     }
     let mut path = vec![collection.name.clone()];
     let mut parent = collection.parent;
-    // A path is never longer than all there is, unless it goes in circles.
     while let Some(set) = parent.and_then(|id| view.collections.get(&id)) {
         if is_root(set) {
             path.reverse();
@@ -186,17 +353,15 @@ fn collection_path(view: &CatalogView, id: i64) -> Option<Vec<String>> {
     None
 }
 
-fn places(view: &CatalogView) -> BTreeMap<i64, Vec<String>> {
+fn places(view: &CatalogView, doubted_cols: &BTreeSet<i64>) -> BTreeMap<i64, Vec<String>> {
     let mut places = BTreeMap::new();
     for &id in view.collections.keys() {
-        if view.remembered.lists.contains_key(&id) {
+        if view.remembered.lists.contains_key(&id) || doubted_cols.contains(&id) {
             continue;
         }
         let Some(path) = collection_path(view, id) else {
             continue;
         };
-        // Not known as one of the lists, but it can't be a gallery's
-        // either, unless it was linked before it got the name.
         let reserved = path.len() == 1 && OWN.contains(&path[0].as_str());
         if !reserved || view.remembered.links.contains_key(&id) {
             places.insert(id, path);
@@ -220,38 +385,26 @@ pub(crate) fn ambiguous(view: &CatalogView) -> BTreeSet<Vec<String>> {
         .collect()
 }
 
-/// Forgets what the record says of a catalog that isn't this one, or that no
-/// refresh finished with. Holds and marks survive, and every former list id is kept
-/// (active only if it was active and its id, name and parent still fit).
-pub(crate) fn forget(view: &mut CatalogView) {
-    let mut lists = std::mem::take(&mut view.remembered.lists);
-    for (id, list) in &mut lists {
-        list.active = list.active
-            && view.collections.get(id).is_some_and(|c| {
-                let parent = c.parent.and_then(|p| view.collections.get(&p));
-                c.kind == "collection" && c.name == list.name && parent.is_some_and(is_root)
-            });
-    }
-    view.remembered = Remembered {
-        lists,
-        held: std::mem::take(&mut view.remembered.held),
-        marked: std::mem::take(&mut view.remembered.marked),
-        legacy: view.remembered.legacy,
-        revision: view.remembered.revision,
-        ..Default::default()
-    };
-}
+/// What to remember of a catalog seen for the first time (or another catalog):
+/// links (requiring a shared photo or legacy v4), unpublished photos to hold,
+/// and any kept active own lists with their present membership as known.
+pub(crate) type Seeded = (
+    BTreeMap<i64, String>,
+    BTreeMap<i64, String>,
+    Photos,
+    BTreeMap<i64, OwnList>,
+    KnownMap,
+);
 
-/// What to remember of a catalog seen for the first time: which collections
-/// stand for the galleries of the same name, every photo in them that isn't
-/// published (added to holds), and the present membership of any kept active
-/// own lists (never as news). A name alone doesn't link a collection: it has
-/// to have a photo that is in the gallery, or come from a build that went by
-/// the names.
-pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, Photos, BTreeMap<i64, Photos>) {
+pub(crate) fn seed(view: &CatalogView) -> Seeded {
+    let mut lists = view.remembered.lists.clone();
+    for (&id, list) in &mut lists {
+        list.active = list.active && list_is_itself(view, id, list);
+    }
     let ambiguous = ambiguous(view);
-    let (mut links, mut held) = (BTreeMap::new(), BTreeSet::new());
-    for (collection, path) in places(view) {
+    let (mut links, mut link_names, mut held) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    let no_doubts = BTreeSet::new();
+    for (collection, path) in places(view, &no_doubts) {
         let members = view.members.get(&collection);
         let shares = |photo| members.is_some_and(|m| m.contains(photo));
         let gallery = view.galleries.iter().find(|g| {
@@ -260,105 +413,149 @@ pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, Photos, BTreeM
             same && sure && !ambiguous.contains(&path)
         });
         let album = gallery.map(|g| g.album.clone());
-        // If it isn't known which gallery this is, all its photos are held.
         let photos = unpublished(view, collection, album.as_ref());
         held.extend(photos.into_iter().filter(|p| view.uuids.contains_key(p)));
-        links.extend(album.map(|album| (collection, album)));
+        if let Some(album) = album {
+            links.insert(collection, album);
+            if let Some(c) = view.collections.get(&collection) {
+                link_names.insert(collection, c.name.clone());
+            }
+        }
     }
-    let mut list_known = BTreeMap::new();
-    for (&list, info) in &view.remembered.lists {
+    let mut list_known = KnownMap::new();
+    for (&list, info) in &lists {
         if info.active
             && let Some(photos) = view.members.get(&list).filter(|m| !m.is_empty())
         {
-            list_known.insert(list, photos.clone());
+            list_known.insert(list, photos.iter().map(|&p| (p, true)).collect());
         }
     }
-    (links, held, list_known)
-}
-
-/// Whether this is another catalog than the remembered one, although its path
-/// and counts fit: only when at least two links can be judged (the collection
-/// exists, the gallery has a name and published photos) and all of them have
-/// another name and none of their gallery's photos.
-pub(crate) fn is_other(view: &CatalogView) -> bool {
-    let known = &view.remembered;
-    let mut judged = 0usize;
-    let mut against = 0usize;
-    for (id, album) in &known.links {
-        let Some(collection) = view.collections.get(id) else {
-            continue;
-        };
-        let Some(gallery) = view.galleries.iter().find(|g| g.album == *album) else {
-            continue;
-        };
-        let Some(name) = gallery.path.as_ref().and_then(|path| path.last()) else {
-            continue;
-        };
-        if gallery.images.is_empty() {
-            continue;
-        }
-        judged += 1;
-        let renamed = name.trim() != collection.name.trim();
-        let members = view.members.get(id);
-        let has = |photo| members.is_some_and(|m| m.contains(photo));
-        if renamed && !gallery.images.keys().any(has) {
-            against += 1;
-        }
-    }
-    judged >= 2 && against == judged
+    (links, link_names, held, lists, list_known)
 }
 
 /// Applies `now` to the remembered state in memory, matching `Ledger::observe`.
 pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     known.links.retain(|id, _| !now.gone.contains(id));
+    known.link_names.retain(|id, _| !now.gone.contains(id));
     known.held.retain(|p| !now.release.contains(p));
     known.held.extend(now.hold);
     known.links.extend(now.links);
+    known.link_names.extend(now.link_names);
     known.marked.extend(now.marked);
     known.marked.retain(|p| !now.unmarked.contains(p));
+    for id in now.retire_lists {
+        if let Some(list) = known.lists.get_mut(&id) {
+            list.active = false;
+        }
+    }
     known.list_known = now.list_known;
+    known.moved = false;
+    if now.restored {
+        known.restored = false;
+        known.ready = false;
+    }
 }
 
 /// Whether recording `now` would change anything in `known`.
 pub(crate) fn has_changes(known: &Remembered, now: &Observed) -> bool {
-    !now.gone.is_empty()
+    known.moved
+        || now.restored
+        || !now.gone.is_empty()
         || !now.links.is_empty()
+        || !now.link_names.is_empty()
         || !now.hold.is_empty()
         || !now.release.is_empty()
         || !now.marked.is_empty()
         || !now.unmarked.is_empty()
+        || !now.retire_lists.is_empty()
         || now.list_known != known.list_known
 }
 
-/// What the person changed since the last refresh.
+/// What the person changed since the last look (or, when `remembered.restored`,
+/// holds all unpublished photos and everything in Never published and takes the
+/// other two lists' current photos as known).
 pub(crate) fn observe(view: &CatalogView) -> Observed {
     let known = &view.remembered;
     let none = Photos::new();
     let members = |id: i64| view.members.get(&id).unwrap_or(&none);
-    let known_in = |id: i64| known.list_known.get(&id).unwrap_or(&none);
     let mut now = Observed::default();
 
-    for id in known.links.keys() {
-        if !view.collections.contains_key(id) {
-            now.gone.insert(*id);
+    for (&id, album) in &known.links {
+        if !view.collections.contains_key(&id) {
+            now.gone.insert(id);
+        } else if link_is_itself(view, id, album) {
+            let name = &view.collections[&id].name;
+            if known.link_names.get(&id).map(String::as_str) != Some(name.as_str()) {
+                now.link_names.insert(id, name.clone());
+            }
         }
     }
 
-    // An addition to any active own list is news when it isn't in that list's
-    // known membership. If a photo is newly in both lists, Never published wins.
     let new_ids = active_lists(view, NEW);
     let never_ids = active_lists(view, NEVER);
     let edited_ids = active_lists(view, EDITED);
 
+    if known.restored {
+        now.restored = true;
+        for (&id, info) in &known.lists {
+            if info.active && !view.collections.contains_key(&id) {
+                now.retire_lists.insert(id);
+            }
+        }
+        let no_doubts = BTreeSet::new();
+        for (collection, _) in places(view, &no_doubts) {
+            let album = known
+                .links
+                .get(&collection)
+                .filter(|a| link_is_itself(view, collection, a));
+            for p in unpublished(view, collection, album) {
+                if view.uuids.contains_key(&p) && !known.held.contains(&p) {
+                    now.hold.insert(p);
+                }
+            }
+        }
+        for &id in &never_ids {
+            for &p in members(id) {
+                if view.uuids.contains_key(&p) && !known.held.contains(&p) {
+                    now.hold.insert(p);
+                }
+            }
+        }
+        for &id in edited_ids.iter().chain(&new_ids).chain(&never_ids) {
+            if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
+                now.list_known
+                    .insert(id, photos.iter().map(|&p| (p, true)).collect());
+            }
+        }
+        return now;
+    }
+
+    let known_all = |id: i64| -> Photos {
+        known
+            .list_known
+            .get(&id)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
+    };
+    let known_confirmed = |id: i64| -> Photos {
+        known
+            .list_known
+            .get(&id)
+            .map(|m| m.iter().filter(|&(_, &c)| c).map(|(&p, _)| p).collect())
+            .unwrap_or_default()
+    };
+
+    // An addition to any active own list is news when it isn't in that list's
+    // known membership (confirmed or not). Never published wins over Needs publishing.
     let mut fresh_never = Photos::new();
     for &id in &never_ids {
-        fresh_never.extend(members(id) - known_in(id));
+        fresh_never.extend(members(id) - &known_all(id));
     }
     fresh_never.retain(|p| view.uuids.contains_key(p));
 
     let mut fresh_new = Photos::new();
     for &id in &new_ids {
-        fresh_new.extend(members(id) - known_in(id));
+        fresh_new.extend(members(id) - &known_all(id));
     }
     fresh_new.retain(|p| view.uuids.contains_key(p));
 
@@ -373,30 +570,27 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
         .collect();
     let mut fresh_edited = Photos::new();
     let mut all_edited_members = Photos::new();
-    let mut all_edited_known = Photos::new();
+    let mut all_edited_confirmed = Photos::new();
     for &id in &edited_ids {
         let m = members(id);
-        let k = known_in(id);
-        fresh_edited.extend(m - k);
+        fresh_edited.extend(m - &known_all(id));
         all_edited_members.extend(m);
-        all_edited_known.extend(k);
+        all_edited_confirmed.extend(known_confirmed(id));
     }
     for photo in fresh_edited {
         if published.contains(&photo) && !known.marked.contains(&photo) {
             now.marked.insert(photo);
         }
     }
-    let taken_back = &all_edited_known - &all_edited_members;
+    let taken_back = &all_edited_confirmed - &all_edited_members;
     now.unmarked = &taken_back & &known.marked;
 
     for &id in edited_ids.iter().chain(&new_ids).chain(&never_ids) {
         if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
-            now.list_known.insert(id, photos.clone());
+            now.list_known
+                .insert(id, photos.iter().map(|&p| (p, true)).collect());
         }
     }
-    // Keep list_known for absent active Needs publishing and Needs republishing
-    // lists so Undo bringing one back doesn't falsely release or mark photos.
-    // Absent Never published lists are dropped so bringing one back re-holds.
     for (&id, info) in &known.lists {
         if info.active
             && info.name != NEVER

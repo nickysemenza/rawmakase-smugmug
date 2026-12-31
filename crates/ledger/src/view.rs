@@ -10,7 +10,10 @@ use contract::{
 use rusqlite::{OptionalExtension, Transaction};
 
 use crate::err;
-use crate::import::{map_catalog_err, open_catalog_readonly, validate_rawmakase_catalog};
+use crate::import::{
+    map_catalog_err_mode, open_catalog_readonly, open_catalog_readonly_nowait,
+    validate_rawmakase_catalog_mode,
+};
 use crate::plan_hash::PlanHash;
 
 /// The app writes in short bursts, during which its journal bars a reader.
@@ -63,7 +66,13 @@ fn retry_catalog<T>(
 }
 
 pub(crate) fn read_catalog_with_retry(rawmakase: &Path) -> Result<CatalogRead, LedgerError> {
-    retry_catalog(rawmakase, || read_catalog(rawmakase))
+    retry_catalog(rawmakase, || read_catalog(rawmakase, false))
+}
+
+/// Reads the catalog once without waiting or retrying (for inside ledger write
+/// transactions).
+pub(crate) fn read_catalog_once(rawmakase: &Path) -> Result<CatalogRead, LedgerError> {
+    read_catalog(rawmakase, true)
 }
 
 pub(crate) fn read_ledger(
@@ -174,6 +183,45 @@ pub(crate) fn read_ledger(
     Ok(view)
 }
 
+fn is_root(c: &CollectionEntry) -> bool {
+    c.kind == "set" && c.parent.is_none() && c.name == "SmugMug"
+}
+
+/// After a path change, it is the same catalog if any remembered active own
+/// list or link is itself by name.
+pub(crate) fn matches_moved_catalog(
+    ledger: &Transaction<'_>,
+    collections: &BTreeMap<i64, CollectionEntry>,
+) -> Result<bool, LedgerError> {
+    let lists = read_lists(ledger)?;
+    for (id, list) in &lists {
+        if list.active
+            && collections.get(id).is_some_and(|c| {
+                c.kind == "collection"
+                    && c.name == list.seen
+                    && c.parent
+                        .and_then(|p| collections.get(&p))
+                        .is_some_and(is_root)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    let mut stmt = ledger.prepare("SELECT collection, name FROM collection_links")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let (id, name): (i64, String) = (row.get(0)?, row.get(1)?);
+        if !name.is_empty()
+            && collections
+                .get(&id)
+                .is_some_and(|c| c.kind == "collection" && c.name == name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_remembered(
     ledger: &Transaction<'_>,
     id: &CatalogId,
@@ -182,7 +230,7 @@ fn read_remembered(
 ) -> Result<Remembered, LedgerError> {
     let mut rem = Remembered::default();
 
-    // Holds and marks are keyed by photo UUID and survive catalog swaps and reseeds.
+    // Holds and marks are keyed by photo UUID and survive catalog swaps and restores.
     let mut stmt = ledger.prepare("SELECT photo_uuid FROM held")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let uuid = row?;
@@ -197,10 +245,6 @@ fn read_remembered(
         if let Some(photo) = by_uuid.get(&uuid) {
             rem.marked.insert(photo.id);
         }
-    }
-
-    if let Some(path_str) = id.path.to_str() {
-        rem.lists = read_lists(ledger, path_str)?;
     }
 
     let saved: Option<(String, i64, i64, i64, i64, i64)> = ledger
@@ -227,86 +271,110 @@ fn read_remembered(
     let Some(path_str) = id.path.to_str() else {
         return Ok(rem);
     };
-    if rem.lists.is_empty() && saved_path != path_str {
-        // A catalog file that was renamed or moved still has the same lists.
-        let lists = read_lists(ledger, &saved_path)?;
-        let fits = |(id, list): &(&i64, &OwnList)| {
-            let there = collections.get(id);
-            list.active && there.is_some_and(|c| c.kind == "collection" && c.name == list.name)
-        };
-        if lists.iter().filter(fits).count() >= 2 {
-            rem.lists = lists;
+
+    let path_changed = saved_path != path_str;
+    let counts_back = id.collections < saved_cols || id.photos < saved_photos;
+    if path_changed {
+        if known == 0 || counts_back || !matches_moved_catalog(ledger, collections)? {
+            // Another catalog: drop links, list_known, and remembered ids.
+            return Ok(rem);
         }
+        rem.moved = true;
     }
-    if saved_path != path_str || id.collections < saved_cols || id.photos < saved_photos {
-        return Ok(rem);
-    }
-    (rem.known, rem.ready) = (known != 0, ready != 0);
 
-    let mut stmt = ledger.prepare("SELECT collection, album FROM collection_links")?;
-    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (col, album) = row?;
+    rem.lists = read_lists(ledger)?;
+    let mut stmt = ledger.prepare("SELECT collection, album, name FROM collection_links")?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (col, album, name) = row?;
         rem.links.insert(col, album);
+        rem.link_names.insert(col, name);
     }
 
-    let mut stmt = ledger.prepare("SELECT collection, photo FROM list_known")?;
-    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (col, photo) = row?;
-        rem.list_known.entry(col).or_default().insert(photo);
+    let mut stmt = ledger.prepare("SELECT collection, photo, confirmed FROM list_known")?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)? != 0,
+        ))
+    })? {
+        let (col, photo, confirmed) = row?;
+        rem.list_known
+            .entry(col)
+            .or_default()
+            .insert(photo, confirmed);
+    }
+
+    rem.known = known != 0;
+    if counts_back {
+        rem.ready = false;
+        rem.restored = rem.known;
+    } else {
+        rem.ready = ready != 0;
     }
 
     Ok(rem)
 }
 
-/// Every collection id that ever was one of the plugin's lists in `catalog`.
-fn read_lists(
-    ledger: &Transaction<'_>,
-    catalog: &str,
-) -> Result<BTreeMap<i64, OwnList>, LedgerError> {
-    let mut stmt =
-        ledger.prepare("SELECT collection, name, active FROM own_lists WHERE catalog = ?1")?;
-    let rows = stmt.query_map([catalog], |r| {
-        let (name, active) = (r.get(1)?, r.get::<_, i64>(2)? != 0);
-        Ok((r.get(0)?, OwnList { name, active }))
+/// Every collection id that ever was one of the plugin's lists in the remembered catalog.
+fn read_lists(ledger: &Transaction<'_>) -> Result<BTreeMap<i64, OwnList>, LedgerError> {
+    let mut stmt = ledger.prepare("SELECT collection, name, seen_name, active FROM own_lists")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            OwnList {
+                name: r.get(1)?,
+                seen: r.get(2)?,
+                active: r.get::<_, i64>(3)? != 0,
+            },
+        ))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Resolves catalog photo ids to their UUIDs from `photo_uuids` in one read transaction.
-pub(crate) fn resolve_photo_uuids(
+/// Resolves catalog photo ids to their UUIDs once, without waiting or retrying.
+pub(crate) fn resolve_photo_uuids_once(
     rawmakase: &Path,
     photo_ids: &BTreeSet<i64>,
 ) -> Result<BTreeMap<i64, String>, LedgerError> {
-    retry_catalog(rawmakase, || {
-        let mut conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
-        validate_rawmakase_catalog(&conn)?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-        let mut stmt = tx
-            .prepare("SELECT uuid FROM photo_uuids WHERE photo = ?1")
-            .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-        let mut out = BTreeMap::new();
-        for &id in photo_ids {
-            let uuid: Option<String> = stmt
-                .query_row([id], |r| r.get(0))
-                .optional()
-                .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-            let Some(uuid) = uuid.filter(|u| !u.trim().is_empty()) else {
-                return Err(err(format!(
-                    "photo {id} has no UUID in RAWmakase catalog {}",
-                    rawmakase.display()
-                )));
-            };
-            out.insert(id, uuid);
-        }
-        Ok(out)
-    })
+    let mut conn = open_catalog_readonly_nowait(rawmakase, "RAWmakase")?;
+    validate_rawmakase_catalog_mode(&conn, true)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| map_catalog_err_mode(e, "RAWmakase", true))?;
+    let mut stmt = tx
+        .prepare("SELECT uuid FROM photo_uuids WHERE photo = ?1")
+        .map_err(|e| map_catalog_err_mode(e, "RAWmakase", true))?;
+    let mut out = BTreeMap::new();
+    for &id in photo_ids {
+        let uuid: Option<String> = stmt
+            .query_row([id], |r| r.get(0))
+            .optional()
+            .map_err(|e| map_catalog_err_mode(e, "RAWmakase", true))?;
+        let Some(uuid) = uuid.filter(|u| !u.trim().is_empty()) else {
+            return Err(err(format!(
+                "photo {id} has no UUID in RAWmakase catalog {}",
+                rawmakase.display()
+            )));
+        };
+        out.insert(id, uuid);
+    }
+    Ok(out)
 }
 
-fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
-    let mut conn = open_catalog_readonly(path, "RAWmakase")?;
-    validate_rawmakase_catalog(&conn)?;
+fn read_catalog(path: &Path, nowait: bool) -> Result<CatalogRead, LedgerError> {
+    let mut conn = if nowait {
+        open_catalog_readonly_nowait(path, "RAWmakase")?
+    } else {
+        open_catalog_readonly(path, "RAWmakase")?
+    };
+    validate_rawmakase_catalog_mode(&conn, nowait)?;
     let mut read = || -> rusqlite::Result<_> {
         let tx = conn.transaction()?;
 
@@ -418,7 +486,7 @@ fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
             fallback_sample,
         })
     };
-    read().map_err(|e| map_catalog_err(e, "RAWmakase"))
+    read().map_err(|e| map_catalog_err_mode(e, "RAWmakase", nowait))
 }
 
 fn catalog_fingerprint(view: &CatalogView) -> String {
