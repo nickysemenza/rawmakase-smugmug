@@ -194,9 +194,6 @@ pub(super) fn active_lists(view: &CatalogView, name: &str) -> Vec<i64> {
 /// Prefers one still named `name`, then the newest id.
 pub(crate) fn own_list(view: &CatalogView, name: &str) -> Option<i64> {
     let mut lists = active_lists(view, name);
-    if lists.is_empty() {
-        return None;
-    }
     lists
         .iter()
         .copied()

@@ -1,5 +1,5 @@
 //! Delivery queue, worker pool, per-file outcomes, and result packing.
-use super::{Action, Orders};
+use super::{Action, Orders, lock};
 use crate::exported::{self, Exported};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
@@ -197,7 +197,7 @@ pub(super) fn blocked(pending: &Sending) -> Stop {
 
 impl Shared {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.state)
     }
 
     pub(super) fn wait<'a>(
@@ -265,20 +265,12 @@ impl Shared {
             self.changed.notify_all();
         }
     }
-
-    pub(super) fn lock_of<'a, T>(&self, of: &'a Mutex<T>) -> MutexGuard<'a, T> {
-        of.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 impl Delivery {
-    /// Waits for the files still being sent. Dropping the delivery stops them.
-    pub(super) fn finish(
-        self,
-        cx: &Context,
-        end: &ExportEnd,
-        redactor: &Redactor,
-    ) -> Result<ExportEnded, RemoteError> {
+    /// Closes the queue and waits for workers to finish, returning the locked
+    /// final state. Dropping the delivery stops any remaining work.
+    fn drain(&self, cx: &Context, end: &ExportEnd) -> Result<MutexGuard<'_, State>, RemoteError> {
         let shared = &self.shared;
         let mut state = shared.lock();
         state.closed = true;
@@ -306,7 +298,7 @@ impl Delivery {
                 return Err(RemoteError::new(ErrorCode::Cancelled, message));
             }
             if state.waiting.is_empty() && state.working == 0 {
-                break;
+                return Ok(state);
             }
             let done = state.done;
             if told.is_none_or(|(n, at)| n != done || at.elapsed() >= NEWS) {
@@ -321,7 +313,17 @@ impl Delivery {
             }
             state = shared.wait(state, LOOK);
         }
+    }
 
+    /// Waits for the files still being sent and packs the delivery outcome.
+    pub(super) fn finish(
+        self,
+        cx: &Context,
+        end: &ExportEnd,
+        redactor: &Redactor,
+    ) -> Result<ExportEnded, RemoteError> {
+        let state = self.drain(cx, end)?;
+        let total = end.files as usize;
         let results = &state.results;
         let sent = results.values().filter(|r| r.result == Sent::Sent).count();
         let unconfirmed = results.values().filter(|r| r.unconfirmed).count();
@@ -340,7 +342,7 @@ impl Delivery {
             return Err(RemoteError::new(ErrorCode::TooLarge, msg));
         };
 
-        let (message, location) = match &shared.action {
+        let (message, location) = match &self.shared.action {
             _ if sent == 0 => (None, None),
             Action::Sync(_) => (Some("Synced with SmugMug".into()), None),
             Action::UpdatePublished => (Some("Updated on SmugMug".into()), None),
@@ -412,9 +414,17 @@ pub(crate) fn pack_results(
         return Some(unsent_full);
     }
 
-    // 3. Mandatory baseline: every unsent file's index & status, PLUS at least
-    // `SHORT_UNCONFIRMED` on every unconfirmed file. If even this doesn't fit,
-    // return `None` so the delivery fails loudly rather than dropping a warning.
+    fit_unsent_messages(&unsent, most, shown)
+}
+
+/// Mandatory baseline: every unsent file's index & status, plus at least
+/// `SHORT_UNCONFIRMED` on every unconfirmed file. Returns `None` if even that
+/// doesn't fit, so the delivery fails loudly rather than dropping a warning.
+fn fit_unsent_messages(
+    unsent: &[(u32, &FileOutcome)],
+    most: usize,
+    shown: impl Fn(&str) -> String,
+) -> Option<Vec<FileResult>> {
     let mut files: Vec<FileResult> = unsent
         .iter()
         .map(|&(index, r)| FileResult {
@@ -427,16 +437,16 @@ pub(crate) fn pack_results(
         .collect();
     let mut left = most.checked_sub(json_length(&files))?;
 
-    // 3a. Upgrade unconfirmed files from the short warning to their full message while room remains.
+    // Upgrade unconfirmed files from the short warning to their full message while room remains.
     let short_len = json_length(&SHORT_UNCONFIRMED);
-    for (file, (_, rec)) in files.iter_mut().zip(unsent.iter()) {
-        if !rec.unconfirmed {
-            continue;
-        }
-        let Some(msg) = rec.message.as_deref() else {
+    for (file, (_, rec)) in files
+        .iter_mut()
+        .zip(unsent)
+        .filter(|(_, (_, r))| r.unconfirmed)
+    {
+        let Some(msg) = rec.message.as_deref().map(&shown) else {
             continue;
         };
-        let msg = shown(msg);
         let new_len = json_length(&msg);
         if new_len <= short_len {
             left += short_len - new_len;
@@ -447,15 +457,15 @@ pub(crate) fn pack_results(
         }
     }
 
-    // 3b. Fill messages on ordinary unsent files while room remains.
-    for (file, (_, rec)) in files.iter_mut().zip(unsent.iter()) {
-        if rec.unconfirmed {
-            continue;
-        }
-        let Some(msg) = rec.message.as_deref() else {
+    // Fill messages on ordinary unsent files while room remains.
+    for (file, (_, rec)) in files
+        .iter_mut()
+        .zip(unsent)
+        .filter(|(_, (_, r))| !r.unconfirmed)
+    {
+        let Some(msg) = rec.message.as_deref().map(&shown) else {
             continue;
         };
-        let msg = shown(msg);
         let Some(rest) = left.checked_sub(json_length(&msg) + "\"message\":,".len()) else {
             break;
         };

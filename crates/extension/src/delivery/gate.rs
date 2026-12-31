@@ -3,6 +3,7 @@ use super::queue::{Shared, Stop, StopKind, blocked};
 use super::send::already_there;
 use super::sync::Galleries;
 use super::{Action, check_account};
+use crate::collections;
 use crate::plan::Work;
 use contract::{
     Album, CatalogView, Claim, Gate, LedgerError, PublishedCopy, RemoteImage, SendKind, Sending,
@@ -17,6 +18,7 @@ const SETTLE_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(25), Duration:
 
 /// Every upload, replacement, creation and automatic link passes through
 /// `Shared::gate` immediately before its claim is written.
+#[derive(Clone, Copy)]
 pub(super) enum Effect<'a> {
     Upload {
         album: &'a Album,
@@ -145,7 +147,31 @@ impl Shared {
             .map_or(Ok(()), |s| Err(blocked(s)))
     }
 
-    pub(super) fn claimed(
+    /// Runs `gate` and writes a send claim, retrying transient catalog/revision
+    /// races before giving up.
+    pub(super) fn claim_send(
+        &self,
+        photo_uuid: &str,
+        gallery: &str,
+        effect: Effect<'_>,
+        mut begin: impl FnMut(Option<&Gate>) -> Result<Claim, LedgerError>,
+    ) -> Result<Sending, Stop> {
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            let gate = self.gate(photo_uuid, effect)?;
+            match begin(gate.as_ref()) {
+                Err(e)
+                    if collections::is_retryable(&e)
+                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                {
+                    collections::stale_backoff(attempt);
+                }
+                claim => return self.claimed(claim, photo_uuid, gallery),
+            }
+        }
+        Err(Stop::failed(collections::OTHER_CATALOG))
+    }
+
+    fn claimed(
         &self,
         claim: Result<Claim, LedgerError>,
         photo_uuid: &str,

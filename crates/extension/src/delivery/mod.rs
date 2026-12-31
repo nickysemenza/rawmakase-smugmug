@@ -15,7 +15,7 @@ use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use crate::snapshot;
 use crate::{AppFactory, LedgerFactory, SmugFactory, read_api_key};
-use contract::{Album, Ledger, LedgerError, SmugError, SmugMug};
+use contract::{Album, Ledger, SmugError, SmugMug};
 use gallery::match_or_create_album;
 use queue::{Shared, THREADS};
 use rawmakase_extension::protocol::method::{ExportBegin, ExportEnd, ExportEnded, ExportFile};
@@ -23,7 +23,7 @@ use rawmakase_extension::{Context, ErrorCode, ExportDestination, RemoteError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sync::Galleries;
 
@@ -73,41 +73,36 @@ pub(crate) struct Orders {
     pending: Mutex<HashMap<i64, u64>>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Orders {
     pub(crate) fn is_older(&self, image: &str, order: u64) -> bool {
-        let images = self.images.lock().unwrap_or_else(|e| e.into_inner());
-        images.get(image).is_some_and(|&newest| newest > order)
+        lock(&self.images)
+            .get(image)
+            .is_some_and(|&newest| newest > order)
     }
 
     pub(crate) fn record_image(&self, image: &str, order: u64) {
-        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
-        images
+        lock(&self.images)
             .entry(image.to_owned())
             .and_modify(|n| *n = (*n).max(order))
             .or_insert(order);
     }
 
     pub(crate) fn remember_upload(&self, send_id: i64, order: u64) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.insert(send_id, order);
+        lock(&self.pending).insert(send_id, order);
     }
 
     pub(crate) fn finish_upload(&self, send_id: i64, image: &str) {
-        let order = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&send_id);
-        if let Some(order) = order {
+        if let Some(order) = lock(&self.pending).remove(&send_id) {
             self.record_image(image, order);
         }
     }
 
     pub(crate) fn forget_upload(&self, send_id: i64) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&send_id);
+        lock(&self.pending).remove(&send_id);
     }
 }
 
@@ -335,8 +330,14 @@ impl Destination {
 }
 
 /// Fails if the record is of another member's galleries, without claiming it.
-pub(crate) fn check_account(ledger: &dyn Ledger, member: &str) -> Result<(), RemoteError> {
-    match ledger.owner().map_err(unread)? {
+pub(super) fn check_account(ledger: &dyn Ledger, member: &str) -> Result<(), RemoteError> {
+    let owner = ledger.owner().map_err(|e| {
+        RemoteError::new(
+            ErrorCode::Unavailable,
+            format!("couldn't read the record: {e}"),
+        )
+    })?;
+    match owner {
         Some(owner) if owner != member => Err(not_theirs(&owner, member)),
         _ => Ok(()),
     }
@@ -352,11 +353,6 @@ pub(crate) fn same_account(
     let member = client.whoami(stop).map_err(smug_begin_error)?;
     check_account(ledger, &member)?;
     Ok(member)
-}
-
-fn unread(e: LedgerError) -> RemoteError {
-    let why = format!("couldn't read the record: {e}");
-    RemoteError::new(ErrorCode::Unavailable, why)
 }
 
 pub(crate) fn not_theirs(owner: &str, member: &str) -> RemoteError {

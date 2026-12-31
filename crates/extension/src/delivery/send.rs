@@ -1,9 +1,8 @@
 //! Uploading new photos and replacing published copies on SmugMug.
-use super::Action;
 use super::gate::Effect;
 use super::queue::{FileOutcome, Shared, Stop, StopKind};
-use super::sync::{Galleries, Job};
-use crate::collections;
+use super::sync::Job;
+use super::{Action, lock};
 use crate::snapshot::{self, Snapshot};
 use contract::{Album, FoundImage, PublishedCopy, RemoteImage, SmugError};
 use rawmakase_extension::protocol::method::Sent;
@@ -56,18 +55,6 @@ impl Shared {
             .map_err(|e| Stop::failed(format!("couldn't copy the exported file: {e}")))
     }
 
-    /// Uploads a photo to its collection's gallery.
-    fn publish(
-        &self,
-        sync: &Galleries,
-        photo_uuid: &str,
-        collection: i64,
-        file: &Snapshot,
-    ) -> Result<RemoteImage, Stop> {
-        let album = self.gallery_of(sync, photo_uuid, collection)?;
-        self.upload(photo_uuid, &album, Some(collection), file)
-    }
-
     /// Without this the photo only stays listed as edited, so a failure here
     /// isn't the send's.
     fn note(&self, photo_uuid: &str, image: &str) {
@@ -88,33 +75,22 @@ impl Shared {
             name: self.redactor.text(&album.name),
             ..album.clone()
         };
-        let mut claimed = None;
-        for attempt in 0..collections::MAX_STALE_RETRIES {
-            let gate = self.gate(photo_uuid, Effect::Upload { album, collection })?;
-            let claim = self.ledger.begin_upload(
-                photo_uuid,
-                &shown,
-                &file.name,
-                &file.md5,
-                listed,
-                &self.member,
-                gate.as_ref(),
-            );
-            match claim {
-                Err(e)
-                    if collections::is_retryable(&e)
-                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
-                {
-                    collections::stale_backoff(attempt);
-                    continue;
-                }
-                claim => {
-                    claimed = Some(self.claimed(claim, photo_uuid, &album.name)?);
-                    break;
-                }
-            }
-        }
-        let sending = claimed.ok_or_else(|| Stop::failed(collections::OTHER_CATALOG))?;
+        let sending = self.claim_send(
+            photo_uuid,
+            &album.name,
+            Effect::Upload { album, collection },
+            |gate| {
+                self.ledger.begin_upload(
+                    photo_uuid,
+                    &shown,
+                    &file.name,
+                    &file.md5,
+                    listed,
+                    &self.member,
+                    gate,
+                )
+            },
+        )?;
         self.orders.remember_upload(sending.id, self.order);
         let reply = self.client.upload(&album.uri, &file.path, &self.stop);
         let remote = self.settle(&sending, reply)?;
@@ -133,7 +109,7 @@ impl Shared {
         file: &Snapshot,
         replacing: Option<&str>,
     ) -> Result<i64, Stop> {
-        let mut listings = self.lock_of(&self.listings);
+        let mut listings = lock(&self.listings);
         let (mark, images) = match listings.entry(album.uri.clone()) {
             Entry::Occupied(listed) => listed.into_mut(),
             Entry::Vacant(new) => {
@@ -225,9 +201,10 @@ impl Shared {
         let mut copies = Vec::new();
         for job in jobs {
             let sent = match (&job, &self.action) {
-                (Job::Publish(collection), Action::Sync(sync)) => {
-                    self.publish(sync, photo_uuid, *collection, file).map(Some)
-                }
+                (Job::Publish(collection), Action::Sync(sync)) => self
+                    .gallery_of(sync, photo_uuid, *collection)
+                    .and_then(|album| self.upload(photo_uuid, &album, Some(*collection), file))
+                    .map(Some),
                 (Job::Publish(_), _) => continue,
                 (Job::Replace(copy), _) => {
                     copies.push(copy.clone());
@@ -296,34 +273,23 @@ impl Shared {
         }
         let gallery = gallery.map(|album| self.redactor.text(&album.name));
         let shown = gallery.as_deref().unwrap_or("the same gallery");
-        let mut claimed = None;
-        for attempt in 0..collections::MAX_STALE_RETRIES {
-            let gate = self.gate(&copy.photo_uuid, Effect::Replace { image: &copy.image })?;
-            let claim = self.ledger.begin_replacement(
-                &copy.photo_uuid,
-                &copy.image,
-                gallery.as_deref(),
-                &held.md5,
-                &file.name,
-                &file.md5,
-                &self.member,
-                gate.as_ref(),
-            );
-            match claim {
-                Err(e)
-                    if collections::is_retryable(&e)
-                        && attempt + 1 < collections::MAX_STALE_RETRIES =>
-                {
-                    collections::stale_backoff(attempt);
-                    continue;
-                }
-                claim => {
-                    claimed = Some(self.claimed(claim, &copy.photo_uuid, shown)?);
-                    break;
-                }
-            }
-        }
-        let sending = claimed.ok_or_else(|| Stop::failed(collections::OTHER_CATALOG))?;
+        let sending = self.claim_send(
+            &copy.photo_uuid,
+            shown,
+            Effect::Replace { image: &copy.image },
+            |gate| {
+                self.ledger.begin_replacement(
+                    &copy.photo_uuid,
+                    &copy.image,
+                    gallery.as_deref(),
+                    &held.md5,
+                    &file.name,
+                    &file.md5,
+                    &self.member,
+                    gate,
+                )
+            },
+        )?;
         let reply = self.client.replace(&copy.image, &file.path, &self.stop);
         if matches!(reply, Ok(_) | Err(SmugError::Uncertain(_))) {
             self.record_order(&copy.image);

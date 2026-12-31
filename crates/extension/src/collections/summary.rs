@@ -78,6 +78,14 @@ impl Refreshed {
     }
 }
 
+pub(super) fn blocked_list_message(path: &[String], former: &str) -> String {
+    format!(
+        "{} has the id of an earlier {} list, so nothing is published from it. Move its photos into a new collection to publish them.",
+        show(path),
+        former
+    )
+}
+
 pub(super) fn names<'a>(
     view: &CatalogView,
     photos: impl IntoIterator<Item = &'a i64>,
@@ -127,11 +135,8 @@ pub(super) fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         ));
     }
     for (_, path, former) in plan::blocked_lists(view) {
-        done.blocked_lists.push(format!(
-            "{} has the id of an earlier {} list, so nothing is published from it. Move its photos into a new collection to publish them.",
-            show(&path),
-            former
-        ));
+        done.blocked_lists
+            .push(blocked_list_message(&path, &former));
     }
     for (name, names) in plan::duplicate_lists(view) {
         done.duplicate_lists.push(format!(

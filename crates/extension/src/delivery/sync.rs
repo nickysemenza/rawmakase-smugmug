@@ -43,6 +43,35 @@ pub(super) enum Job {
     Publish(i64),
 }
 
+fn read_and_observe<E>(
+    ledger: &dyn Ledger,
+    mut read_settled: impl FnMut() -> Result<CatalogView, E>,
+    on_doubts: impl FnOnce(String) -> E,
+    on_observe: impl FnOnce(String) -> E,
+) -> Result<CatalogView, E> {
+    for attempt in 0..collections::MAX_STALE_RETRIES {
+        let view = read_settled()?;
+        let doubts = plan::list_doubts(&view);
+        if !doubts.is_empty() {
+            return Err(on_doubts(plan::list_doubt_message(&doubts)));
+        }
+        let observed = plan::observe(&view);
+        if !plan::has_changes(&view.remembered, &observed) {
+            return Ok(view);
+        }
+        match collections::observe(ledger, view) {
+            Ok(view) => return Ok(view),
+            Err(collections::ObserveError::Stale(_))
+                if attempt + 1 < collections::MAX_STALE_RETRIES =>
+            {
+                collections::stale_backoff(attempt);
+            }
+            Err(e) => return Err(on_observe(e.into_message())),
+        }
+    }
+    Err(on_observe(collections::OTHER_CATALOG.into()))
+}
+
 impl Shared {
     /// Sends what the collections asked for this photo when the export began.
     pub(super) fn sync(
@@ -63,9 +92,10 @@ impl Shared {
             .filter(|c| images.is_some_and(|images| images.contains(&c.image)))
             .map(Job::Replace)
             .collect();
-        let wanted = sync.work.publish.iter();
         jobs.extend(
-            wanted
+            sync.work
+                .publish
+                .iter()
                 .filter(|(_, photos)| photos.contains(id))
                 .map(|(collection, _)| Job::Publish(*collection)),
         );
@@ -102,39 +132,29 @@ impl Shared {
                 "another catalog is open now, nothing was sent",
             ));
         }
-        let (ledger, catalog) = (&*self.ledger, &sync.catalog);
-        for attempt in 0..collections::MAX_STALE_RETRIES {
-            let view = collections::settled(ledger, catalog, LONG_REFRESH_TIME, &self.stop);
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(SmugError::Cancelled.into());
-            }
-            let view = view.map_err(Stop::unread)?.ok_or_else(|| {
-                Stop::failed("the catalog changed, nothing was sent; refresh, then export again")
-            })?;
-            let doubts = plan::list_doubts(&view);
-            if !doubts.is_empty() {
-                return Err(Stop::failed(plan::list_doubt_message(&doubts)));
-            }
-            let observed = plan::observe(&view);
-            if !plan::has_changes(&view.remembered, &observed) {
-                let work = plan::work(&view);
-                return Ok((view, work));
-            }
-            match collections::observe(ledger, view) {
-                Ok(view) => {
-                    let work = plan::work(&view);
-                    return Ok((view, work));
+        let view = read_and_observe(
+            &*self.ledger,
+            || {
+                let view = collections::settled(
+                    &*self.ledger,
+                    &sync.catalog,
+                    LONG_REFRESH_TIME,
+                    &self.stop,
+                );
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(SmugError::Cancelled.into());
                 }
-                Err(collections::ObserveError::Stale(_))
-                    if attempt + 1 < collections::MAX_STALE_RETRIES =>
-                {
-                    collections::stale_backoff(attempt);
-                    continue;
-                }
-                Err(e) => return Err(Stop::failed(e.into_message())),
-            }
-        }
-        Err(Stop::failed(collections::OTHER_CATALOG))
+                view.map_err(Stop::unread)?.ok_or_else(|| {
+                    Stop::failed(
+                        "the catalog changed, nothing was sent; refresh, then export again",
+                    )
+                })
+            },
+            Stop::failed,
+            Stop::failed,
+        )?;
+        let work = plan::work(&view);
+        Ok((view, work))
     }
 }
 
@@ -150,41 +170,22 @@ impl Destination {
         let setup = |why: String| RemoteError::new(ErrorCode::NeedsSetup, why);
         let app = (self.app)(cx.data_dir());
         let catalog = app.catalog().map_err(unavailable)?;
-        let mut observed = None;
-        for attempt in 0..collections::MAX_STALE_RETRIES {
-            // The refresh after the last export may be changing the collections.
-            let view = collections::settled(ledger, &catalog, REFRESH_TIME, cx.cancel_flag())
-                .map_err(|e| unavailable(format!("couldn't read the catalog: {e}")))?;
-            if cx.is_cancelled() {
-                return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
-            }
-            let view = view.ok_or_else(|| {
-                setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
-            })?;
-            let doubts = plan::list_doubts(&view);
-            if !doubts.is_empty() {
-                return Err(setup(plan::list_doubt_message(&doubts)));
-            }
-            let now = plan::observe(&view);
-            if !plan::has_changes(&view.remembered, &now) {
-                observed = Some(view);
-                break;
-            }
-            match collections::observe(ledger, view) {
-                Ok(view) => {
-                    observed = Some(view);
-                    break;
+        let view = read_and_observe(
+            ledger,
+            || {
+                // The refresh after the last export may be changing the collections.
+                let view = collections::settled(ledger, &catalog, REFRESH_TIME, cx.cancel_flag())
+                    .map_err(|e| unavailable(format!("couldn't read the catalog: {e}")))?;
+                if cx.is_cancelled() {
+                    return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
                 }
-                Err(collections::ObserveError::Stale(_))
-                    if attempt + 1 < collections::MAX_STALE_RETRIES =>
-                {
-                    collections::stale_backoff(attempt);
-                    continue;
-                }
-                Err(e) => return Err(unavailable(e.into_message())),
-            }
-        }
-        let view = observed.ok_or_else(|| unavailable(collections::OTHER_CATALOG.into()))?;
+                view.ok_or_else(|| {
+                    setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
+                })
+            },
+            setup,
+            unavailable,
+        )?;
         let albums = client.albums(cx.cancel_flag()).map_err(smug_begin_error)?;
         Ok(Box::new(Galleries {
             app,

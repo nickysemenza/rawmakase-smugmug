@@ -2,10 +2,10 @@
 use super::gate::Effect;
 use super::queue::{Shared, Stop, StopKind};
 use super::sync::Galleries;
-use super::{check_account, smug_begin_error};
+use super::{check_account, lock, smug_begin_error};
 use crate::collections;
 use crate::galleries::{self, Place, Problem, show};
-use contract::{Album, Ledger, SmugError, SmugMug};
+use contract::{Album, Ledger, LedgerError, SmugError, SmugMug};
 use rawmakase_extension::{ErrorCode, RemoteError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +18,7 @@ impl Shared {
         collection: i64,
     ) -> Result<Album, Stop> {
         let path = &sync.work.places[&collection];
-        let mut created = self.lock_of(&sync.created);
+        let mut created = lock(&sync.created);
         if let Some(made) = created.get(&collection).cloned() {
             return made.map_err(Stop::failed);
         }
@@ -33,34 +33,7 @@ impl Shared {
                 .map_err(stop_to_problem)
         };
         let keep = |album: &Album, creation| {
-            for attempt in 0..collections::MAX_STALE_RETRIES {
-                match self.gate(photo_uuid, Effect::Link { collection }) {
-                    Ok(Some(gate)) => {
-                        match self.ledger.link(
-                            &gate.catalog,
-                            gate.revision,
-                            Some(&gate.fingerprint),
-                            collection,
-                            &album.uri,
-                            path,
-                            Some(creation),
-                            Some(&self.member),
-                        ) {
-                            Ok(_) => return Ok(()),
-                            Err(e)
-                                if collections::is_retryable(&e)
-                                    && attempt + 1 < collections::MAX_STALE_RETRIES =>
-                            {
-                                collections::stale_backoff(attempt);
-                                continue;
-                            }
-                            Err(_) => return self.ledger.settle_creation(creation, true),
-                        }
-                    }
-                    _ => return self.ledger.settle_creation(creation, true),
-                }
-            }
-            self.ledger.settle_creation(creation, true)
+            self.link_created_gallery(photo_uuid, collection, path, album, creation)
         };
         let made = galleries::create(
             &*self.client,
@@ -84,6 +57,43 @@ impl Shared {
         };
         created.insert(collection, result);
         stop
+    }
+
+    fn link_created_gallery(
+        &self,
+        photo_uuid: &str,
+        collection: i64,
+        path: &[String],
+        album: &Album,
+        creation: i64,
+    ) -> Result<(), LedgerError> {
+        for attempt in 0..collections::MAX_STALE_RETRIES {
+            match self.gate(photo_uuid, Effect::Link { collection }) {
+                Ok(Some(gate)) => {
+                    match self.ledger.link(
+                        &gate.catalog,
+                        gate.revision,
+                        Some(&gate.fingerprint),
+                        collection,
+                        &album.uri,
+                        path,
+                        Some(creation),
+                        Some(&self.member),
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(e)
+                            if collections::is_retryable(&e)
+                                && attempt + 1 < collections::MAX_STALE_RETRIES =>
+                        {
+                            collections::stale_backoff(attempt);
+                        }
+                        Err(_) => return self.ledger.settle_creation(creation, true),
+                    }
+                }
+                _ => return self.ledger.settle_creation(creation, true),
+            }
+        }
+        self.ledger.settle_creation(creation, true)
     }
 }
 
@@ -127,23 +137,21 @@ pub(super) fn match_or_create_album(
             Some(creation) => Err(begin_error(galleries::unsettled(creation))),
         }
     };
-    let by_url: Vec<&Album> = albums
-        .iter()
-        .filter(|a| urls_match(&a.url, gallery))
-        .collect();
-    if by_url.len() == 1 {
-        return settled(by_url[0]);
-    }
-    if by_url.len() > 1 {
-        return Err(ambiguous_error(gallery, &by_url));
-    }
-
-    let by_name: Vec<&Album> = albums.iter().filter(|a| a.name.trim() == gallery).collect();
-    if by_name.len() == 1 {
-        return settled(by_name[0]);
-    }
-    if by_name.len() > 1 {
-        return Err(ambiguous_error(gallery, &by_name));
+    for matches in [
+        albums
+            .iter()
+            .filter(|a| urls_match(&a.url, gallery))
+            .collect::<Vec<_>>(),
+        albums
+            .iter()
+            .filter(|a| a.name.trim() == gallery)
+            .collect::<Vec<_>>(),
+    ] {
+        match matches.as_slice() {
+            [one] => return settled(one),
+            [_, _, ..] => return Err(ambiguous_error(gallery, &matches)),
+            [] => {}
+        }
     }
 
     if looks_like_url(gallery) {
@@ -153,24 +161,7 @@ pub(super) fn match_or_create_album(
         ));
     }
     if create {
-        let top = client.top_folder(stop).map_err(smug_begin_error)?;
-        let make = || client.create_gallery(&top, gallery, stop);
-        let place = Place {
-            parent: &top,
-            name: gallery,
-            folder: false,
-            shown: gallery,
-        };
-        let gate = || {
-            if stop.load(Ordering::SeqCst) {
-                return Err(Problem::Smug(SmugError::Cancelled));
-            }
-            check_account(ledger, member)
-                .map(|()| None)
-                .map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
-        };
-        let keep = |_: &Album, id| ledger.settle_creation(id, true);
-        return galleries::claimed(ledger, place, member, gate, make, keep).map_err(begin_error);
+        return create_top_gallery(gallery, client, ledger, member, stop);
     }
     Err(RemoteError::new(
         ErrorCode::InvalidRequest,
@@ -180,14 +171,41 @@ pub(super) fn match_or_create_album(
     ))
 }
 
+fn create_top_gallery(
+    gallery: &str,
+    client: &dyn SmugMug,
+    ledger: &dyn Ledger,
+    member: &str,
+    stop: &AtomicBool,
+) -> Result<Album, RemoteError> {
+    let top = client.top_folder(stop).map_err(smug_begin_error)?;
+    let make = || client.create_gallery(&top, gallery, stop);
+    let place = Place {
+        parent: &top,
+        name: gallery,
+        folder: false,
+        shown: gallery,
+    };
+    let gate = || {
+        if stop.load(Ordering::SeqCst) {
+            return Err(Problem::Smug(SmugError::Cancelled));
+        }
+        check_account(ledger, member)
+            .map(|()| None)
+            .map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
+    };
+    let keep = |_: &Album, id| ledger.settle_creation(id, true);
+    galleries::claimed(ledger, place, member, gate, make, keep).map_err(begin_error)
+}
+
 fn ambiguous_error(gallery: &str, matches: &[&Album]) -> RemoteError {
-    let listed: Vec<String> = matches
+    let listed: Vec<&str> = matches
         .iter()
         .map(|a| {
             if a.url.is_empty() {
-                a.uri.clone()
+                a.uri.as_str()
             } else {
-                a.url.clone()
+                a.url.as_str()
             }
         })
         .collect();
@@ -206,19 +224,16 @@ fn looks_like_url(s: &str) -> bool {
 }
 
 fn urls_match(album_url: &str, input: &str) -> bool {
-    if !looks_like_url(input) || !looks_like_url(album_url) {
-        return false;
-    }
-    normalize_url(album_url) == normalize_url(input)
+    looks_like_url(input)
+        && looks_like_url(album_url)
+        && normalize_url(album_url) == normalize_url(input)
 }
 
 fn normalize_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    let rest = ["https://", "HTTPS://", "http://", "HTTP://"]
+        .into_iter()
+        .find_map(|p| trimmed.strip_prefix(p))
         .unwrap_or(trimmed);
     match rest.split_once('/') {
         Some((host, path)) => format!("{}/{}", host.to_ascii_lowercase(), path),
