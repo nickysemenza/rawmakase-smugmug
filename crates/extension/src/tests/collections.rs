@@ -497,3 +497,32 @@ fn an_edit_being_saved_is_waited_for() {
     wait_until_ready(&app, &AtomicBool::new(false)).unwrap();
     assert_eq!(app.0.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn the_import_starts_out_with_the_open_catalog() {
+    let h = Harness::new();
+    let open_in_app = |catalog: &str| {
+        let session = json!({"last_path": catalog}).to_string();
+        std::fs::write(h.data_dir.path().join("session.json"), session).unwrap();
+    };
+    let shown =
+        |controls: &[Control]| match &find_control(controls, "rawmakase-catalog").unwrap().kind {
+            ControlKind::File { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        };
+    let reopened = || shown(&h.host.open_panel(PANEL_ID).unwrap());
+    let choose = |path: Value| {
+        h.host.change(PANEL_ID, "rawmakase-catalog", path).unwrap();
+    };
+    assert_eq!(reopened(), None);
+    open_in_app("/a.rawmakase");
+    assert_eq!(reopened().as_deref(), Some("/a.rawmakase"));
+    open_in_app("/b.rawmakase");
+    assert_eq!(reopened().as_deref(), Some("/b.rawmakase"));
+    // The person's own choice stays until they clear it.
+    choose(json!("/mine.rawmakase"));
+    assert_eq!(reopened().as_deref(), Some("/mine.rawmakase"));
+    choose(Value::Null);
+    assert_eq!(reopened().as_deref(), Some("/b.rawmakase"));
+    h.host.finish().unwrap();
+}

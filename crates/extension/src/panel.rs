@@ -105,7 +105,9 @@ pub(crate) struct PanelState {
     refreshed: Option<Result<String, String>>,
 
     lightroom_path: Option<PathBuf>,
+    /// The open catalog, unless the person chose another.
     rawmakase_path: Option<PathBuf>,
+    rawmakase_chosen: bool,
     job: Option<ImportJob>,
     /// The last check's pair and outcome; Import is enabled only when this matches
     /// the currently selected pair, has no blocking error, and unsettled is known empty.
@@ -599,6 +601,14 @@ impl Panel for AccountPanel {
                 Err(e) => state.account_error = Some(e.to_string()),
             }
         }
+        if !state.rawmakase_chosen && state.job.is_none() {
+            let open = (self.0.app)(cx.data_dir()).catalog().ok();
+            if state.rawmakase_path != open {
+                state.rawmakase_path = open;
+                state.import_result = None;
+                state.import_error = None;
+            }
+        }
         Ok(self.0.render(&state))
     }
 
@@ -616,6 +626,9 @@ impl Panel for AccountPanel {
             _ => return Err(invalid(format!("{control} expects a file path"))),
         };
         let mut state = self.0.lock();
+        if control == CTRL_RAWMAKASE {
+            state.rawmakase_chosen = path.is_some();
+        }
         let chosen = match control {
             CTRL_LIGHTROOM => &mut state.lightroom_path,
             CTRL_RAWMAKASE => &mut state.rawmakase_path,

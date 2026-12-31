@@ -700,7 +700,8 @@ impl Harness {
                 opener_urls.lock().unwrap().push(url.to_string());
                 Ok(())
             }),
-            Arc::new(|data_dir| Arc::new(AppControl::new(data_dir))),
+            // The app's own folder is the harness's data folder.
+            Arc::new(|dir| Arc::new(AppControl::new(&dir.join("extension-data/id")))),
         );
 
         let host =
