@@ -14,7 +14,7 @@ contract.workspace = true
 futures = "0.3"
 percent-encoding = "2.3.2"
 serde_json.workspace = true
-smugmug_api = { package = "smugmug", git = "https://github.com/nickysemenza/smugmug_rs", rev = "5d502c150b548c2e1c3c2917b8c2049f9c884bf4" }
+smugmug_api = { package = "smugmug", git = "https://github.com/nickysemenza/smugmug_rs", rev = "58358818956c50aa06070b376f0810e870b5b014" }
 tokio = { version = "1", features = ["rt", "time", "fs", "io-util"] }
 
 [dev-dependencies]

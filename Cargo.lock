@@ -1571,7 +1571,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "smugmug"
 version = "0.11.0"
-source = "git+https://github.com/nickysemenza/smugmug_rs?rev=5d502c150b548c2e1c3c2917b8c2049f9c884bf4#5d502c150b548c2e1c3c2917b8c2049f9c884bf4"
+source = "git+https://github.com/nickysemenza/smugmug_rs?rev=58358818956c50aa06070b376f0810e870b5b014#58358818956c50aa06070b376f0810e870b5b014"
 dependencies = [
  "async-stream",
  "base64",
