@@ -15,7 +15,7 @@ use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use crate::snapshot;
 use crate::{AppFactory, LedgerFactory, SmugFactory, read_api_key};
-use contract::{Album, Ledger, SmugError, SmugMug};
+use contract::{Album, Ledger, LedgerError, SmugError, SmugMug};
 use gallery::match_or_create_album;
 use queue::{Shared, THREADS};
 use rawmakase_extension::protocol::method::{ExportBegin, ExportEnd, ExportEnded, ExportFile};
@@ -330,16 +330,28 @@ impl Destination {
     }
 }
 
+pub(super) enum AccountError {
+    WrongOwner(RemoteError),
+    Unread(LedgerError),
+}
+
+impl AccountError {
+    fn into_remote(self) -> RemoteError {
+        match self {
+            Self::WrongOwner(err) => err,
+            Self::Unread(e) => RemoteError::new(
+                ErrorCode::Unavailable,
+                format!("couldn't read the record: {e}"),
+            ),
+        }
+    }
+}
+
 /// Fails if the record is of another member's galleries, without claiming it.
-pub(super) fn check_account(ledger: &dyn Ledger, member: &str) -> Result<(), RemoteError> {
-    let owner = ledger.owner().map_err(|e| {
-        RemoteError::new(
-            ErrorCode::Unavailable,
-            format!("couldn't read the record: {e}"),
-        )
-    })?;
+pub(super) fn check_account(ledger: &dyn Ledger, member: &str) -> Result<(), AccountError> {
+    let owner = ledger.owner().map_err(AccountError::Unread)?;
     match owner {
-        Some(owner) if owner != member => Err(not_theirs(&owner, member)),
+        Some(owner) if owner != member => Err(AccountError::WrongOwner(not_theirs(&owner, member))),
         _ => Ok(()),
     }
 }
@@ -352,7 +364,7 @@ pub(crate) fn same_account(
     stop: &AtomicBool,
 ) -> Result<String, RemoteError> {
     let member = client.whoami(stop).map_err(smug_begin_error)?;
-    check_account(ledger, &member)?;
+    check_account(ledger, &member).map_err(AccountError::into_remote)?;
     Ok(member)
 }
 

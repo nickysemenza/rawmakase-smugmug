@@ -2,7 +2,7 @@
 use super::queue::{Shared, Stop, StopKind, blocked};
 use super::send::already_there;
 use super::sync::Galleries;
-use super::{Action, check_account};
+use super::{AccountError, Action, check_account};
 use crate::collections;
 use crate::plan::Work;
 use contract::{
@@ -53,8 +53,10 @@ impl Shared {
         if self.stop.load(Ordering::Relaxed) {
             return Err(SmugError::Cancelled.into());
         }
-        check_account(&*self.ledger, &self.member)
-            .map_err(|e| Stop::new(StopKind::Auth, e.message))?;
+        check_account(&*self.ledger, &self.member).map_err(|e| match e {
+            AccountError::WrongOwner(err) => Stop::new(StopKind::Auth, err.message),
+            AccountError::Unread(e) => Stop::unread(e),
+        })?;
         if let Effect::Replace { image } = effect {
             self.check_order(image)?;
         }

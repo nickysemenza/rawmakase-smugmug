@@ -80,6 +80,7 @@ type FindFn =
     Arc<dyn Fn(&str, &str, &AtomicBool) -> Result<Vec<FoundImage>, SmugError> + Send + Sync>;
 type ImportFn =
     Arc<dyn Fn(&Path, &Path, Option<&str>) -> Result<MatchReport, LedgerError> + Send + Sync>;
+type OwnerFn = Arc<dyn Fn() -> Result<Option<String>, LedgerError> + Send + Sync>;
 type BeforeObserveFn = Arc<dyn Fn() + Send + Sync>;
 
 struct FakeSmug {
@@ -434,6 +435,7 @@ struct FakeLedger {
     unsettled_err: Mutex<Option<String>>,
     copies_err: Mutex<Option<String>>,
     import_fn: Mutex<Option<ImportFn>>,
+    owner_fn: Mutex<Option<OwnerFn>>,
     import_calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
     before_observe: Mutex<Option<BeforeObserveFn>>,
     stale_observe_hits: AtomicUsize,
@@ -485,6 +487,7 @@ impl FakeLedger {
             unsettled_err: Mutex::default(),
             copies_err: Mutex::default(),
             import_fn: Mutex::default(),
+            owner_fn: Mutex::default(),
             import_calls: Mutex::default(),
             before_observe: Mutex::default(),
             stale_observe_hits: AtomicUsize::default(),
@@ -551,6 +554,13 @@ impl FakeLedger {
         + 'static,
     ) {
         *self.import_fn.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn on_owner(
+        &self,
+        f: impl Fn() -> Result<Option<String>, LedgerError> + Send + Sync + 'static,
+    ) {
+        *self.owner_fn.lock().unwrap() = Some(Arc::new(f));
     }
 
     fn on_before_observe(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -780,7 +790,11 @@ impl Ledger for FakeLedger {
     }
 
     fn owner(&self) -> Result<Option<String>, LedgerError> {
-        self.store.owner()
+        let cb = self.owner_fn.lock().unwrap().clone();
+        match cb {
+            Some(f) => f(),
+            None => self.store.owner(),
+        }
     }
 
     fn claim_owner(&self, member: &str) -> Result<String, LedgerError> {

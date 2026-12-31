@@ -1,7 +1,7 @@
 //! Delivery lifecycle: upload/replace claims, retries, packing, concurrency, cancel,
 //! locking, format filter, gallery lookup, export timestamps, ordering, and redaction.
 use super::collections::{EDITED, TRIP};
-use super::sync::{put, sends, sync, synced};
+use super::sync::{collection, put, sends, sync, synced};
 use super::*;
 use crate::collections::refresh;
 use contract::safe_url;
@@ -1632,4 +1632,177 @@ fn an_export_that_never_started_claims_no_account() {
     let h = Harness::new();
     assert!(h.begin(1, json!({"action": "Sync galleries"})).is_err());
     assert_eq!(h.ledger.claim_owner("intended").unwrap(), "intended");
+}
+
+#[test]
+fn transient_record_read_error_fails_only_that_file_not_as_sign_in() {
+    // 1. Transient owner() read error during Add to gallery fails only file 0,
+    // writes no claim, uploads nothing for file 0, and lets file 1 succeed.
+    let h = Harness::with_trip();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (failed_tx, failed_rx) = mpsc::channel();
+    let failed_tx = Mutex::new(Some(failed_tx));
+    let calls_c = calls.clone();
+    h.ledger.on_owner(move || {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 2 {
+            if let Some(tx) = failed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return Err("sqlite busy".into());
+        }
+        Ok(Some("nicky".into()))
+    });
+
+    h.begin(2, add_to("Trip")).unwrap();
+    h.file(0, "one.jpg", Some("u1")).unwrap();
+    failed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Wait briefly so worker finishes recording file 0 before file 1 enters the queue.
+    std::thread::sleep(Duration::from_millis(30));
+    h.file(1, "two.jpg", Some("u2")).unwrap();
+    let ended = h.end(2, false).unwrap();
+
+    assert_eq!(uploads(&h), 1, "only file 1 should upload");
+    assert!(h.ledger.unsettled_list().is_empty());
+    assert!(h.ledger.copies_of("u1").unwrap().is_empty());
+    assert_eq!(h.ledger.copies_of("u2").unwrap().len(), 1);
+    let r0 = ended.files.iter().find(|f| f.index == 0).unwrap();
+    assert_eq!(r0.result, Sent::Failed);
+    let msg0 = file_msg(r0).to_ascii_lowercase();
+    assert!(
+        msg0.contains("record") && msg0.contains("sqlite busy"),
+        "expected record read error, got: {msg0}"
+    );
+    assert!(
+        !msg0.contains("sign in") && !msg0.contains("sign-in"),
+        "must not report record read error as sign-in: {msg0}"
+    );
+    assert!(
+        ended
+            .files
+            .iter()
+            .find(|f| f.index == 1)
+            .is_none_or(|f| f.result == Sent::Sent),
+        "file 1 should succeed: {:?}",
+        ended.files
+    );
+    h.host.finish().unwrap();
+
+    // 2. Transient owner() read error during Sync gallery creation fails only that photo,
+    // does not report a sign-in error, and lets the next photo create and upload.
+    let (h2, app2) = synced();
+    collection(&app2, "collection", "Meadow", "SmugMug");
+    put(&app2, "Meadow", 3);
+    put(&app2, "Meadow", 4);
+    refresh(&*app2, &*h2.ledger).unwrap();
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let (failed_tx2, failed_rx2) = mpsc::channel();
+    let failed_tx2 = Mutex::new(Some(failed_tx2));
+    let calls2_c = calls2.clone();
+    h2.ledger.on_owner(move || {
+        let n = calls2_c.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 2 {
+            if let Some(tx) = failed_tx2.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return Err("sqlite busy".into());
+        }
+        Ok(Some("nicky".into()))
+    });
+
+    h2.begin(2, json!({"action": "Sync galleries"})).unwrap();
+    h2.file(0, "3.jpg", Some("u3")).unwrap();
+    failed_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    h2.file(1, "4.jpg", Some("u4")).unwrap();
+    let ended2 = h2.end(2, false).unwrap();
+
+    let r0 = ended2.files.iter().find(|f| f.index == 0).unwrap();
+    assert_eq!(r0.result, Sent::Failed);
+    let msg0 = file_msg(r0).to_ascii_lowercase();
+    assert!(
+        msg0.contains("record") && msg0.contains("sqlite busy"),
+        "expected record read error in gallery_of, got: {msg0}"
+    );
+    assert!(
+        !msg0.contains("sign in") && !msg0.contains("sign-in"),
+        "must not report gallery_of record read error as sign-in: {msg0}"
+    );
+    assert!(
+        ended2
+            .files
+            .iter()
+            .find(|f| f.index == 1)
+            .is_none_or(|f| f.result == Sent::Sent),
+        "photo 4 should still succeed: {:?}",
+        ended2.files
+    );
+    assert_eq!(h2.smug.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(uploads(&h2), 1);
+    assert!(h2.ledger.unsettled_list().is_empty());
+    h2.host.finish().unwrap();
+
+    // 3. Record read error during Add to gallery's create_top_gallery reports Unavailable,
+    // not NeedsSetup / sign-in.
+    let h3 = Harness::new();
+    let calls3 = Arc::new(AtomicUsize::new(0));
+    let calls3_c = calls3.clone();
+    h3.ledger.on_owner(move || {
+        let n = calls3_c.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 2 {
+            return Err("sqlite busy".into());
+        }
+        Ok(Some("nicky".into()))
+    });
+    let err = h3
+        .begin(
+            1,
+            json!({"action": "Add to gallery", "gallery": "Canyon", "create-gallery": true}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable, "{err:?}");
+    let msg = err.message.to_ascii_lowercase();
+    assert!(
+        msg.contains("record") && msg.contains("sqlite busy"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("sign in") && !msg.contains("sign-in"),
+        "{msg}"
+    );
+    assert_eq!(h3.smug.create_calls.load(Ordering::SeqCst), 0);
+    h3.host.finish().unwrap();
+
+    // 4. An actual wrong-owner mismatch during a send still halts the whole export.
+    let h4 = Harness::with_trip();
+    let calls4 = Arc::new(AtomicUsize::new(0));
+    let (mismatch_tx, mismatch_rx) = mpsc::channel();
+    let mismatch_tx = Mutex::new(Some(mismatch_tx));
+    let calls4_c = calls4.clone();
+    h4.ledger.on_owner(move || {
+        let n = calls4_c.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            Ok(None)
+        } else {
+            if let Some(tx) = mismatch_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(Some("other".into()))
+        }
+    });
+    h4.begin(2, add_to("Trip")).unwrap();
+    h4.file(0, "one.jpg", Some("u1")).unwrap();
+    mismatch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    h4.file(1, "two.jpg", Some("u2")).unwrap();
+    let ended4 = h4.end(2, false).unwrap();
+    assert_eq!(uploads(&h4), 0);
+    assert_eq!(ended4.files.len(), 2);
+    for f in &ended4.files {
+        assert_eq!(f.result, Sent::Failed);
+        assert!(file_msg(f).contains("belong to other"), "{f:?}");
+    }
+    // Because export halted on file 0, file 1 didn't even call owner() a 3rd time.
+    assert_eq!(calls4.load(Ordering::SeqCst), 2);
+    h4.host.finish().unwrap();
 }

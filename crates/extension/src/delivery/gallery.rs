@@ -2,7 +2,7 @@
 use super::gate::Effect;
 use super::queue::{Shared, Stop, StopKind};
 use super::sync::Galleries;
-use super::{check_account, lock, smug_begin_error};
+use super::{AccountError, check_account, lock, smug_begin_error};
 use crate::collections;
 use crate::galleries::{self, Place, Problem, show};
 use contract::{Album, Ledger, LedgerError, SmugError, SmugMug};
@@ -192,7 +192,10 @@ fn create_top_gallery(
         }
         check_account(ledger, member)
             .map(|()| None)
-            .map_err(|e| Problem::Smug(SmugError::Auth(e.message)))
+            .map_err(|e| match e {
+                AccountError::WrongOwner(err) => Problem::Smug(SmugError::Auth(err.message)),
+                AccountError::Unread(e) => Problem::Gated(format!("couldn't read the record: {e}")),
+            })
     };
     let keep = |_: &Album, id| ledger.settle_creation(id, true);
     galleries::claimed(ledger, place, member, gate, make, keep).map_err(begin_error)
