@@ -68,6 +68,8 @@ pub struct FoundImage {
     pub md5: String,
     /// SmugMug is still processing this image.
     pub processing: bool,
+    /// Its file name on SmugMug; empty if it didn't say.
+    pub name: String,
 }
 
 /// An error says whether trying again is safe.
@@ -371,6 +373,7 @@ pub struct CatalogView {
     /// File names of the photos in `uuids`, by id. A virtual copy's ends with
     /// its copy name in brackets.
     pub names: BTreeMap<i64, String>,
+    /// Every gallery with a recorded copy or path, so some have no photos.
     pub galleries: Vec<Gallery>,
     /// Every collection, by id.
     pub collections: BTreeMap<i64, CollectionEntry>,
