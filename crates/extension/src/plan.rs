@@ -233,7 +233,6 @@ pub(crate) fn is_other(view: &CatalogView) -> bool {
 pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     known.links.retain(|id, _| !now.gone.contains(id));
     known.aside.retain(|id, _| !now.gone.contains(id));
-    known.lists.retain(|_, id| !now.gone.contains(id));
     for (id, photos) in &now.released {
         if let Some(aside) = known.aside.get_mut(id) {
             aside.retain(|p| !photos.contains(p));
@@ -265,12 +264,7 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     let known_in = |id: Option<i64>| id.and_then(|id| known.list_known.get(&id)).unwrap_or(&none);
     let mut now = Observed::default();
 
-    let remembered = known
-        .links
-        .keys()
-        .chain(known.aside.keys())
-        .chain(known.list_known.keys())
-        .chain(known.lists.values());
+    let remembered = known.links.keys().chain(known.aside.keys());
     for id in remembered {
         if !view.collections.contains_key(id) {
             now.gone.insert(*id);
@@ -295,10 +289,12 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
         }
     }
     let places = places(view);
+    let mut taken_in = Photos::new();
     for &collection in places.keys() {
         let photos = unpublished(view, collection, known.links.get(&collection));
         let aside = &photos & &fresh_never;
         if !aside.is_empty() {
+            taken_in.extend(&aside);
             now.aside.insert(collection, aside);
         }
     }
@@ -320,6 +316,19 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     for id in [edited, new, never].into_iter().flatten() {
         if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
             now.list_known.insert(id, photos.clone());
+        }
+    }
+    // One set aside before it is in any gallery's collection stays news, so it
+    // holds for the gallery it joins later.
+    if let Some(photos) = never.and_then(|id| now.list_known.get_mut(&id)) {
+        photos.retain(|p| !fresh_never.contains(p) || taken_in.contains(p));
+    }
+    // Undo can bring back a deleted list as it was.
+    for id in known.lists.values() {
+        if let Some(photos) = known.list_known.get(id)
+            && !view.collections.contains_key(id)
+        {
+            now.list_known.insert(*id, photos.clone());
         }
     }
     now

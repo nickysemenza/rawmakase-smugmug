@@ -1307,7 +1307,7 @@ impl Destination {
             let view = view.ok_or_else(|| {
                 setup("refresh first with Extensions > Refresh SmugMug Collections, then check Needs publishing before you export".into())
             })?;
-            match collections::observe_once(ledger, view) {
+            match collections::observe(ledger, view) {
                 Ok(view) => {
                     observed = Some(view);
                     break;

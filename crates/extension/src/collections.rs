@@ -232,7 +232,7 @@ impl ObserveError {
 
 /// Records what the person changed in the collections since the last look,
 /// refusing in the same transaction if the remembered revision or catalog moved.
-pub(crate) fn observe_once(
+pub(crate) fn observe(
     ledger: &dyn Ledger,
     mut view: CatalogView,
 ) -> Result<CatalogView, ObserveError> {
@@ -254,16 +254,6 @@ pub(crate) fn observe_once(
     plan::apply_observed(&mut view.remembered, now);
     view.remembered.revision = rev;
     Ok(view)
-}
-
-/// Records what the person changed in the collections since the last look.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn observe(
-    ledger: &dyn Ledger,
-    _path: &Path,
-    view: CatalogView,
-) -> Result<CatalogView, String> {
-    observe_once(ledger, view).map_err(ObserveError::into_message)
 }
 
 /// Brings the collections up to date. Running it again finishes what an earlier
@@ -327,7 +317,7 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
             marked: BTreeSet::new(),
         };
     }
-    let view = observe_once(ledger, view)?;
+    let view = observe(ledger, view)?;
     let mut rev = ledger
         .ready(&view.id, view.remembered.revision, None)
         .map_err(ledger_err)?;

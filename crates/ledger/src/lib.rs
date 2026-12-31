@@ -266,40 +266,28 @@ fn lately_there(
     image: &str,
     exclude_photo: Option<&str>,
 ) -> rusqlite::Result<Option<PublishedCopy>> {
-    let since = unix_now() - LISTING_LAG;
-    if let Some(photo_uuid) = exclude_photo {
-        tx.query_row(
-            &format!(
-                "SELECT {COPY_COLUMNS}
-                 FROM sends s JOIN published_copies c ON c.image = s.image
-                 WHERE s.state = 'finished' AND s.album = ?1 AND s.file_md5 = ?2
-                   AND (s.settled > ?3 OR COALESCE(s.settled_at, s.started) > ?4)
-                   AND s.image <> ?5 AND c.photo_uuid <> ?6
-                   AND NOT EXISTS (SELECT 1 FROM sends later WHERE later.image = s.image
-                       AND later.state = 'finished' AND later.settled > s.settled)
-                 LIMIT 1"
-            ),
-            params![album, file_md5, listed, since, image, photo_uuid],
-            copy_from_row,
-        )
-        .optional()
-    } else {
-        tx.query_row(
-            &format!(
-                "SELECT {COPY_COLUMNS}
-                 FROM sends s JOIN published_copies c ON c.image = s.image
-                 WHERE s.state = 'finished' AND s.album = ?1 AND s.file_md5 = ?2
-                   AND (s.settled > ?3 OR COALESCE(s.settled_at, s.started) > ?4)
-                   AND s.image <> ?5
-                   AND NOT EXISTS (SELECT 1 FROM sends later WHERE later.image = s.image
-                       AND later.state = 'finished' AND later.settled > s.settled)
-                 LIMIT 1"
-            ),
-            params![album, file_md5, listed, since, image],
-            copy_from_row,
-        )
-        .optional()
-    }
+    tx.query_row(
+        &format!(
+            "SELECT {COPY_COLUMNS}
+             FROM sends s JOIN published_copies c ON c.image = s.image
+             WHERE s.state = 'finished' AND s.album = ?1 AND s.file_md5 = ?2
+               AND (s.settled > ?3 OR COALESCE(s.settled_at, s.started) > ?4)
+               AND s.image <> ?5 AND c.photo_uuid IS NOT ?6
+               AND NOT EXISTS (SELECT 1 FROM sends later WHERE later.image = s.image
+                   AND later.state = 'finished' AND later.settled > s.settled)
+             LIMIT 1"
+        ),
+        params![
+            album,
+            file_md5,
+            listed,
+            unix_now() - LISTING_LAG,
+            image,
+            exclude_photo
+        ],
+        copy_from_row,
+    )
+    .optional()
 }
 
 /// Writes a send down; its `id` is given here.
@@ -959,8 +947,6 @@ impl Ledger for Store {
         for &col in &observed.gone {
             tx.execute("DELETE FROM collection_links WHERE collection = ?1", [col])?;
             tx.execute("DELETE FROM set_aside WHERE collection = ?1", [col])?;
-            tx.execute("DELETE FROM list_known WHERE collection = ?1", [col])?;
-            tx.execute("DELETE FROM own_lists WHERE collection = ?1", [col])?;
         }
         for (col, album) in &canonical_links {
             insert_link(&tx, *col, album)?;

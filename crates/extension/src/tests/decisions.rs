@@ -283,7 +283,10 @@ fn an_export_that_read_too_early_leaves_the_history_alone() {
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[NEVER], vec![3]);
     assert_eq!(app.tree()[NEW], vec![3]);
-    let error = crate::collections::observe(&*h.ledger, &app.catalog, old).unwrap_err();
+    let error = crate::collections::observe(&*h.ledger, old)
+        .err()
+        .unwrap()
+        .into_message();
     let done = refresh(&*app, &*h.ledger).unwrap();
     let result = sync(&h, &[3]);
     assert!(

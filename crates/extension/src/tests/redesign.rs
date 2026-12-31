@@ -395,3 +395,36 @@ fn safe_url_strips_query_and_fragment_in_one_place() {
     assert_eq!(safe_url("?only=query"), None);
     assert_eq!(safe_url(""), None);
 }
+
+#[test]
+fn never_published_holds_for_a_gallery_the_photo_joins_later() {
+    let (h, app) = synced();
+    put(&app, "Never published", 3);
+    sync(&h, &[1]);
+    put(&app, "Trip", 3);
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+}
+
+#[test]
+fn a_list_that_was_deleted_and_brought_back_is_still_the_plugins() {
+    let (h, app) = synced();
+    put(&app, "Needs publishing", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    app.sql("UPDATE collections SET name='Foo' WHERE name='Needs publishing'");
+    put(&app, "Foo", 3);
+    app.sql(
+        "CREATE TABLE gone AS SELECT * FROM collections WHERE name='Foo';
+         CREATE TABLE gone_photos AS SELECT * FROM collection_photos
+             WHERE collection IN (SELECT id FROM gone);
+         DELETE FROM collection_photos WHERE collection IN (SELECT id FROM gone);
+         DELETE FROM collections WHERE name='Foo';",
+    );
+    sync(&h, &[1]);
+    app.sql(
+        "INSERT INTO collections SELECT * FROM gone;
+         INSERT INTO collection_photos SELECT * FROM gone_photos;",
+    );
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?} {result:?}", sends(&h));
+}
