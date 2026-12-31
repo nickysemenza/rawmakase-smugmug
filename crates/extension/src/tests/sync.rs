@@ -3,7 +3,7 @@ use super::collections::{EDITED, FakeApp, TRIP, serve, setup, upload};
 use super::*;
 use crate::collections::refresh;
 
-const NEW: &str = "SmugMug/Needs publishing";
+pub(super) const NEW: &str = "SmugMug/Needs publishing";
 pub(super) const NEVER: &str = "SmugMug/Never published";
 
 /// A harness whose app has photos 1 and 2 published in Trip, refreshed once.
@@ -242,7 +242,10 @@ fn an_unconfirmed_gallery_is_not_created_again_by_a_later_export() {
     let panel = h.host.open_panel(PANEL_ID).unwrap();
     assert!(has_section(&panel, "Unconfirmed galleries"));
     let button = format!("not-created-{}", pending[0].id);
-    let panel = h.host.click(PANEL_ID, &button).unwrap();
+    let before = count_panel_updates(&h.host.recorded());
+    h.host.click(PANEL_ID, &button).unwrap();
+    let recorded = h.host.wait_for(|r| count_panel_updates(r) > before);
+    let panel = latest_panel_update(&recorded).unwrap();
     assert!(!has_section(&panel, "Unconfirmed galleries"));
     *h.smug.create_album_fn.lock().unwrap() = None;
     assert_eq!(sync(&h, &[3])[0].0, Sent::Sent);
@@ -273,7 +276,21 @@ fn a_marked_photo_is_replaced_once_though_it_wasnt_edited() {
 #[test]
 fn only_the_copies_that_are_behind_are_replaced() {
     let (h, app) = synced();
-    upload(&h.ledger, "u1", "/api/v2/album/Best", "K9");
+    let best = Album {
+        name: "Best".into(),
+        ..album_at("/api/v2/album/Best")
+    };
+    let mark = h.ledger.store.mark().unwrap();
+    let sent = h
+        .ledger
+        .store
+        .begin_upload("u1", &best, "1.jpg", "k9", mark);
+    let image = RemoteImage {
+        uri: "/api/v2/image/K9".into(),
+        url: None,
+    };
+    let store = &h.ledger.store;
+    store.finish_upload(went(sent).id, &image).unwrap();
     app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
     let at = 1_798_682_400 + 5;
     h.ledger
@@ -383,7 +400,7 @@ fn a_restored_catalog_starts_over_and_publishes_nothing_by_itself() {
 #[test]
 fn another_members_galleries_are_not_synced() {
     let (h, _app) = synced();
-    h.ledger.owner("someone-else").unwrap();
+    h.ledger.claim_owner("someone-else").unwrap();
     let err = h.begin(1, json!({"action": "Sync galleries"})).unwrap_err();
     assert!(err.message.contains("someone-else"), "{err:?}");
     h.host.finish().unwrap();

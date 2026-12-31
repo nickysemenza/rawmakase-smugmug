@@ -1,6 +1,7 @@
 mod cases;
 mod collections;
 mod guards;
+mod rechecks;
 mod sync;
 
 use crate::collections::Control as AppControl;
@@ -12,7 +13,7 @@ use crate::{
 };
 use contract::{
     Album, ApiKey, CatalogId, CatalogView, Child, ChildKind, Claim, Creation, CreationClaim,
-    FoundImage, Held, Ledger, LedgerError, MatchReport, Observed, Privacy, PublishedCopy,
+    FoundImage, Held, Ledger, LedgerError, MatchReport, Observed, Placed, Privacy, PublishedCopy,
     RemoteImage, Saved, Sending, SmugError, SmugMug,
 };
 use md5::{Digest, Md5};
@@ -235,7 +236,7 @@ impl FakeSmug {
 }
 
 impl SmugMug for FakeSmug {
-    fn whoami(&self) -> Result<String, SmugError> {
+    fn whoami(&self, _: &AtomicBool) -> Result<String, SmugError> {
         Ok("nicky".into())
     }
 
@@ -594,8 +595,9 @@ impl Ledger for FakeLedger {
         catalog: &CatalogId,
         links: &BTreeMap<i64, String>,
         aside: &BTreeMap<i64, BTreeSet<i64>>,
+        lists: &BTreeMap<String, i64>,
     ) -> Result<(), LedgerError> {
-        self.store.seed(catalog, links, aside)
+        self.store.seed(catalog, links, aside, lists)
     }
 
     fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError> {
@@ -606,8 +608,17 @@ impl Ledger for FakeLedger {
         self.store.own(catalog, name, collection)
     }
 
-    fn ready(&self, catalog: &CatalogId, finished: bool) -> Result<(), LedgerError> {
+    fn ready(&self, catalog: &CatalogId, finished: Option<&Placed>) -> Result<(), LedgerError> {
         self.store.ready(catalog, finished)
+    }
+
+    fn placing(
+        &self,
+        catalog: &CatalogId,
+        list: i64,
+        photos: &BTreeSet<i64>,
+    ) -> Result<(), LedgerError> {
+        self.store.placing(catalog, list, photos)
     }
 
     fn link(
@@ -625,19 +636,12 @@ impl Ledger for FakeLedger {
         self.store.unmark(photo_uuid)
     }
 
-    fn is_member(
-        &self,
-        rawmakase: &Path,
-        collection: i64,
-        album: Option<&str>,
-        photo_uuid: &str,
-    ) -> Result<bool, LedgerError> {
-        self.store
-            .is_member(rawmakase, collection, album, photo_uuid)
+    fn owner(&self) -> Result<Option<String>, LedgerError> {
+        self.store.owner()
     }
 
-    fn owner(&self, member: &str) -> Result<String, LedgerError> {
-        self.store.owner(member)
+    fn claim_owner(&self, member: &str) -> Result<String, LedgerError> {
+        self.store.claim_owner(member)
     }
 
     fn begin_creation(
@@ -2003,12 +2007,19 @@ fn background_uploads_cap_at_three_and_same_photo_never_overlaps() {
             .request(file_req(delivery, 0, &path, Some("u1")))
             .unwrap();
     }
+    let mut sent = 0;
     for delivery in ["1", "2", "3"] {
         let ended = h2.host.request(end_req(delivery, 1, false)).unwrap();
         let ended: ExportEnded = serde_json::from_value(ended).unwrap();
-        assert_eq!(ended.files[0].result, Sent::Sent);
+        // Whichever goes first, an older file never follows a newer one.
+        let file = &ended.files[0];
+        match file.result {
+            Sent::Sent => sent += 1,
+            _ => assert!(file.message.as_ref().unwrap().contains("later export")),
+        }
+        assert!(delivery != "3" || file.result == Sent::Sent, "{file:?}");
     }
-    assert_eq!(h2.smug.replace_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(h2.smug.replace_calls.load(Ordering::SeqCst), sent);
     assert_eq!(h2.smug.peak_for_image("/api/v2/image/SHARED"), 1);
     h2.host.finish().unwrap();
 }
@@ -2191,6 +2202,35 @@ fn r2_point1_other_process_and_sends_in_flight_hold_up_the_panel() {
             .all(|e| !e.starts_with("smug.find"))
     );
     h2.host.finish().unwrap();
+}
+
+#[test]
+fn the_panel_drops_a_send_that_was_settled_after_it_opened() {
+    let h = Harness::new();
+    h.smug.set_albums(vec![album_at("/api/v2/album/A")]);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    h.smug.on_upload(move |_, _, _| {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+        Ok(RemoteImage {
+            uri: "/api/v2/image/SENT".into(),
+            url: None,
+        })
+    });
+    h.begin(1, json!({"action": "Add to gallery", "gallery": "Trip"}))
+        .unwrap();
+    h.file(0, "open.jpg", Some("u-open")).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shown = h.host.open_panel(PANEL_ID).unwrap();
+    assert!(has_section(&shown, "Unconfirmed sends"));
+    release_tx.send(()).unwrap();
+    assert_eq!(h.end(1, false).unwrap().files[0].result, Sent::Sent);
+    let rec = h.host.wait_for(|r| count_panel_updates(r) >= 1);
+    let updated = latest_panel_update(&rec).unwrap();
+    assert!(!has_section(&updated, "Unconfirmed sends"));
+    h.host.finish().unwrap();
 }
 
 #[test]

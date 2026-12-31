@@ -122,6 +122,8 @@ pub(crate) fn read_ledger(
     view.galleries = all_galleries.into_values().collect();
 
     view.remembered = read_remembered(ledger, &view.id, &by_uuid)?;
+    let legacy = "SELECT EXISTS (SELECT 1 FROM legacy)";
+    view.remembered.legacy = ledger.query_row(legacy, [], |r| r.get(0))?;
 
     Ok(view)
 }
@@ -144,21 +146,20 @@ fn read_remembered(
     let Some(path_str) = id.path.to_str() else {
         return Ok(Remembered::default());
     };
-    if saved_path != path_str || id.collections < saved_cols || id.photos < saved_photos {
+    if saved_path != path_str {
         return Ok(Remembered::default());
     }
 
-    let mut rem = Remembered {
-        known: known != 0,
-        ready: ready != 0,
-        ..Default::default()
-    };
-
+    let mut rem = Remembered::default();
     let mut stmt = ledger.prepare("SELECT name, collection FROM own_lists")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
         let (name, collection) = row?;
         rem.lists.insert(name, collection);
     }
+    if id.collections < saved_cols || id.photos < saved_photos {
+        return Ok(rem);
+    }
+    (rem.known, rem.ready) = (known != 0, ready != 0);
 
     let mut stmt = ledger.prepare("SELECT collection, album FROM collection_links")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
@@ -192,33 +193,6 @@ fn read_remembered(
     }
 
     Ok(rem)
-}
-
-pub(crate) fn is_member(
-    rawmakase: &Path,
-    collection: i64,
-    photo_uuid: &str,
-) -> Result<(CatalogId, bool), LedgerError> {
-    retry_catalog(rawmakase, || {
-        let mut conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
-        validate_rawmakase_catalog(&conn)?;
-        let mut read = || {
-            let tx = conn.transaction()?;
-            let id = catalog_id(&tx, rawmakase)?;
-            let member = tx.query_row(
-                "SELECT EXISTS (
-                 SELECT 1
-                 FROM photo_uuids u
-                 JOIN collection_photos cp ON cp.photo = u.photo
-                 WHERE u.uuid = ?1 AND cp.collection = ?2
-             )",
-                rusqlite::params![photo_uuid, collection],
-                |r| r.get(0),
-            )?;
-            Ok((id, member))
-        };
-        read().map_err(|e| map_catalog_err(e, "RAWmakase"))
-    })
 }
 
 /// Resolves catalog photo ids to their UUIDs from `photo_uuids` in one read transaction.

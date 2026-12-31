@@ -2,6 +2,7 @@
 //! passes through here, so no secret leaves in a gallery name, a file name, a
 //! URL or an error.
 use crate::{SETTING_API_KEY, SETTING_API_SECRET, account, setting};
+use contract::{ApiKey, SmugError};
 use rawmakase_extension::RemoteError;
 use rawmakase_extension::protocol::controls::{Control, ControlKind};
 use serde_json::{Map, Value};
@@ -29,6 +30,26 @@ impl Redactor {
                 known.push(secret);
             }
         }
+    }
+
+    /// As `learn`, for the key a client is made with.
+    pub(crate) fn learn_key(&self, data_dir: &Path, api_key: &ApiKey) {
+        let mut settings = Map::new();
+        settings.insert(SETTING_API_KEY.into(), api_key.key.clone().into());
+        settings.insert(SETTING_API_SECRET.into(), api_key.secret.clone().into());
+        self.learn(data_dir, &settings);
+    }
+
+    pub(crate) fn smug_error(&self, err: SmugError) -> SmugError {
+        let known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        account::redact_smug_error(err, &known)
+    }
+
+    /// A page's address without its query, which it doesn't need. `None` if
+    /// there is a secret in the rest.
+    pub(crate) fn url(&self, url: &str) -> Option<String> {
+        let page = url.split(['?', '#']).next().unwrap_or_default();
+        (!page.is_empty() && self.text(page) == page).then(|| page.to_string())
     }
 
     pub(crate) fn text(&self, text: &str) -> String {

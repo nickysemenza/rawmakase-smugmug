@@ -1157,13 +1157,10 @@ impl Client {
 }
 
 impl SmugMug for Client {
-    fn whoami(&self) -> Result<String, SmugError> {
-        let never_stop = AtomicBool::new(false);
+    fn whoami(&self, stop: &AtomicBool) -> Result<String, SmugError> {
         self.runtime.block_on(async {
             let user = self
-                .read(&never_stop, || {
-                    User::authenticated_user_info(self.api.clone())
-                })
+                .read(stop, || User::authenticated_user_info(self.api.clone()))
                 .await?;
             user.nick_name
                 .filter(|s| !s.is_empty())

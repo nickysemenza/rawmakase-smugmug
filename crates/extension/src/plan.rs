@@ -1,6 +1,6 @@
 //! What a refresh lists and a sync sends, worked out from one reading of the
 //! catalog and what the record remembers of it. Nothing here changes anything.
-use contract::{CatalogView, CollectionEntry, Observed};
+use contract::{CatalogView, CollectionEntry, Observed, Remembered};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The set the galleries' collections are in.
@@ -22,10 +22,13 @@ pub(crate) struct Work {
     pub(crate) places: BTreeMap<i64, Vec<String>>,
     /// New photos, by collection.
     pub(crate) publish: BTreeMap<i64, Photos>,
-    /// The images to replace, by photo.
-    pub(crate) replace: BTreeMap<i64, BTreeSet<String>>,
-    /// Those photos were edited or marked, and are in these albums.
+    /// The published photos that were edited or marked, and their albums.
     pub(crate) albums: BTreeMap<i64, BTreeSet<String>>,
+    /// The images of those to replace, by photo: only where the photo is in
+    /// the collection linked to the gallery.
+    pub(crate) replace: BTreeMap<i64, BTreeSet<String>>,
+    /// Those with another image, which stays as it is until there is a link.
+    pub(crate) held: Photos,
     /// Photos that would be published but for being set aside.
     pub(crate) aside: Photos,
     /// Collections with the name of a gallery in the record that none is linked
@@ -56,6 +59,9 @@ pub(crate) fn work(view: &CatalogView) -> Work {
         }
     }
     for gallery in &view.galleries {
+        let mut links = known.links.iter();
+        let linked = links.find(|(id, album)| **album == gallery.album && places.contains_key(id));
+        let members = linked.and_then(|(id, _)| view.members.get(id));
         for (photo, images) in &gallery.images {
             let behind = match known.marked.contains(photo) {
                 true => Some(images),
@@ -64,8 +70,12 @@ pub(crate) fn work(view: &CatalogView) -> Work {
             if let Some(images) = behind {
                 let albums = work.albums.entry(*photo).or_default();
                 albums.insert(gallery.album.clone());
-                let replace = work.replace.entry(*photo).or_default();
-                replace.extend(images.iter().cloned());
+                if members.is_some_and(|m| m.contains(photo)) {
+                    let replace = work.replace.entry(*photo).or_default();
+                    replace.extend(images.iter().cloned());
+                } else {
+                    work.held.insert(*photo);
+                }
             }
         }
     }
@@ -129,28 +139,52 @@ pub(crate) fn trimmed(path: &[String]) -> Vec<String> {
     path.iter().map(|name| name.trim().to_string()).collect()
 }
 
+/// The galleries' paths that more than one has, so a name doesn't tell which.
+pub(crate) fn ambiguous(view: &CatalogView) -> BTreeSet<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let paths = view.galleries.iter().filter_map(|g| g.path.as_deref());
+    paths
+        .map(trimmed)
+        .filter(|path| !seen.insert(path.clone()))
+        .collect()
+}
+
+/// Forgets what the record says of a catalog that isn't this one, or that no
+/// refresh finished with. A list is still the plugin's if its id and its name
+/// both fit.
+pub(crate) fn forget(view: &mut CatalogView) {
+    let mut lists = std::mem::take(&mut view.remembered.lists);
+    lists.retain(|name, id| {
+        view.collections.get(id).is_some_and(|c| {
+            let parent = c.parent.and_then(|p| view.collections.get(&p));
+            c.kind == "collection" && c.name == *name && parent.is_some_and(is_root)
+        })
+    });
+    view.remembered = Remembered {
+        lists,
+        legacy: view.remembered.legacy,
+        ..Default::default()
+    };
+}
+
 /// What to remember of a catalog seen for the first time: which collections
 /// stand for the galleries of the same name, and every photo in them that isn't
 /// published. Those have been there without being published, so a first sync
-/// must not send them.
+/// must not send them. A name alone doesn't link a collection: it has to have a
+/// photo that is in the gallery, or come from a build that went by the names.
 pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, BTreeMap<i64, Photos>) {
-    let mut by_path: BTreeMap<Vec<String>, Vec<&str>> = BTreeMap::new();
-    for gallery in &view.galleries {
-        if let Some(path) = &gallery.path {
-            by_path
-                .entry(trimmed(path))
-                .or_default()
-                .push(&gallery.album);
-        }
-    }
+    let ambiguous = ambiguous(view);
     let (mut links, mut aside) = (BTreeMap::new(), BTreeMap::new());
     for (collection, path) in places(view) {
-        let album = match by_path.get(&path).map(Vec::as_slice) {
-            Some([album]) => Some(album.to_string()),
-            _ => None,
-        };
-        // If two galleries share the name, it isn't known which one this is, and
-        // all its photos are set aside.
+        let members = view.members.get(&collection);
+        let shares = |photo| members.is_some_and(|m| m.contains(photo));
+        let gallery = view.galleries.iter().find(|g| {
+            let same = g.path.as_deref().is_some_and(|p| trimmed(p) == path);
+            let sure = view.remembered.legacy || g.images.keys().any(shares);
+            same && sure && !ambiguous.contains(&path)
+        });
+        let album = gallery.map(|g| g.album.clone());
+        // If it isn't known which gallery this is, all its photos are set aside.
         let photos = unpublished(view, collection, album.as_ref());
         if !photos.is_empty() {
             aside.insert(collection, photos);
@@ -181,6 +215,26 @@ pub(crate) fn is_other(view: &CatalogView) -> bool {
     })
 }
 
+/// The catalog with what the person changed since the last refresh, as the next
+/// one will record it.
+pub(crate) fn current(mut view: CatalogView) -> CatalogView {
+    let (now, unmarked) = observe(&view);
+    let known = &mut view.remembered;
+    known.links.retain(|id, _| !now.gone.contains(id));
+    known.aside.retain(|id, _| !now.gone.contains(id));
+    for (id, photos) in now.aside {
+        known.aside.entry(id).or_default().extend(photos);
+    }
+    for (id, photos) in &now.released {
+        if let Some(aside) = known.aside.get_mut(id) {
+            aside.retain(|p| !photos.contains(p));
+        }
+    }
+    known.marked.extend(now.marked);
+    known.marked.retain(|p| !unmarked.contains(p));
+    view
+}
+
 /// What the person changed since the last refresh, and the photos whose mark
 /// they took back.
 pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
@@ -200,7 +254,7 @@ pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
     let is_aside = |p: &i64| known.aside.values().any(|a| a.contains(p));
     // The person says so by putting a photo in a list, never by taking it out:
     // Undo takes out what a refresh put in, and that would look the same. What
-    // the last refresh found there already is no news either.
+    // the last refresh found there or put there is no news either.
     let (new, never) = (own_list(view, NEW), own_list(view, NEVER));
     let wanted: Photos = members(new)
         .iter()

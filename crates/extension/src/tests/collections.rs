@@ -344,7 +344,7 @@ fn the_command_asks_the_app_over_its_control_socket() {
     let done = refresh(&control, &*ledger).unwrap();
     let added = vec!["1.NEF".into(), "2.NEF".into()];
     assert_eq!(done.added, BTreeMap::from([("Trip".into(), added)]));
-    assert_eq!(app.tree().len(), 3);
+    assert_eq!(app.tree().len(), 4);
 
     std::fs::remove_file(dir.path().join("control.json")).unwrap();
     let why = refresh(&control, &*ledger).unwrap_err();
@@ -361,7 +361,13 @@ fn a_big_change_goes_in_pieces_the_app_accepts() {
              (51, 'Needs republishing', 50, 'collection');
          INSERT INTO collection_photos SELECT 51, id FROM photos WHERE id >= 10;",
     );
+    // It may be the person's, unless the record is from a build that had it.
+    let why = refresh(&app, &*ledger).unwrap_err();
+    assert!(why.contains("rename it first"), "{why}");
+    let record = Connection::open(ledger._dir.path().join("published.sqlite")).unwrap();
+    record.execute("INSERT INTO legacy VALUES (1)", []).unwrap();
     refresh(&app, &*ledger).unwrap();
+    assert!(!ledger.view(&app.catalog).unwrap().remembered.legacy);
     assert_eq!(app.tree()[EDITED], [0; 0]);
     let changes = app.take_changes();
     let removals = changes.iter().filter(|c| c.starts_with("remove"));

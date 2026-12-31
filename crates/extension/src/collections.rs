@@ -6,7 +6,7 @@ use crate::delivery::unix_time;
 use crate::galleries::{self, Found, say, show};
 use crate::plan::{self, Work};
 use crate::redact::Redactor;
-use contract::{CatalogId, CatalogView, Ledger, SmugMug};
+use contract::{CatalogId, CatalogView, Ledger, LedgerError, Placed, SmugMug};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -179,6 +179,28 @@ pub(crate) fn wait_until_ready(app: &dyn App, stop: &AtomicBool) -> Result<(), S
     }
 }
 
+/// Reads the catalog once no refresh is changing its collections, or gives up
+/// after `patience`. `None` if a refresh has to finish first.
+pub(crate) fn settled(
+    ledger: &dyn Ledger,
+    path: &Path,
+    patience: Duration,
+    stop: &AtomicBool,
+) -> Result<Option<CatalogView>, LedgerError> {
+    let since = Instant::now();
+    loop {
+        let view = ledger.view(path)?;
+        if view.remembered.ready {
+            return Ok(Some(view).filter(|view| !plan::is_other(view)));
+        }
+        let over = since.elapsed() >= patience || stop.load(Ordering::Relaxed);
+        if !view.remembered.known || over {
+            return Ok(None);
+        }
+        std::thread::sleep(BETWEEN_LOOKS / 5);
+    }
+}
+
 /// Records what the person changed in the collections since the last look, and
 /// reads the catalog again with it.
 pub(crate) fn observe(
@@ -206,12 +228,14 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     // All of this comes first, so that what this run adds is never taken for
     // something the person did.
     if !view.remembered.known || plan::is_other(&view) {
+        plan::forget(&mut view);
         let (links, aside) = plan::seed(&view);
-        ledger.seed(&view.id, &links, &aside).map_err(told)?;
+        let lists = &view.remembered.lists;
+        ledger.seed(&view.id, &links, &aside, lists).map_err(told)?;
         view = again(&view, read()?)?;
     }
     let view = observe(ledger, &path, view)?;
-    ledger.ready(&view.id, false).map_err(told)?;
+    ledger.ready(&view.id, None).map_err(told)?;
     let mut tree = Tree::read(app, &path, &view)?;
 
     let work = plan::work(&view);
@@ -219,35 +243,47 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     let root = tree
         .set(plan::ROOT, None)?
         .ok_or_else(|| taken("collection", plan::ROOT))?;
-    let edited: BTreeSet<i64> = work.replace.keys().copied().collect();
+    let edited: BTreeSet<i64> = work.albums.keys().copied().collect();
     let new: BTreeSet<i64> = work.publish.values().flatten().copied().collect();
+    let mut placed = Placed {
+        listed: edited.clone(),
+        ..Default::default()
+    };
     for (name, wanted) in [
         (plan::EDITED, &edited),
         (plan::NEW, &new),
         (plan::NEVER, &work.aside),
     ] {
-        if wanted.is_empty() && name == plan::NEVER && plan::own_list(&view, name).is_none() {
-            continue;
-        }
         let list = own(&mut tree, &view, ledger, name, root)?;
         let none = BTreeSet::new();
         let listed = view.members.get(&list).unwrap_or(&none);
         let stale: Vec<i64> = listed.difference(wanted).copied().collect();
         let missing: Vec<i64> = wanted.difference(listed).copied().collect();
+        ledger
+            .placing(&tree.id(&view), list, wanted)
+            .map_err(told)?;
         tree.change("remove_from_collection", list, &stale)?;
         tree.change("add_to_collection", list, &missing)?;
+        placed.lists.insert(list, wanted.clone());
     }
 
     let mut linked: BTreeMap<String, i64> = BTreeMap::new();
     for (collection, album) in &view.remembered.links {
         linked.insert(album.clone(), *collection);
     }
+    let ambiguous = plan::ambiguous(&view);
     for gallery in view.galleries.iter().filter(|g| !g.images.is_empty()) {
         let path = plan::trimmed(gallery.path.as_deref().unwrap_or_default());
         let collection = match linked.get(&gallery.album) {
             Some(collection) => *collection,
             None if path.is_empty() => {
                 done.unplaced += 1;
+                continue;
+            }
+            None if ambiguous.contains(&path) => {
+                if !done.blocked.contains(&show(&path)) {
+                    done.blocked.push(show(&path));
+                }
                 continue;
             }
             None => match place(&mut tree, root, &path)? {
@@ -282,7 +318,7 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
             done.added.insert(show(name), names(&view, &missing));
         }
     }
-    ledger.ready(&tree.id(&view), true).map_err(told)?;
+    ledger.ready(&tree.id(&view), Some(&placed)).map_err(told)?;
     done.at = unix_time(SystemTime::now());
     Ok(done)
 }
@@ -303,7 +339,7 @@ fn own(
         .collection(name, root)?
         .ok_or_else(|| taken("set", name))?;
     // Earlier builds had this list and no record of it.
-    let earlier = name == plan::EDITED && !view.remembered.known;
+    let earlier = name == plan::EDITED && view.remembered.legacy;
     let free = !view.members.contains_key(&list) || earlier;
     if !free || view.remembered.links.contains_key(&list) {
         return Err(taken("collection", name));

@@ -8,14 +8,14 @@ A [RAWmakase](https://github.com/pch/rawmakase) extension that publishes exports
 
 - **Sync galleries** publishes from the Library's collections. A photo you put in a gallery's collection is uploaded there, an edited one is replaced, and a new collection in the SmugMug set becomes a new unlisted gallery in the same folders.
 - **Update published** replaces a photo in every gallery it's in, and leaves unpublished ones alone.
-- **Add to gallery** uploads an export to the gallery you name.
+- **Add to gallery** uploads an export to the gallery you name, or replaces the photo if it's already there. It refuses a file that the gallery already has.
 - **Bring in Lightroom galleries** reads a Lightroom Classic catalog's SmugMug galleries and matches them to a RAWmakase catalog imported from it.
 
 Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever deleted from SmugMug.
 
 ## Syncing
 
-**Refresh collections** keeps a SmugMug set in the Library's Collections, with one collection per gallery and up to three lists:
+**Refresh collections** keeps a SmugMug set in the Library's Collections, with one collection per gallery and three lists:
 
 | List | What it holds |
 |---|---|
@@ -32,8 +32,10 @@ Extensions can't reach collections yet, so Refresh goes through RAWmakase's exte
 Good to know:
 
 - A collection stays linked to its gallery when either is renamed.
-- If SmugMug already has a gallery with a collection's name, nothing is sent until you choose **Link to this gallery** in Preferences. That includes a collection you deleted and made again.
-- If the gallery already has a photo that the extension doesn't know with the same file name, whatever its extension or capitals, Sync doesn't upload yours. **Add to gallery** still does.
+- If SmugMug already has a gallery with a collection's name, nothing is sent until you choose **Link to this gallery** in Preferences. That includes a collection you deleted and made again. Only the first refresh links by name: always after updating from a build that already kept these collections, otherwise only if the collection has a photo from the gallery.
+- An edited photo is replaced only in galleries whose collection it's in.
+- Sync reads the collections again right before each photo goes out. A photo you took out or set aside after starting the export stays out.
+- If the gallery already has a photo that the extension doesn't know with the same file name, whatever its extension or capitals, Sync doesn't upload yours. **Add to gallery** still does, unless it's the very same file.
 - Taking a photo out of a collection doesn't remove it from SmugMug, and the next refresh puts it back.
 - Refresh doesn't notice an edit you reset to the original or replaced with **Read Metadata from Files**, or a changed title or caption. It can list a photo that is up to date, for example one you edited just before exporting it. If you leave Develop right after an edit, give RAWmakase a second to save it first.
 

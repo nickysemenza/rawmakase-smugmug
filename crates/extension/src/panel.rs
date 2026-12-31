@@ -2,7 +2,7 @@
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
 use crate::collections::{self, Refreshed, Unlinked};
-use crate::delivery::same_account;
+use crate::delivery::{claim_account, not_theirs, same_account};
 use crate::galleries::{self, Found, Problem, say, show};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::plan;
@@ -16,7 +16,7 @@ use rawmakase_extension::protocol::controls::{
     Choice as PageOption, Condition, Control, ControlKind,
 };
 use rawmakase_extension::protocol::method::Level;
-use rawmakase_extension::{Context, ErrorCode, Panel, RemoteError};
+use rawmakase_extension::{Context, ErrorCode, Host, Panel, RemoteError};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -38,6 +38,7 @@ const PAGE_SETUP: &str = "setup";
 
 /// Links the collection whose id follows to the gallery of the same name.
 const LINK: &str = "link-";
+const CTRL_MORE_LINKS: &str = "more-links";
 /// Settle the creation whose id follows.
 const CREATED: &str = "created-";
 const NOT_CREATED: &str = "not-created-";
@@ -55,6 +56,9 @@ const VERB_ABANDON: &str = "abandon";
 const MAX_SHOWN_PROBLEMS: usize = 5;
 const MAX_SHOWN_UNSETTLED: usize = 10;
 const MAX_SHOWN_IMAGES: usize = 20;
+/// The app refuses a panel of more than 1000 controls, hidden ones included.
+const MAX_SHOWN_CREATIONS: usize = 50;
+const MAX_SHOWN_LINKS: usize = 50;
 
 pub(crate) struct AccountPanel(pub(crate) Arc<Inner>);
 
@@ -94,7 +98,7 @@ struct Look {
 
 /// What the person wants done about one pending send.
 enum Choice {
-    Look(Result<ApiKey, RemoteError>),
+    Look,
     Record(RemoteImage),
     Replaced,
     SendAgain,
@@ -118,6 +122,11 @@ pub(crate) struct PanelState {
     send_status: Option<String>,
 
     refreshing: bool,
+    /// An export sent something while a refresh was running, which may have
+    /// read the record before that.
+    refresh_again: bool,
+    /// How many of the galleries to link are on earlier pages.
+    links_from: usize,
     /// What the last refresh did, or why it stopped.
     refreshed: Option<Result<Refreshed, String>>,
 
@@ -211,12 +220,12 @@ impl Inner {
     /// and shows the result unless `done` answers `false`.
     fn spawn<T>(
         self: &Arc<Self>,
-        cx: &Context,
+        host: &Host,
         name: &str,
         work: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&Self, &mut PanelState, Result<T, String>) -> bool + Send + 'static,
     ) -> Result<(), String> {
-        let (inner, host) = (self.clone(), cx.host().clone());
+        let (inner, host) = (self.clone(), host.clone());
         let thread = std::thread::Builder::new().name(name.into());
         let started = thread.spawn(move || {
             let outcome = catch_unwind(AssertUnwindSafe(|| work(&inner)))
@@ -268,27 +277,32 @@ impl Inner {
         };
         // The generation check and `keep()` run under the same lock as
         // cancel_sign_in, sign_out and newer start_sign_in calls.
-        let started = self.spawn(cx, "smugmug-sign-in", work, move |inner, state, outcome| {
-            if state.sign_in_gen != my_gen {
-                return false;
-            }
-            state.signing_in = false;
-            state.sign_in_stop = None;
-            let kept = outcome.map(|signed_in| {
-                signed_in.and_then(|completed| {
-                    let name = completed.name.clone();
-                    completed.keep().map(|()| name)
-                })
-            });
-            inner.redactor.learn(&dir, &settings);
-            match kept {
-                Ok(Ok(name)) => state.signed_in_name = Some(name),
-                Ok(Err(SmugError::Cancelled)) => {}
-                Ok(Err(e)) => state.account_error = Some(e.to_string()),
-                Err(why) => state.account_error = Some(why),
-            }
-            true
-        });
+        let started = self.spawn(
+            cx.host(),
+            "smugmug-sign-in",
+            work,
+            move |inner, state, outcome| {
+                if state.sign_in_gen != my_gen {
+                    return false;
+                }
+                state.signing_in = false;
+                state.sign_in_stop = None;
+                let kept = outcome.map(|signed_in| {
+                    signed_in.and_then(|completed| {
+                        let name = completed.name.clone();
+                        completed.keep().map(|()| name)
+                    })
+                });
+                inner.redactor.learn(&dir, &settings);
+                match kept {
+                    Ok(Ok(name)) => state.signed_in_name = Some(name),
+                    Ok(Err(SmugError::Cancelled)) => {}
+                    Ok(Err(e)) => state.account_error = Some(e.to_string()),
+                    Err(why) => state.account_error = Some(why),
+                }
+                true
+            },
+        );
         if let Err(why) = started {
             let mut state = self.lock();
             if state.sign_in_gen == my_gen {
@@ -324,12 +338,12 @@ impl Inner {
 
     /// Reads a click on a pending send's button. `None` if the button isn't
     /// shown, such as a decision without a look before it.
-    fn choice(&self, cx: &Context, control: &str) -> Option<(i64, Choice)> {
+    fn choice(&self, control: &str) -> Option<(i64, Choice)> {
         let (verb, rest) = control.split_once(SEND)?;
         let (id, key) = rest.split_once('-').unwrap_or((rest, ""));
         let id = id.parse().ok()?;
         if verb == VERB_LOOK {
-            return Some((id, Choice::Look(read_api_key(cx.settings()))));
+            return Some((id, Choice::Look));
         }
         let state = self.lock();
         let look = state.looks.get(&id)?;
@@ -355,8 +369,9 @@ impl Inner {
         drop(state);
 
         let data_dir = cx.data_dir().to_path_buf();
-        let work = move |inner: &Self| inner.choose(&data_dir, id, choice);
-        let started = self.spawn(cx, "smugmug-send", work, move |_, state, outcome| {
+        let api_key = read_api_key(cx.settings());
+        let work = move |inner: &Self| inner.choose(&data_dir, api_key, id, choice);
+        let started = self.spawn(cx.host(), "smugmug-send", work, move |_, state, outcome| {
             state.deciding = false;
             match outcome {
                 Ok((look, record)) => {
@@ -382,12 +397,14 @@ impl Inner {
     fn choose(
         &self,
         data_dir: &Path,
+        api_key: Result<ApiKey, RemoteError>,
         id: i64,
         choice: Choice,
     ) -> Result<(Option<Look>, Record), String> {
         let _process = self.process_lock.acquire(data_dir)?;
         let ledger =
             (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        self.no_other_account(data_dir, &api_key, &*ledger)?;
         let pending = || match ledger.unsettled() {
             Ok(list) => Ok(list.into_iter().find(|s| s.id == id)),
             Err(e) => Err(format!("Couldn't read unconfirmed sends: {e}")),
@@ -401,7 +418,7 @@ impl Inner {
             // Its reply, or another click, may have settled it by now.
             if let Some(sending) = pending()? {
                 let settled = match choice {
-                    Choice::Look(api_key) => {
+                    Choice::Look => {
                         look = Some(self.look(data_dir, api_key, &*ledger, &sending));
                         Ok(())
                     }
@@ -413,6 +430,27 @@ impl Inner {
             }
         }
         Ok((look, Record::read(&*ledger)))
+    }
+
+    /// Fails if somebody else than the record's owner is signed in. If that
+    /// can't be told, the person's word is all there is, as when they are
+    /// signed out.
+    fn no_other_account(
+        &self,
+        data_dir: &Path,
+        api_key: &Result<ApiKey, RemoteError>,
+        ledger: &dyn Ledger,
+    ) -> Result<(), String> {
+        let owner = ledger.owner();
+        let Some(owner) = owner.map_err(|e| format!("Couldn't read the record: {e}"))? else {
+            return Ok(());
+        };
+        let Ok(api_key) = api_key else { return Ok(()) };
+        let member = (self.smugmug)(data_dir, api_key).and_then(|c| c.whoami(&self.quitting));
+        match member {
+            Ok(member) if member != owner => Err(not_theirs(&owner, &member).message),
+            _ => Ok(()),
+        }
     }
 
     fn look(
@@ -484,14 +522,29 @@ impl Inner {
         self.redactor.learn(cx.data_dir(), cx.settings());
         let mut state = self.lock();
         if state.refreshing {
+            // One the person asks for tells what it finds when it is done.
+            state.refresh_again |= !tell;
             return;
         }
         state.refreshing = true;
         state.refreshed = None;
         drop(state);
-
         let data_dir = cx.data_dir().to_path_buf();
         let api_key = read_api_key(cx.settings()).ok();
+        self.run_refresh(cx.host(), data_dir, api_key, tell);
+    }
+
+    fn run_refresh(
+        self: &Arc<Self>,
+        host: &Host,
+        data_dir: PathBuf,
+        api_key: Option<ApiKey>,
+        tell: bool,
+    ) {
+        self.lock().refresh_again = false;
+        let (me, next) = (self.clone(), (data_dir.clone(), api_key.clone()));
+        let dir = data_dir.clone();
+        let (after, host) = (host.clone(), host);
         let work = move |inner: &Self| {
             let app = (inner.app)(&data_dir);
             collections::wait_until_ready(&*app, &inner.quitting)?;
@@ -501,28 +554,45 @@ impl Inner {
             let mut done = collections::refresh(&*app, &*ledger)?;
             let client = api_key.and_then(|key| (inner.smugmug)(&data_dir, &key).ok());
             if let Some(client) = client.filter(|_| !done.unknown.is_empty())
-                && same_account(&*client, &*ledger).is_ok()
+                && same_account(&*client, &*ledger, &inner.quitting).is_ok()
             {
                 collections::find_unlinked(&*client, &*ledger, &mut done, &inner.quitting);
             }
             done.save(&data_dir, &inner.redactor);
             Ok(done)
         };
-        let host = cx.host().clone();
-        let started = self.spawn(cx, "smugmug-refresh", work, move |inner, state, outcome| {
-            state.refreshing = false;
-            let (level, text) = match &outcome {
-                Ok(done) => (Level::Info, format_refreshed(done)),
-                Err(why) => (Level::Error, why.clone()),
-            };
-            let text = inner.redactor.line(&text, MAX_TOLD);
-            // Sent apart: the app may answer only once the state is free.
-            if tell && !inner.quitting.load(Ordering::Relaxed) {
-                std::thread::spawn(move || host.notify(level, &text));
-            }
-            state.refreshed = Some(outcome);
-            true
-        });
+        let started = self.spawn(
+            host,
+            "smugmug-refresh",
+            work,
+            move |inner, state, outcome| {
+                let quitting = inner.quitting.load(Ordering::Relaxed);
+                state.refreshing = state.refresh_again && !quitting;
+                state.links_from = 0;
+                // The export before this may have settled what the panel shows.
+                if let Ok(ledger) = (inner.ledger)(&dir) {
+                    state.record = Record::read(&*ledger);
+                }
+                let (level, text) = match &outcome {
+                    Ok(done) => (Level::Info, format_refreshed(done)),
+                    Err(why) => (Level::Error, why.clone()),
+                };
+                let text = inner.redactor.line(&text, MAX_TOLD);
+                // Sent apart: the app may answer only once the state is free.
+                let again = state.refreshing;
+                std::thread::spawn(move || {
+                    if tell && !quitting {
+                        let _ = after.notify(level, &text);
+                    }
+                    if again {
+                        let (data_dir, api_key) = next;
+                        me.run_refresh(&after, data_dir, api_key, false);
+                    }
+                });
+                state.refreshed = Some(outcome);
+                true
+            },
+        );
         if let Err(why) = started {
             let mut state = self.lock();
             state.refreshing = false;
@@ -550,7 +620,7 @@ impl Inner {
         let api_key = read_api_key(cx.settings()).map_err(|e| e.message);
         let was = seen.clone();
         let work = move |inner: &Self| inner.link(&data_dir, &api_key?, &was);
-        let started = self.spawn(cx, "smugmug-link", work, move |inner, state, outcome| {
+        let started = self.spawn(cx.host(), "smugmug-link", work, move |inner, state, outcome| {
             state.deciding = false;
             let now = match outcome {
                 Ok(now) => now,
@@ -590,7 +660,7 @@ impl Inner {
         let ledger =
             (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
         let client = (self.smugmug)(data_dir, api_key).map_err(|e| e.to_string())?;
-        same_account(&*client, &*ledger).map_err(|e| e.message)?;
+        let member = same_account(&*client, &*ledger, &self.quitting).map_err(|e| e.message)?;
         let found = galleries::find(&*client, &*ledger, &seen.path, &self.quitting);
         let (album, privacy) = match found {
             Ok(Found::There(album, privacy)) => (album, say(privacy)),
@@ -616,22 +686,56 @@ impl Inner {
         if !view.remembered.known || work.places.get(&seen.collection) != Some(&seen.path) {
             return Err(CHANGED.into());
         }
+        claim_account(&*ledger, &member).map_err(|e| e.message)?;
         ledger
             .link(&view.id, seen.collection, &album.uri, &seen.path, None)
             .map_err(|e| e.to_string())?;
         Ok(None)
     }
 
-    fn settle_creation(&self, data_dir: &Path, id: i64, created: bool) -> Result<(), String> {
+    /// Settles a creation as the person said.
+    fn start_settle(self: &Arc<Self>, cx: &Context, id: i64, created: bool) {
+        let mut state = self.lock();
+        if state.deciding {
+            return;
+        }
+        state.deciding = true;
+        state.send_status = None;
+        drop(state);
+        let data_dir = cx.data_dir().to_path_buf();
+        let api_key = read_api_key(cx.settings());
+        let work = move |inner: &Self| inner.settle_creation(&data_dir, &api_key, id, created);
+        let started = self.spawn(cx.host(), "smugmug-creation", work, |_, state, outcome| {
+            state.deciding = false;
+            match outcome {
+                Ok(record) => state.record = record,
+                Err(why) => state.send_status = Some(why),
+            }
+            true
+        });
+        if let Err(why) = started {
+            let mut state = self.lock();
+            state.deciding = false;
+            state.send_status = Some(why);
+        }
+    }
+
+    fn settle_creation(
+        &self,
+        data_dir: &Path,
+        api_key: &Result<ApiKey, RemoteError>,
+        id: i64,
+        created: bool,
+    ) -> Result<Record, String> {
         // A creation holds this lock until its reply is in.
         let _process = self.process_lock.acquire_alone(data_dir)?;
         let ledger =
             (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+        self.no_other_account(data_dir, api_key, &*ledger)?;
         ledger
             .settle_creation(id, created)
             .map_err(|e| e.to_string())?;
-        self.lock().record = Record::read(&*ledger);
-        Ok(())
+        Ok(Record::read(&*ledger))
     }
 
     /// Checks the chosen catalogs, or imports what the last check showed.
@@ -676,7 +780,7 @@ impl Inner {
                 .map_err(|e| e.to_string());
             Ok((report, Record::read(&*ledger)))
         };
-        let started = self.spawn(cx, "smugmug-import", work, move |_, state, outcome| {
+        let started = self.spawn(cx.host(), "smugmug-import", work, move |_, state, outcome| {
             state.job = None;
             let report = outcome.and_then(|(report, record)| {
                 state.record = record;
@@ -795,27 +899,33 @@ impl Panel for AccountPanel {
             CTRL_CANCEL_SIGN_IN => self.0.cancel_sign_in(),
             CTRL_SIGN_OUT => self.0.sign_out(cx.data_dir()),
             CTRL_REFRESH => self.0.start_refresh(cx, true),
+            CTRL_MORE_LINKS => {
+                let mut state = self.0.lock();
+                let links = match &state.refreshed {
+                    Some(Ok(done)) => done.unlinked.len(),
+                    _ => 0,
+                };
+                let next = state.links_from + MAX_SHOWN_LINKS;
+                state.links_from = if next < links { next } else { 0 };
+            }
             CTRL_CHECK => self.0.start_import(cx, ImportJob::Checking),
             CTRL_IMPORT => self.0.start_import(cx, ImportJob::Importing),
             _ if control.contains(SEND) => {
-                if let Some((id, choice)) = self.0.choice(cx, control) {
+                if let Some((id, choice)) = self.0.choice(control) {
                     self.0.start_choice(cx, id, choice);
                 }
             }
             _ => {
                 let id = |verb: &str| control.strip_prefix(verb)?.parse().ok();
-                let data_dir = cx.data_dir();
-                let done = if let Some(collection) = id(LINK) {
+                if let Some(collection) = id(LINK) {
                     self.0.start_link(cx, collection);
-                    return Ok(self.0.render(&self.0.lock()));
                 } else if let Some(creation) = id(CREATED) {
-                    self.0.settle_creation(data_dir, creation, true)
+                    self.0.start_settle(cx, creation, true);
                 } else if let Some(creation) = id(NOT_CREATED) {
-                    self.0.settle_creation(data_dir, creation, false)
+                    self.0.start_settle(cx, creation, false);
                 } else {
                     return Err(invalid(format!("{control} is not a button")));
-                };
-                self.0.lock().send_status = done.err();
+                }
             }
         }
         Ok(self.0.render(&self.0.lock()))
@@ -886,7 +996,7 @@ const MAX_NAMES: usize = 10;
 
 /// What waits for an export, and what the last refresh did. The app gives the
 /// labels on the left little room, so gallery names go on the right.
-fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
+fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Control> {
     let mut out = Vec::new();
     let mut row = |label: &str, total: String, lines: Vec<String>| {
         let more = lines.len().saturating_sub(MAX_ROWS);
@@ -918,7 +1028,7 @@ fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
     let edited = edited.map(|(photo, galleries)| format!("{photo}: {}", named(galleries)));
     row("To republish", photos(done.edited.len()), edited.collect());
     if done.aside > 0 {
-        let help = "In galleries' collections, but never on SmugMug. To publish one, add it to Needs publishing.";
+        let help = "In a gallery's collection, but left out of syncs there. To publish one, add it to Needs publishing.";
         row(plan::NEVER, photos(done.aside), vec![help.into()]);
     }
     if !done.added.is_empty() {
@@ -929,7 +1039,10 @@ fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
     if !skipped.is_empty() {
         row("Skipped", skipped.join("\n"), done.blocked.clone());
     }
-    for found in &done.unlinked {
+    // Linking some can leave none on the last page.
+    let unlinked = done.unlinked.len();
+    let from = if links_from < unlinked { links_from } else { 0 };
+    for found in done.unlinked.iter().skip(from).take(MAX_SHOWN_LINKS) {
         let gallery = show(&found.path);
         out.push(label_control(
             "Same name",
@@ -940,6 +1053,12 @@ fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
         ));
         let id = format!("{LINK}{}", found.collection);
         out.push(button_control(&id, "Link to this gallery", busy));
+    }
+    if unlinked > MAX_SHOWN_LINKS {
+        let last = unlinked.min(from + MAX_SHOWN_LINKS);
+        let shown = format!("{}–{last} of {unlinked} galleries to link", from + 1);
+        out.push(label_control("Same name", &shown));
+        out.push(button_control(CTRL_MORE_LINKS, "Show others", false));
     }
     if done.at > 0 {
         out.push(label_control("Refreshed", &format_time(done.at)));
@@ -1101,9 +1220,9 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
     let pending = state.record.creations.as_deref().unwrap_or_default();
     if !pending.is_empty() {
         let mut creations = vec![help_control(
-            "SmugMug never confirmed creating these. Look for them on your site first: saying it isn't there creates it once more. If it is there, refresh afterwards and link it.",
+            "SmugMug never confirmed creating these. Look for them on your site first: after you say it isn't there, the next export creates it once more. If it is there, refresh afterwards and link it.",
         )];
-        for creation in pending {
+        for creation in pending.iter().take(MAX_SHOWN_CREATIONS) {
             let what = if creation.folder { "Folder" } else { "Gallery" };
             let time = format_time(creation.started);
             creations.push(label_control(what, &format!("{} · {time}", creation.shown)));
@@ -1119,6 +1238,9 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
                 busy_sending,
             ));
         }
+        if let Some(more) = pending.len().checked_sub(MAX_SHOWN_CREATIONS + 1) {
+            creations.push(help_control(&format!("…and {} more", more + 1)));
+        }
         sync.push(section_control("Unconfirmed galleries", creations));
     }
     if state.record.all_settled()
@@ -1128,7 +1250,7 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
     }
 
     match &state.refreshed {
-        Some(Ok(done)) => sync.extend(refreshed_controls(done, busy_sending)),
+        Some(Ok(done)) => sync.extend(refreshed_controls(done, state.links_from, busy_sending)),
         Some(Err(why)) => sync.push(help_control(why)),
         None => {}
     }

@@ -617,7 +617,7 @@ fn whoami_pagination_and_create_unlisted_album() {
 
     let client = test_client(server.endpoints());
     let stop = AtomicBool::new(false);
-    assert_eq!(client.whoami().unwrap(), "nick");
+    assert_eq!(client.whoami(&AtomicBool::new(false)).unwrap(), "nick");
 
     let albums = client.albums(&stop).unwrap();
     assert_eq!(albums.len(), 2);
@@ -941,7 +941,7 @@ fn a_silent_server_is_given_up_on() {
     let client = test_client(server.endpoints()).with_limits(limit, limit);
 
     let upload = client.upload("/api/v2/album/A", &file_path, &AtomicBool::new(false));
-    let read = client.whoami();
+    let read = client.whoami(&AtomicBool::new(false));
     release.store(true, Ordering::Relaxed);
 
     assert!(matches!(upload, Err(SmugError::Uncertain(_))), "{upload:?}");

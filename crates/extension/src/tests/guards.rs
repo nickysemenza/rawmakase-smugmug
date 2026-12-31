@@ -136,7 +136,7 @@ fn the_record_knows_the_last_collection_a_refresh_made() {
         .unwrap();
     refresh(&app, &*ledger).unwrap();
     let before = ledger.view(&app.catalog).unwrap();
-    assert_eq!(before.id.collections, 5);
+    assert_eq!(before.id.collections, 6);
     app.sql("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),(4,'Private',1,'collection'); INSERT INTO collection_photos VALUES (4,3);");
     let after = ledger.view(&app.catalog).unwrap();
     assert_eq!(after.id.collections, 4);
@@ -416,7 +416,7 @@ fn an_edited_photo_taken_out_during_the_export_isnt_replaced() {
 #[test]
 fn nothing_is_added_to_another_members_gallery() {
     let (h, _app) = synced();
-    h.ledger.owner("other").unwrap();
+    h.ledger.claim_owner("other").unwrap();
     for action in ["Add to gallery", "Update published", "Sync galleries"] {
         let err = h.begin(1, json!({"action": action, "gallery": "Trip"}));
         assert!(err.unwrap_err().message.contains("belong to other"));

@@ -1,6 +1,7 @@
 //! RAWmakase extension for publishing exports to SmugMug and updating
 //! photos already published there.
 pub mod account;
+mod clean;
 mod collections;
 mod delivery;
 mod galleries;
@@ -12,6 +13,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use crate::clean::CleanClient;
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use contract::{ApiKey, Ledger, LedgerError, SmugError, SmugMug};
@@ -155,6 +157,15 @@ pub(crate) fn extension_with_hooks(
     let process_lock = Arc::new(ProcessLock::default());
     let photo_locks = Arc::new(PhotoLocks::default());
     let redactor = Arc::new(Redactor::default());
+    let smugmug: SmugFactory = Arc::new({
+        let redactor = redactor.clone();
+        move |data_dir: &Path, api_key: &ApiKey| {
+            redactor.learn_key(data_dir, api_key);
+            let clean = |e| redactor.smug_error(e);
+            let inner = smugmug(data_dir, api_key).map_err(clean)?;
+            Ok(Arc::new(CleanClient::new(inner, redactor.clone())) as Arc<dyn SmugMug>)
+        }
+    });
     let panel = Arc::new(panel::Inner {
         smugmug: smugmug.clone(),
         ledger: ledger.clone(),
@@ -177,6 +188,8 @@ pub(crate) fn extension_with_hooks(
         open: Default::default(),
         started: delivery::unix_time(std::time::SystemTime::now()),
         latest: None,
+        exports: 0,
+        newest: Default::default(),
         sent: Box::new({
             let panel = panel.clone();
             move |cx| panel.start_refresh(cx, false)
