@@ -690,6 +690,8 @@ fn compute_plan(
         &mut problems,
     )?;
     report.missing = count_missing_uuids(&existing, &remaps.remapped_images, &inserts, &mut rmk)?;
+    drop(rmk);
+    drop(rmk_tx);
 
     report.problems = problems.finish();
     report.plan = compute_plan_hash(&inserts, &remaps.image_remaps);

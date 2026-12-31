@@ -279,6 +279,8 @@ pub(crate) fn seed(
             resolve_uuids_from_catalog(tx, &check.catalog.path, check.fingerprint, &ids, None)?;
 
         let next_rev = check.revision + 1;
+        // Read right after the check, so a file put in its place later is noticed.
+        let file = view::file_number(&check.catalog.path);
         tx.execute_batch(
             "DELETE FROM collection_links;
              DELETE FROM list_known;
@@ -292,7 +294,7 @@ pub(crate) fn seed(
                 check.catalog.collections,
                 check.catalog.photos,
                 next_rev,
-                view::file_number(&check.catalog.path)
+                file
             ],
         )?;
         if same_path {

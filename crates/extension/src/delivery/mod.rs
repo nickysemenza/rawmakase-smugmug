@@ -96,7 +96,8 @@ impl Orders {
     }
 
     pub(crate) fn finish_upload(&self, send_id: i64, image: &str) {
-        if let Some(order) = lock(&self.pending).remove(&send_id) {
+        let order = lock(&self.pending).remove(&send_id);
+        if let Some(order) = order {
             self.record_image(image, order);
         }
     }
