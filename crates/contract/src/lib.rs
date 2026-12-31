@@ -396,7 +396,7 @@ pub struct Remembered {
     pub known: bool,
     /// The last refresh finished, so a sync may send.
     pub ready: bool,
-    /// Counts went back on the same catalog, so refresh must hold unpublished
+    /// Counts went back or the file is another one at the same path, so refresh must hold unpublished
     /// photos and reset counts before sync may send.
     pub restored: bool,
     /// The catalog file moved and matched by name; next observe updates its path.
@@ -414,6 +414,9 @@ pub struct Remembered {
     pub links: BTreeMap<i64, String>,
     /// The name each linked collection had at the last look.
     pub link_names: BTreeMap<i64, String>,
+    /// The gallery and last-seen name of linked collections that went away. Undo
+    /// can bring one back, and it is no new gallery then.
+    pub former: BTreeMap<i64, (String, String)>,
     /// Photos held back from new Sync uploads.
     pub held: BTreeSet<i64>,
     /// What the plugin knows to be in each of its own lists (`photo -> confirmed`),
@@ -428,7 +431,7 @@ pub struct Remembered {
 /// collections are the catalog's ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
-    /// Collections that are gone, with their links removed.
+    /// Linked collections that are gone. Their links become former ones.
     pub gone: BTreeSet<i64>,
     /// New links. Either side already linked otherwise is an error.
     pub links: BTreeMap<i64, String>,

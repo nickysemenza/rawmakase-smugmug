@@ -455,6 +455,8 @@ struct Oracle {
     unacked_own: BTreeMap<u64, String>,
     /// Logical identity -> (numeric col_id, SmugMug album URI, last-seen name).
     identity_album: BTreeMap<u64, (i64, String, String)>,
+    /// Those that went away, by numeric id: `(identity, album, last-seen name)`.
+    former: BTreeMap<i64, (u64, String, String)>,
     /// Every logical identity ever bound to a SmugMug album in this catalog,
     /// with the numeric id it had (handles restoring another backup of the same catalog).
     ever_album: BTreeMap<u64, (i64, String)>,
@@ -507,6 +509,7 @@ impl Oracle {
             active_list: BTreeMap::new(),
             unacked_own: BTreeMap::new(),
             identity_album: BTreeMap::new(),
+            former: BTreeMap::new(),
             ever_album: BTreeMap::new(),
             reused_link_albums: BTreeMap::new(),
             gallery_paths: BTreeMap::new(),
@@ -623,6 +626,7 @@ impl Oracle {
                 self.active_list.clear();
                 self.unacked_own.clear();
                 self.identity_album.clear();
+                self.former.clear();
                 self.ever_album.clear();
                 self.reused_link_albums.clear();
                 self.list_known.clear();
@@ -653,6 +657,7 @@ impl Oracle {
                 self.active_list.clear();
                 self.unacked_own.clear();
                 self.identity_album.clear();
+                self.former.clear();
                 self.ever_album.clear();
                 self.reused_link_albums.clear();
                 self.list_known.clear();
@@ -799,6 +804,7 @@ impl Oracle {
         // Gone links drop; absent active lists retire.
         self.identity_album
             .retain(|ident, _| live_idents.contains(ident));
+        self.former.clear();
         self.active_list
             .retain(|ident, _| live_idents.contains(ident));
 
@@ -875,8 +881,7 @@ impl Oracle {
 
         self.record_reused_links(snap, &cols, &live_idents);
         // Gone links drop.
-        self.identity_album
-            .retain(|ident, _| live_idents.contains(ident));
+        self.settle_gone_links(snap, &cols, &live_idents);
         // Update remembered name for confirmed-itself links.
         for (&col_id, &ident) in &snap.identities {
             if self.link_is_itself(snap, col_id, ident) {
@@ -956,6 +961,43 @@ impl Oracle {
         let (c, p) = snap.counts();
         self.high_cols = self.high_cols.max(c);
         self.high_photos = self.high_photos.max(p);
+    }
+
+    /// A linked collection that went away keeps its gallery for when it comes
+    /// back, unless another one stands for the gallery by then.
+    fn settle_gone_links(
+        &mut self,
+        snap: &CatalogSnapshot,
+        cols: &BTreeMap<i64, (String, Option<i64>, String)>,
+        live_idents: &BTreeSet<u64>,
+    ) {
+        let (live, gone): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.identity_album)
+                .into_iter()
+                .partition(|(ident, _)| live_idents.contains(ident));
+        self.identity_album = live;
+        for (ident, (cid, album, seen)) in gone {
+            if !cols.contains_key(&cid) {
+                self.former.insert(cid, (ident, album, seen));
+            }
+        }
+        for (cid, (ident, album, seen)) in self.former.clone() {
+            let taken = self.identity_album.values().any(|(_, a, _)| *a == album)
+                || self.reused_link_albums.values().any(|a| *a == album);
+            if !cols.contains_key(&cid) || taken || self.ever_list_col_ids.contains(&cid) {
+                continue;
+            }
+            self.former.remove(&cid);
+            let Some(&now) = snap.identities.get(&cid) else {
+                continue;
+            };
+            // A new one with the old id and name can't be told from the old one.
+            if now == ident || cols[&cid].0 == seen {
+                self.identity_album.insert(now, (cid, album, seen));
+            } else {
+                self.reused_link_albums.insert(cid, album);
+            }
+        }
     }
 
     fn record_reused_links(

@@ -366,3 +366,195 @@ fn moving_to_unrelated_catalog_drops_remembered_ids_and_keeps_holds_and_marks() 
     assert!(after.remembered.held.contains(&4));
     assert!(after.remembered.marked.contains(&1));
 }
+
+#[test]
+fn a_restored_catalog_releases_no_photo() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[NEW], [3]);
+    let backup = h.data_dir.path().join("Before.rawmakase");
+    app.sql(&format!("VACUUM INTO '{}'", backup.display()));
+    put(&app, "Never published", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    assert!(app.tree()[NEW].is_empty());
+    assert_eq!(app.tree()[NEVER], [3]);
+    let prior = h.ledger.view(&app.catalog).unwrap();
+    assert!(prior.remembered.held.contains(&3));
+    std::fs::rename(backup, &app.catalog).unwrap();
+    let app = reopen(&h, app.catalog.clone());
+    let restored = h.ledger.view(&app.catalog).unwrap();
+    let result = refresh(&*app, &*h.ledger).unwrap();
+    let after = h.ledger.view(&app.catalog).unwrap();
+    let tree = app.tree();
+    let sent = sync(&h, &[3]);
+    assert!(
+        after.remembered.held.contains(&3) && sends(&h).is_empty(),
+        "restore flag={}, held={:?}, tree={tree:?}, refresh={result:?}, sync={sent:?}, sends={:?}",
+        restored.remembered.restored,
+        after.remembered.held,
+        sends(&h)
+    );
+}
+
+#[test]
+fn a_mark_stays_until_every_gallery_has_the_photo() {
+    let (h, app) = synced();
+    let best = Album {
+        name: "Best".into(),
+        ..album_at("/api/v2/album/Best")
+    };
+    h.smug.set_albums(vec![album_at(TRIP), best.clone()]);
+    for (id, key) in [(3, "K3"), (4, "K4")] {
+        let mark = h.ledger.store.mark().unwrap();
+        let sent = h.ledger.store.begin_upload(
+            &format!("u{id}"),
+            &best,
+            &format!("{id}.jpg"),
+            key,
+            mark,
+            "nicky",
+            None,
+        );
+        let image = RemoteImage {
+            uri: format!("/api/v2/image/{key}"),
+            url: None,
+        };
+        h.ledger.store.finish_upload(went(sent).id, &image).unwrap();
+    }
+    let mark = h.ledger.store.mark().unwrap();
+    let sent = h
+        .ledger
+        .store
+        .begin_upload("u1", &best, "1.jpg", "k9", mark, "nicky", None);
+    let image = RemoteImage {
+        uri: "/api/v2/image/K9".into(),
+        url: None,
+    };
+    h.ledger.store.finish_upload(went(sent).id, &image).unwrap();
+    refresh(&*app, &*h.ledger).unwrap();
+    put(&app, "Needs republishing", 1);
+    let first = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(first.edited[0].1.len(), 2);
+    assert_eq!(app.tree()["SmugMug/Best"], [1, 3, 4]);
+    take(&app, "Best", 3);
+    take(&app, "Best", 4);
+    app.sql("UPDATE collections SET name='Favorites' WHERE name='Best'");
+    let pending = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(pending.link_doubts.len(), 1);
+    assert_eq!(app.tree()[EDITED], [1]);
+    let one = sync(&h, &[1]);
+    h.host.wait_for(|r| count_panel_updates(r) >= 1);
+    assert_eq!(sends(&h), ["smug.replace:/api/v2/image/K1"]);
+    answer_doubt(&h, "keep-link-", "Still Best");
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()["SmugMug/Favorites"], [1, 3, 4]);
+    let again = refresh(&*app, &*h.ledger).unwrap();
+    let two = sync(&h, &[1]);
+    assert!(
+        sends(&h).iter().any(|s| s.contains("K9")),
+        "first={first:?} pending={pending:?}, first sync={one:?}, after confirmation={again:?}, second sync={two:?}, sends={:?}",
+        sends(&h)
+    );
+}
+
+#[test]
+fn a_deleted_collection_that_undo_brings_back_keeps_its_gallery() {
+    let (h, app) = synced();
+    app.sql(
+        "UPDATE collections SET name='Summer' WHERE name='Trip';
+             INSERT INTO meta SELECT 'collection_id_high',cast(max(id) as text) FROM collections;",
+    );
+    refresh(&*app, &*h.ledger).unwrap();
+    app.sql(
+        "CREATE TABLE saved AS SELECT * FROM collections WHERE name='Summer';
+             DELETE FROM collection_photos WHERE collection IN (SELECT id FROM saved);
+             DELETE FROM collections WHERE name='Summer';",
+    );
+    // Sync while Summer is absent. No writes to catalog, Undo remains available.
+    let first = sync(&h, &[1]);
+    assert!(sends(&h).is_empty());
+    app.sql(
+        "INSERT INTO collections SELECT * FROM saved;
+             INSERT INTO collection_photos SELECT id,1 FROM saved;
+             INSERT INTO collection_photos SELECT id,2 FROM saved;",
+    );
+    let result = refresh(&*app, &*h.ledger).unwrap();
+    let tree = app.tree();
+    let second = sync(&h, &[1]);
+    assert!(
+        sends(&h).is_empty(),
+        "first={first:?} tree={tree:?} refresh={result:?} second={second:?} sends={:?}",
+        sends(&h)
+    );
+}
+
+#[test]
+fn an_answer_counts_only_for_the_photos_that_were_shown() {
+    let (h, app) = synced();
+    take(&app, "Trip", 1);
+    take(&app, "Trip", 2);
+    put(&app, "Trip", 3);
+    app.sql("UPDATE collections SET name='Summer' WHERE name='Trip'");
+    let panel = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&panel).unwrap();
+    let mut buttons = Vec::new();
+    collect_buttons(&panel, &mut buttons);
+    let id = buttons
+        .iter()
+        .find(|(id, _)| id.starts_with("drop-link-"))
+        .unwrap()
+        .0
+        .clone();
+    let before = h.ledger.view(&app.catalog).unwrap().remembered;
+    put(&app, "Summer", 4);
+    let updates = count_panel_updates(&h.host.recorded());
+    h.host.click(PANEL_ID, &id).unwrap();
+    h.host.wait_for(|r| count_panel_updates(r) > updates);
+    let after = h.ledger.view(&app.catalog).unwrap().remembered;
+    assert_eq!(before.revision, after.revision, "held={:?}", after.held);
+}
+
+#[test]
+fn a_collection_whose_gallery_got_another_one_stays_out() {
+    let (h, app) = synced();
+    app.sql(
+        "INSERT INTO meta SELECT 'collection_id_high',cast(max(id) as text) FROM collections;
+         CREATE TABLE saved AS SELECT * FROM collections WHERE name='Trip';
+         DELETE FROM collection_photos WHERE collection IN (SELECT id FROM saved);
+         DELETE FROM collections WHERE name='Trip';",
+    );
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()["SmugMug/Trip"], [1, 2]);
+    app.sql(
+        "UPDATE saved SET name='Old trip';
+         INSERT INTO collections SELECT * FROM saved;
+         INSERT INTO collection_photos SELECT id,3 FROM saved;",
+    );
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(done.blocked_lists.len(), 1, "{done:?}");
+    sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}
+
+#[test]
+fn a_restored_catalog_holds_what_a_returning_collection_had_unpublished() {
+    let (h, app) = synced();
+    app.sql("INSERT INTO meta SELECT 'collection_id_high',cast(max(id) as text) FROM collections");
+    put(&app, "Trip", 3);
+    refresh(&*app, &*h.ledger).unwrap();
+    let backup = h.data_dir.path().join("Before.rawmakase");
+    app.sql(&format!("VACUUM INTO '{}'", backup.display()));
+    app.sql(
+        "DELETE FROM collection_photos WHERE collection IN
+             (SELECT id FROM collections WHERE name='Trip');
+         DELETE FROM collections WHERE name='Trip';",
+    );
+    sync(&h, &[1]);
+    std::fs::rename(backup, &app.catalog).unwrap();
+    let app = reopen(&h, app.catalog.clone());
+    refresh(&*app, &*h.ledger).unwrap();
+    assert!(app.tree()[NEVER].contains(&3));
+    sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}

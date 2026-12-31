@@ -1,6 +1,7 @@
 //! What a RAWmakase catalog says about the published photos: which were edited
 //! since, which collections they are in, and what the ledger remembers for it.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -247,9 +248,9 @@ fn read_remembered(
         }
     }
 
-    let saved: Option<(String, i64, i64, i64, i64, i64)> = ledger
+    let saved: Option<(String, i64, i64, i64, i64, i64, i64)> = ledger
         .query_row(
-            "SELECT path, collections, photos, ready, known, revision
+            "SELECT path, collections, photos, ready, known, revision, file
              FROM remembered_catalog WHERE id = 1",
             [],
             |r| {
@@ -260,11 +261,12 @@ fn read_remembered(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((saved_path, saved_cols, saved_photos, ready, known, revision)) = saved else {
+    let Some((saved_path, saved_cols, saved_photos, ready, known, revision, file)) = saved else {
         return Ok(rem);
     };
     rem.revision = revision;
@@ -282,7 +284,15 @@ fn read_remembered(
         rem.moved = true;
     }
 
+    // The app writes in its file and never replaces it.
+    let replaced = !path_changed && file != file_number(&id.path);
+
     rem.lists = read_lists(ledger)?;
+    let mut stmt = ledger.prepare("SELECT collection, album, name FROM former_links")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))? {
+        let (col, gallery) = row?;
+        rem.former.insert(col, gallery);
+    }
     let mut stmt = ledger.prepare("SELECT collection, album, name FROM collection_links")?;
     for row in stmt.query_map([], |r| {
         Ok((
@@ -312,7 +322,7 @@ fn read_remembered(
     }
 
     rem.known = known != 0;
-    if counts_back {
+    if counts_back || replaced {
         rem.ready = false;
         rem.restored = rem.known;
     } else {
@@ -320,6 +330,11 @@ fn read_remembered(
     }
 
     Ok(rem)
+}
+
+/// Tells a file from another one that took its place.
+pub(crate) fn file_number(path: &Path) -> i64 {
+    std::fs::metadata(path).map_or(0, |m| m.ino() as i64)
 }
 
 /// Every collection id that ever was one of the plugin's lists in the remembered catalog.

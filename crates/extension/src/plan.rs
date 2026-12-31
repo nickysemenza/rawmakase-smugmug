@@ -36,6 +36,7 @@ pub(crate) struct ListDoubt {
 pub(crate) struct LinkDoubt {
     pub(crate) collection: i64,
     pub(crate) album: String,
+    pub(crate) photos: Photos,
     pub(crate) gallery: String,
     pub(crate) seen: String,
     pub(crate) current_name: String,
@@ -161,6 +162,7 @@ pub(crate) fn link_doubts(view: &CatalogView) -> Vec<LinkDoubt> {
         out.push(LinkDoubt {
             collection: id,
             album: album.clone(),
+            photos: view.members.get(&id).cloned().unwrap_or_default(),
             gallery,
             seen,
             current_name: c.name.clone(),
@@ -236,9 +238,7 @@ pub(crate) fn work(view: &CatalogView) -> Work {
     }
     work.aside = known.held.clone();
     for gallery in &view.galleries {
-        if doubted_albums.contains(gallery.album.as_str()) {
-            continue;
-        }
+        let doubted = doubted_albums.contains(gallery.album.as_str());
         let mut links = known.links.iter();
         let linked = links.find(|(id, album)| **album == gallery.album && places.contains_key(id));
         let members = linked.and_then(|(id, _)| view.members.get(id));
@@ -247,7 +247,9 @@ pub(crate) fn work(view: &CatalogView) -> Work {
                 true => Some(images),
                 false => gallery.edited.get(photo),
             };
-            if let Some(images) = behind {
+            if behind.is_some() && doubted {
+                work.held.insert(*photo);
+            } else if let Some(images) = behind {
                 let albums = work.albums.entry(*photo).or_default();
                 albums.insert(gallery.album.clone());
                 if members.is_some_and(|m| m.contains(photo)) {
@@ -328,6 +330,16 @@ pub(crate) fn blocked_lists(view: &CatalogView) -> Vec<(i64, Vec<String>, String
     blocked
 }
 
+/// Collections that came back after their gallery got another one.
+pub(crate) fn replaced(view: &CatalogView) -> Vec<Vec<String>> {
+    let known = &view.remembered;
+    let former = known
+        .former
+        .keys()
+        .filter(|id| !known.lists.contains_key(id));
+    former.filter_map(|&id| collection_path(view, id)).collect()
+}
+
 fn is_root(c: &CollectionEntry) -> bool {
     c.kind == "set" && c.parent.is_none() && c.name == ROOT
 }
@@ -355,8 +367,11 @@ fn collection_path(view: &CatalogView, id: i64) -> Option<Vec<String>> {
 
 fn places(view: &CatalogView, doubted_cols: &BTreeSet<i64>) -> BTreeMap<i64, Vec<String>> {
     let mut places = BTreeMap::new();
+    let known = &view.remembered;
     for &id in view.collections.keys() {
-        if view.remembered.lists.contains_key(&id) || doubted_cols.contains(&id) {
+        let not_its =
+            known.lists.contains_key(&id) || (known.former.contains_key(&id) && !known.restored);
+        if not_its || doubted_cols.contains(&id) {
             continue;
         }
         let Some(path) = collection_path(view, id) else {
@@ -435,8 +450,13 @@ pub(crate) fn seed(view: &CatalogView) -> Seeded {
 
 /// Applies `now` to the remembered state in memory, matching `Ledger::observe`.
 pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
-    known.links.retain(|id, _| !now.gone.contains(id));
-    known.link_names.retain(|id, _| !now.gone.contains(id));
+    for id in now.gone {
+        if let Some(album) = known.links.remove(&id) {
+            let name = known.link_names.remove(&id).unwrap_or_default();
+            known.former.insert(id, (album, name));
+        }
+    }
+    known.former.retain(|id, _| !now.links.contains_key(id));
     known.held.retain(|p| !now.release.contains(p));
     known.held.extend(now.hold);
     known.links.extend(now.links);
@@ -451,6 +471,7 @@ pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     known.list_known = now.list_known;
     known.moved = false;
     if now.restored {
+        known.former.clear();
         known.restored = false;
         known.ready = false;
     }
@@ -488,6 +509,17 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
             if known.link_names.get(&id).map(String::as_str) != Some(name.as_str()) {
                 now.link_names.insert(id, name.clone());
             }
+        }
+    }
+    // Undo brought it back: it stands for its gallery again, if none does now.
+    // It doesn't reach back past a restored catalog.
+    for (&id, (album, name)) in &known.former {
+        let kept = |(other, linked): (&i64, &String)| linked == album && !now.gone.contains(other);
+        let taken = known.links.iter().any(kept) || now.links.values().any(|a| a == album);
+        let list = known.lists.contains_key(&id);
+        if view.collections.contains_key(&id) && !taken && !list && !known.restored {
+            now.links.insert(id, album.clone());
+            now.link_names.insert(id, name.clone());
         }
     }
 

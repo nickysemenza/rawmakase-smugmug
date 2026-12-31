@@ -332,6 +332,7 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
             lists,
             links,
             link_names,
+            former: view.remembered.former,
             held,
             list_known,
             marked: view.remembered.marked,
@@ -575,6 +576,12 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         done.publish.insert(gallery, names(view, photos));
     }
     done.aside = work.aside.len();
+    for path in plan::replaced(view) {
+        done.blocked_lists.push(format!(
+            "{}'s gallery has another collection now, so nothing is published from this one. Move its photos there, or into a new collection.",
+            show(&path)
+        ));
+    }
     for (_, path, former) in plan::blocked_lists(view) {
         done.blocked_lists.push(format!(
             "{} has the id of an earlier {} list, so nothing is published from it. Move its photos into a new collection to publish them.",

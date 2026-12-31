@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS remembered_catalog (
     photos INTEGER NOT NULL,
     known INTEGER NOT NULL DEFAULT 0 CHECK (known IN (0, 1)),
     ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0, 1)),
-    revision INTEGER NOT NULL DEFAULT 0
+    revision INTEGER NOT NULL DEFAULT 0,
+    file INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS legacy (id INTEGER PRIMARY KEY CHECK (id = 1));
 CREATE TABLE IF NOT EXISTS own_lists (
@@ -58,6 +59,11 @@ CREATE TABLE IF NOT EXISTS collection_links (
     collection INTEGER PRIMARY KEY,
     album TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS former_links (
+    collection INTEGER PRIMARY KEY,
+    album TEXT NOT NULL,
+    name TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS held (
     photo_uuid TEXT PRIMARY KEY
@@ -554,8 +560,10 @@ fn bump_after_resolve(
     } else {
         let path = path_str(&catalog.path)?;
         tx.execute(
-            "UPDATE remembered_catalog SET path = ?1, revision = ?2 WHERE id = 1",
-            params![path, next_rev],
+            "UPDATE remembered_catalog
+             SET file = CASE WHEN path = ?1 THEN file ELSE ?3 END, path = ?1, revision = ?2
+             WHERE id = 1",
+            params![path, next_rev, view::file_number(&catalog.path)],
         )?;
     }
     Ok(next_rev)
@@ -637,6 +645,10 @@ fn insert_link(
     tx.execute(
         "INSERT INTO collection_links (collection, album, name) VALUES (?1, ?2, ?3)",
         params![collection, album, name],
+    )?;
+    tx.execute(
+        "DELETE FROM former_links WHERE collection = ?1",
+        [collection],
     )?;
     Ok(())
 }
@@ -1019,20 +1031,21 @@ impl Ledger for Store {
         let uuids = resolve_checked_uuids(&catalog.path, fingerprint, held)?;
 
         let next_rev = revision + 1;
+        let file = view::file_number(&catalog.path);
         tx.execute_batch(
             "DELETE FROM collection_links;
              DELETE FROM list_known;
              DELETE FROM remembered_catalog;",
         )?;
         tx.execute(
-            "INSERT INTO remembered_catalog (id, path, collections, photos, revision)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![path, catalog.collections, catalog.photos, next_rev],
+            "INSERT INTO remembered_catalog (id, path, collections, photos, revision, file)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            params![path, catalog.collections, catalog.photos, next_rev, file],
         )?;
         if same_path {
             tx.execute("UPDATE own_lists SET active = 0", [])?;
         } else {
-            tx.execute("DELETE FROM own_lists", [])?;
+            tx.execute_batch("DELETE FROM own_lists; DELETE FROM former_links;")?;
         }
         for (&col, list) in lists {
             tx.execute(
@@ -1104,7 +1117,8 @@ impl Ledger for Store {
         let next_rev = revision + 1;
         tx.execute(
             "UPDATE remembered_catalog
-             SET path = ?1, collections = ?2, photos = ?3,
+             SET file = CASE WHEN path = ?1 AND NOT ?4 THEN file ELSE ?6 END,
+                 path = ?1, collections = ?2, photos = ?3,
                  ready = CASE WHEN ?4 THEN 0 ELSE ready END, revision = ?5
              WHERE id = 1",
             params![
@@ -1112,12 +1126,21 @@ impl Ledger for Store {
                 catalog.collections,
                 catalog.photos,
                 observed.restored,
-                next_rev
+                next_rev,
+                view::file_number(&catalog.path)
             ],
         )?;
 
         for &col in &observed.gone {
+            tx.execute(
+                "INSERT OR REPLACE INTO former_links (collection, album, name)
+                 SELECT collection, album, name FROM collection_links WHERE collection = ?1",
+                [col],
+            )?;
             tx.execute("DELETE FROM collection_links WHERE collection = ?1", [col])?;
+        }
+        if observed.restored {
+            tx.execute("DELETE FROM former_links", [])?;
         }
         for (col, album, name) in &canonical_links {
             insert_link(&tx, *col, album, name)?;
