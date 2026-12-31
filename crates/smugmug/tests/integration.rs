@@ -1500,9 +1500,9 @@ fn node_row(
     album_uri: Option<&str>,
 ) -> serde_json::Value {
     let mut uris = serde_json::Map::new();
-    if let Some(parent) = parent {
-        uris.insert("ParentNode".into(), json!(parent));
-    }
+    // What SmugMug itself answers when it doesn't name the parent.
+    let own = format!("/api/v2/node/{id}!parent");
+    uris.insert("ParentNode".into(), json!(parent.unwrap_or(&own)));
     if let Some(album) = album_uri {
         uris.insert("Album".into(), json!(album));
     }

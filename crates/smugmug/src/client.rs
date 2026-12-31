@@ -525,7 +525,10 @@ impl ApiNode {
             None | Some(serde_json::Value::Null) => ApiNodeUris::default(),
             Some(serde_json::Value::Object(u)) => ApiNodeUris {
                 album: opt_str(u, "Album", "Node.Uris")?.map(ToOwned::to_owned),
-                parent_node: opt_str(u, "ParentNode", "Node.Uris")?.map(ToOwned::to_owned),
+                // SmugMug mostly gives `<this node>!parent`, which says nothing.
+                parent_node: opt_str(u, "ParentNode", "Node.Uris")?
+                    .filter(|parent| !parent.ends_with("!parent"))
+                    .map(ToOwned::to_owned),
             },
             Some(_) => return Err("Node.Uris is not a JSON object".to_string()),
         };
