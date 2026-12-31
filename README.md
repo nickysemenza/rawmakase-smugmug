@@ -2,7 +2,7 @@
 
 A [RAWmakase](https://github.com/pch/rawmakase) extension that publishes exports to SmugMug and updates photos already published there, including those published from Lightroom Classic.
 
-> **Not ready for real galleries.** After a lost reply from SmugMug, this version can mistake an older photo for the one it sent, and later replace the wrong one. A redesign is in progress. There is no release yet.
+> **Early version.** It hasn't been used on real galleries yet, and there is no release. If SmugMug doesn't clearly answer a send, nothing more goes out for that photo until you check the gallery and settle it in Preferences > Extensions > SmugMug.
 
 ## What it does
 

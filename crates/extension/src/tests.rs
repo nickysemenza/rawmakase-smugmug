@@ -2001,7 +2001,10 @@ fn cancelled_export_and_stop_work() {
     h.host
         .wait_for(|r| r.iter().any(|e| matches!(e, Recorded::Progress { .. })));
     h.host.cancel(end_id);
-    assert_eq!(h.host.wait(end_id).unwrap_err().code, ErrorCode::Cancelled);
+    let stopped = h.host.wait(end_id).unwrap_err();
+    assert_eq!(stopped.code, ErrorCode::Cancelled);
+    // Three files were still on their way.
+    assert!(stopped.message.starts_with("unconfirmed"), "{stopped:?}");
     h.host.event(AppEvent::ExportStopped(ExportStopped {
         delivery: "1".into(),
         destination: DESTINATION_ID.into(),

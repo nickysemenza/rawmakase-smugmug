@@ -698,6 +698,8 @@ impl Delivery {
         let mut told: Option<(usize, Instant)> = None;
         loop {
             if cx.is_cancelled() {
+                // Before the lock goes, so no waiting file starts after this.
+                shared.stop.store(true, Ordering::Relaxed);
                 // A file still on its way is cut off, and left unconfirmed.
                 let unsure = state.working > 0 || state.results.values().any(|r| r.unconfirmed);
                 let message = match unsure {
