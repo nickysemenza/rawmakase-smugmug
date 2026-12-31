@@ -1,6 +1,7 @@
 //! The SmugMug collections, against an app that keeps a real catalog file.
+use super::sync::{NEVER, put, sends, sync, synced, take};
 use super::*;
-use crate::collections::{App, Refreshed, refresh, wait_until_ready};
+use crate::collections::{App, refresh, wait_until_ready};
 use rusqlite::{Connection, params};
 use std::io::{BufRead, BufReader, Write};
 
@@ -125,15 +126,18 @@ impl App for FakeApp {
                 let mut stmt = db
                     .prepare("SELECT id, name, parent, kind FROM collections")
                     .unwrap();
-                let rows = stmt.query_map([], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "parent_id": r.get::<_, Option<i64>>(2)?,
-                        "kind": r.get::<_, String>(3)?,
-                    }))
-                });
-                let rows: Vec<Value> = rows.unwrap().map(Result::unwrap).collect();
+                let rows: Vec<Value> = stmt
+                    .query_map([], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "name": r.get::<_, String>(1)?,
+                            "parent_id": r.get::<_, Option<i64>>(2)?,
+                            "kind": r.get::<_, String>(3)?,
+                        }))
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
                 Ok(json!({"collections": rows}))
             }
             "create_collection" => {
@@ -213,112 +217,6 @@ pub(super) fn setup() -> (tempfile::TempDir, FakeApp, Arc<FakeLedger>) {
     (dir, app, ledger)
 }
 
-#[test]
-fn a_photo_is_listed_from_its_edit_until_it_is_published_again() {
-    let (_dir, app, ledger) = setup();
-    app.sql(
-        "UPDATE photos SET edited_at = '2026-12-31 01:59:59' WHERE id = 1;
-         UPDATE photos SET edited_at = '2026-12-31 02:00:00' WHERE id IN (2, 3);",
-    );
-    let done = refresh(&app, &*ledger).unwrap();
-    assert_eq!(done.edited, [("2.NEF".into(), vec!["Trip".to_string()])]);
-    let added = ["1.NEF", "2.NEF"].map(String::from).to_vec();
-    assert_eq!(done.added, BTreeMap::from([("Trip".into(), added)]));
-    // Photo 3 was edited too, but isn't published.
-    assert_eq!(app.tree()[EDITED], [2]);
-
-    ledger
-        .store
-        .note_exported("u2", "/api/v2/image/K2", AT + 1)
-        .unwrap();
-    app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
-    refresh(&app, &*ledger).unwrap();
-    assert_eq!(app.tree()[EDITED], [1]);
-
-    // Nothing new, nothing touched.
-    app.take_changes();
-    let again = refresh(&app, &*ledger).unwrap();
-    assert_eq!((again.edited.len(), again.added.len()), (1, 0));
-    assert_eq!(app.take_changes(), [""; 0]);
-}
-
-#[test]
-fn a_photo_in_two_galleries_is_listed_until_both_have_the_edit() {
-    let (_dir, app, ledger) = setup();
-    upload(&ledger, "u1", "/api/v2/album/Best", "K9");
-    app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
-    let note = |image: &str| ledger.store.note_exported("u1", image, AT + 5).unwrap();
-    note("/api/v2/image/K9");
-    let done = refresh(&app, &*ledger).unwrap();
-    // Both galleries have the same name, and a collection stands for one only.
-    assert_eq!((done.edited.len(), done.blocked.len()), (1, 1));
-    note("/api/v2/image/K1");
-    assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 0);
-    assert_eq!(app.tree()[EDITED], [0; 0]);
-}
-
-#[test]
-fn galleries_only_gain_photos_and_keep_what_the_person_added() {
-    let (_dir, app, ledger) = setup();
-    app.sql(
-        "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'), (51, 'Trip', 50, 'collection');
-         INSERT INTO collection_photos VALUES (51, 1), (51, 4);",
-    );
-    let done = refresh(&app, &*ledger).unwrap();
-    assert_eq!(done.added["Trip"], ["2.NEF"]);
-    // Photo 4 was there before anything was synced.
-    assert_eq!((done.ignored, done.aside, done.publish.len()), (1, 0, 0));
-    let tree = app.tree();
-    assert_eq!(tree["SmugMug/Trip"], [1, 2, 4]);
-    assert_eq!(tree["SmugMug/Never published"], [0; 0]);
-    assert_eq!(tree.len(), 4);
-}
-
-#[test]
-fn another_open_catalog_is_left_alone() {
-    let (_dir, app, ledger) = setup();
-    // The app has more photos, or this photo under another id, than the file.
-    for (cmd, reply) in [
-        (
-            "photos",
-            json!({"total": 5, "photos": [{"id": 1, "filename": "1.NEF"}]}),
-        ),
-        (
-            "photos",
-            json!({"total": 4, "photos": [{"id": 7, "filename": "1.NEF"}]}),
-        ),
-        (
-            "collections",
-            json!({"collections": [{"id": 9, "name": "x", "parent_id": null, "kind": "set"}]}),
-        ),
-    ] {
-        struct Other<'a>(&'a FakeApp, &'a str, Value);
-        impl App for Other<'_> {
-            fn catalog(&self) -> Result<PathBuf, String> {
-                self.0.catalog()
-            }
-            fn ask(&self, request: Value) -> Result<Value, String> {
-                match request["cmd"] == self.1 {
-                    true => Ok(self.2.clone()),
-                    false => self.0.ask(request),
-                }
-            }
-        }
-        let why = refresh(&Other(&app, cmd, reply), &*ledger).unwrap_err();
-        assert!(why.contains("isn't the one"), "{why}");
-        assert_eq!(app.take_changes(), [""; 0]);
-    }
-}
-
-#[test]
-fn a_taken_name_is_reported_and_nothing_goes_there() {
-    let (_dir, app, ledger) = setup();
-    app.sql("INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'collection')");
-    let why = refresh(&app, &*ledger).unwrap_err();
-    assert!(why.contains("rename it"), "{why}");
-    assert_eq!(app.take_changes(), [""; 0]);
-}
-
 /// Answers on a control socket, as `app_dir` then says.
 pub(super) fn serve(app: &Arc<FakeApp>, app_dir: &Path) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -357,6 +255,112 @@ pub(super) fn serve(app: &Arc<FakeApp>, app_dir: &Path) {
 }
 
 #[test]
+fn a_photo_is_listed_from_its_edit_until_it_is_published_again() {
+    let (_dir, app, ledger) = setup();
+    app.sql(
+        "UPDATE photos SET edited_at = '2026-12-31 01:59:59' WHERE id = 1;
+         UPDATE photos SET edited_at = '2026-12-31 02:00:00' WHERE id IN (2, 3);",
+    );
+    let done = refresh(&app, &*ledger).unwrap();
+    assert_eq!(done.edited, [("2.NEF".into(), vec!["Trip".to_string()])]);
+    assert_eq!(
+        done.added,
+        BTreeMap::from([("Trip".into(), vec!["1.NEF".into(), "2.NEF".into()])])
+    );
+    assert_eq!(app.tree()[EDITED], [2]);
+
+    ledger
+        .store
+        .note_exported("u2", "/api/v2/image/K2", AT + 1)
+        .unwrap();
+    app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
+    refresh(&app, &*ledger).unwrap();
+    assert_eq!(app.tree()[EDITED], [1]);
+
+    app.take_changes();
+    let again = refresh(&app, &*ledger).unwrap();
+    assert_eq!((again.edited.len(), again.added.len()), (1, 0));
+    assert_eq!(app.take_changes(), [""; 0]);
+}
+
+#[test]
+fn a_photo_in_two_galleries_is_listed_until_both_have_the_edit() {
+    let (_dir, app, ledger) = setup();
+    upload(&ledger, "u1", "/api/v2/album/Best", "K9");
+    app.sql("UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id = 1");
+    let note = |img: &str| ledger.store.note_exported("u1", img, AT + 5).unwrap();
+    note("/api/v2/image/K9");
+    let done = refresh(&app, &*ledger).unwrap();
+    assert_eq!((done.edited.len(), done.blocked.len()), (1, 1));
+    note("/api/v2/image/K1");
+    assert_eq!(refresh(&app, &*ledger).unwrap().edited.len(), 0);
+    assert_eq!(app.tree()[EDITED], [0; 0]);
+}
+
+#[test]
+fn galleries_only_gain_photos_and_keep_what_the_person_added() {
+    let (_dir, app, ledger) = setup();
+    app.sql(
+        "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'), (51, 'Trip', 50, 'collection');
+         INSERT INTO collection_photos VALUES (51, 1), (51, 4);",
+    );
+    let done = refresh(&app, &*ledger).unwrap();
+    assert_eq!(done.added["Trip"], ["2.NEF"]);
+    assert_eq!((done.ignored, done.aside, done.publish.len()), (1, 0, 0));
+    let tree = app.tree();
+    assert_eq!(tree["SmugMug/Trip"], [1, 2, 4]);
+    assert_eq!(tree[NEVER], [0; 0]);
+    assert_eq!(tree.len(), 4);
+}
+
+#[test]
+fn another_open_catalog_is_left_alone() {
+    let (_dir, app, ledger) = setup();
+    for (case, cmd, reply) in [
+        (
+            "more_photos",
+            "photos",
+            json!({"total": 5, "photos": [{"id": 1, "filename": "1.NEF"}]}),
+        ),
+        (
+            "different_photo_id",
+            "photos",
+            json!({"total": 4, "photos": [{"id": 7, "filename": "1.NEF"}]}),
+        ),
+        (
+            "extra_collection",
+            "collections",
+            json!({"collections": [{"id": 9, "name": "x", "parent_id": null, "kind": "set"}]}),
+        ),
+    ] {
+        struct Other<'a>(&'a FakeApp, &'a str, Value);
+        impl App for Other<'_> {
+            fn catalog(&self) -> Result<PathBuf, String> {
+                self.0.catalog()
+            }
+            fn ask(&self, request: Value) -> Result<Value, String> {
+                match request["cmd"] == self.1 {
+                    true => Ok(self.2.clone()),
+                    false => self.0.ask(request),
+                }
+            }
+        }
+        let why = refresh(&Other(&app, cmd, reply), &*ledger).unwrap_err();
+        assert!(why.contains("isn't the one"), "case {case}: {why}");
+        assert_eq!(app.take_changes(), [""; 0], "case {case}");
+    }
+}
+
+#[test]
+fn a_taken_name_is_reported_and_nothing_goes_there() {
+    let (_dir, app, ledger) = setup();
+    app.sql("INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'collection')");
+    let why = refresh(&app, &*ledger).unwrap_err();
+    assert!(why.contains("rename it"), "{why}");
+    assert_eq!(app.take_changes(), [""; 0]);
+}
+
+#[test]
 fn the_command_asks_the_app_over_its_control_socket() {
     let (dir, app, ledger) = setup();
     let app = Arc::new(app);
@@ -367,8 +371,10 @@ fn the_command_asks_the_app_over_its_control_socket() {
     assert!(why.contains("busy"), "{why}");
     wait_until_ready(&control, &AtomicBool::new(false)).unwrap();
     let done = refresh(&control, &*ledger).unwrap();
-    let added = vec!["1.NEF".into(), "2.NEF".into()];
-    assert_eq!(done.added, BTreeMap::from([("Trip".into(), added)]));
+    assert_eq!(
+        done.added,
+        BTreeMap::from([("Trip".into(), vec!["1.NEF".into(), "2.NEF".into()])])
+    );
     assert_eq!(app.tree().len(), 4);
 
     std::fs::remove_file(dir.path().join("control.json")).unwrap();
@@ -386,7 +392,6 @@ fn a_big_change_goes_in_pieces_the_app_accepts() {
              (51, 'Needs republishing', 50, 'collection');
          INSERT INTO collection_photos SELECT 51, id FROM photos WHERE id >= 10;",
     );
-    // It may be the person's, unless the record is from a build that had it.
     let why = refresh(&app, &*ledger).unwrap_err();
     assert!(why.contains("rename it first"), "{why}");
     let record = Connection::open(ledger._dir.path().join("published.sqlite")).unwrap();
@@ -395,8 +400,10 @@ fn a_big_change_goes_in_pieces_the_app_accepts() {
     assert!(!ledger.view(&app.catalog).unwrap().remembered.legacy);
     assert_eq!(app.tree()[EDITED], [0; 0]);
     let changes = app.take_changes();
-    let removals = changes.iter().filter(|c| c.starts_with("remove"));
-    assert_eq!(removals.count(), 3);
+    assert_eq!(
+        changes.iter().filter(|c| c.starts_with("remove")).count(),
+        3
+    );
 }
 
 #[test]
@@ -414,11 +421,16 @@ fn a_name_the_app_trims_is_found_again() {
         "nicky",
         None,
     ));
-    let image = RemoteImage {
-        uri: "/api/v2/image/K3".into(),
-        url: None,
-    };
-    ledger.store.finish_upload(sending.id, &image).unwrap();
+    ledger
+        .store
+        .finish_upload(
+            sending.id,
+            &RemoteImage {
+                uri: "/api/v2/image/K3".into(),
+                url: None,
+            },
+        )
+        .unwrap();
     refresh(&app, &*ledger).unwrap();
     assert_eq!(app.tree()["SmugMug/Spaced"], [3]);
     app.take_changes();
@@ -427,55 +439,62 @@ fn a_name_the_app_trims_is_found_again() {
 }
 
 #[test]
-fn a_refresh_started_in_preferences_waits_for_them_to_close() {
-    struct Closing(AtomicUsize);
-    impl App for Closing {
+fn wait_until_ready_waits_for_modal_and_pending_save_and_stops() {
+    struct StateSeq {
+        calls: AtomicUsize,
+        first_reply: Value,
+        later_reply: Value,
+    }
+    impl App for StateSeq {
         fn catalog(&self) -> Result<PathBuf, String> {
             panic!("asked too early")
         }
         fn ask(&self, _: Value) -> Result<Value, String> {
-            let left = self.0.fetch_sub(1, Ordering::SeqCst);
-            Ok(json!({"busy": false, "modal": left > 0}))
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(if n == 0 {
+                self.first_reply.clone()
+            } else {
+                self.later_reply.clone()
+            })
         }
     }
-    let app = Closing(AtomicUsize::new(1));
-    wait_until_ready(&app, &AtomicBool::new(false)).unwrap();
-    let app = Closing(AtomicUsize::new(100));
-    let why = wait_until_ready(&app, &AtomicBool::new(true)).unwrap_err();
-    assert!(why.contains("Stopped"), "{why}");
-}
 
-#[test]
-fn the_panels_button_says_how_it_went_in_the_app_and_the_panel() {
-    let h = Harness::new();
-    h.host.open_panel(PANEL_ID).unwrap();
-    h.host.click(PANEL_ID, "refresh").unwrap();
-    // No app answers here.
-    let said = |r: &[Recorded]| {
-        r.iter().any(|r| {
-            matches!(r, Recorded::Request { method, params, .. }
-                if method == "notify" && params.to_string().contains("external control"))
-        })
+    // 1. Waits for modal preferences to close.
+    let modal = StateSeq {
+        calls: AtomicUsize::new(0),
+        first_reply: json!({"busy": false, "modal": true}),
+        later_reply: json!({"busy": false, "modal": false}),
     };
-    let recorded = h
-        .host
-        .wait_for(|r| said(r) && latest_panel_update(r).is_some());
-    let mut texts = Vec::new();
-    collect_texts(&latest_panel_update(&recorded).unwrap(), &mut texts);
-    assert!(texts.join(" ").contains("external control"), "{texts:?}");
-    h.host.finish().unwrap();
+    wait_until_ready(&modal, &AtomicBool::new(false)).unwrap();
+    assert_eq!(modal.calls.load(Ordering::SeqCst), 2, "modal_close");
+
+    // 2. Waits for a pending save to finish.
+    let saving = StateSeq {
+        calls: AtomicUsize::new(0),
+        first_reply: json!({"save_state": "pending"}),
+        later_reply: json!({"save_state": "saved"}),
+    };
+    wait_until_ready(&saving, &AtomicBool::new(false)).unwrap();
+    assert_eq!(saving.calls.load(Ordering::SeqCst), 2, "pending_save");
+
+    // 3. Respects stop flag while modal stays open.
+    let stuck = StateSeq {
+        calls: AtomicUsize::new(0),
+        first_reply: json!({"busy": false, "modal": true}),
+        later_reply: json!({"busy": false, "modal": true}),
+    };
+    let why = wait_until_ready(&stuck, &AtomicBool::new(true)).unwrap_err();
+    assert!(why.contains("Stopped"), "stopped: {why}");
 }
 
 #[test]
 fn a_catalog_opened_midway_isnt_changed() {
-    /// Has another catalog open after some changes to the first.
     struct Switching<'a> {
         first: &'a FakeApp,
         other: &'a FakeApp,
         after: usize,
     }
     impl App for Switching<'_> {
-        // The app writes down which one it has open only later.
         fn catalog(&self) -> Result<PathBuf, String> {
             self.first.catalog()
         }
@@ -487,7 +506,6 @@ fn a_catalog_opened_midway_isnt_changed() {
             }
         }
     }
-    // The set, the list, its photo, the gallery, and the gallery's photos.
     for after in 1..5 {
         let (_dir, first, ledger) = setup();
         first.sql("UPDATE photos SET edited_at = '2027-01-01 00:00:00' WHERE id = 1");
@@ -500,7 +518,7 @@ fn a_catalog_opened_midway_isnt_changed() {
             after,
         };
         let why = refresh(&app, &*ledger).unwrap_err();
-        assert!(why.contains("isn't the one"), "{why}");
+        assert!(why.contains("isn't the one"), "after={after}: {why}");
         assert_eq!(first.take_changes().len(), after);
         assert_eq!(other.take_changes(), [""; 0]);
     }
@@ -528,85 +546,6 @@ fn a_common_file_name_is_found_past_the_first_page() {
 }
 
 #[test]
-fn an_edit_being_saved_is_waited_for() {
-    struct Saving(AtomicUsize);
-    impl App for Saving {
-        fn catalog(&self) -> Result<PathBuf, String> {
-            unreachable!()
-        }
-        fn ask(&self, _: Value) -> Result<Value, String> {
-            let saved = self.0.fetch_add(1, Ordering::SeqCst) > 0;
-            Ok(json!({"save_state": if saved { "saved" } else { "pending" }}))
-        }
-    }
-    let app = Saving(AtomicUsize::new(0));
-    wait_until_ready(&app, &AtomicBool::new(false)).unwrap();
-    assert_eq!(app.0.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn the_import_starts_out_with_the_open_catalog() {
-    let h = Harness::new();
-    let open_in_app = |catalog: &str| {
-        let session = json!({"last_path": catalog}).to_string();
-        std::fs::write(h.data_dir.path().join("session.json"), session).unwrap();
-    };
-    let shown =
-        |controls: &[Control]| match &find_control(controls, "rawmakase-catalog").unwrap().kind {
-            ControlKind::File { value, .. } => value.clone(),
-            other => panic!("{other:?}"),
-        };
-    let reopened = || shown(&h.host.open_panel(PANEL_ID).unwrap());
-    let choose = |path: Value| {
-        h.host.change(PANEL_ID, "rawmakase-catalog", path).unwrap();
-    };
-    assert_eq!(reopened(), None);
-    open_in_app("/a.rawmakase");
-    assert_eq!(reopened().as_deref(), Some("/a.rawmakase"));
-    open_in_app("/b.rawmakase");
-    assert_eq!(reopened().as_deref(), Some("/b.rawmakase"));
-    // The person's own choice stays until they clear it.
-    choose(json!("/mine.rawmakase"));
-    assert_eq!(reopened().as_deref(), Some("/mine.rawmakase"));
-    choose(Value::Null);
-    assert_eq!(reopened().as_deref(), Some("/b.rawmakase"));
-    h.host.finish().unwrap();
-}
-
-#[test]
-fn the_panel_breaks_the_last_refresh_down_even_after_a_restart() {
-    let h = Harness::new();
-    let many = (0..60).map(|n| (format!("P{n}.NEF"), vec!["Travel › Rome".into()]));
-    let photos = (0..12).map(|n| format!("A{n}.NEF")).collect();
-    let done = Refreshed {
-        edited: many.collect(),
-        added: BTreeMap::from([("Best".into(), photos)]),
-        blocked: vec!["Taken".into()],
-        aside: 3,
-        publish: BTreeMap::from([("Lisbon".into(), vec!["L1.NEF".into()])]),
-        create: vec!["Lisbon".into()],
-        ..Default::default()
-    };
-    // As the run of this program before left it.
-    done.save(h.data_dir.path(), &Redactor::default());
-    let panel = h.host.open_panel(PANEL_ID).unwrap();
-    validate_controls(&panel).unwrap();
-    let shown = serde_json::to_string(&panel).unwrap();
-    for text in [
-        r"1 photo\nLisbon (new, unlisted): L1.NEF",
-        r"60 photos\nP0.NEF: Travel › Rome\n",
-        "and 10 more",
-        "A9.NEF and 2 more",
-        r"1 gallery skipped: something else has the name\nTaken",
-        "3 photos",
-    ] {
-        assert!(shown.contains(text), "{text}: {shown}");
-    }
-    assert!(!shown.contains("P50.NEF"));
-    h.host.finish().unwrap();
-}
-
-#[test]
 fn an_export_takes_its_photos_off_the_list_without_a_word() {
     let h = Harness::new();
     let app = Arc::new(FakeApp::new(h.data_dir.path()));
@@ -621,7 +560,7 @@ fn an_export_takes_its_photos_off_the_list_without_a_word() {
     refresh(&*app, &*h.ledger).unwrap();
     assert_eq!(app.tree()[EDITED], [1]);
 
-    h.begin(1, json!({"action": "Update published"})).unwrap();
+    h.begin(1, update()).unwrap();
     h.file(0, "a.jpg", Some("u1")).unwrap();
     assert_eq!(h.end(1, false).unwrap().files[0].result, Sent::Sent);
     let recorded = h.host.wait_for(|r| count_panel_updates(r) >= 1);
@@ -629,4 +568,149 @@ fn an_export_takes_its_photos_off_the_list_without_a_word() {
     let told = |r: &Recorded| matches!(r, Recorded::Request { method, .. } if method == "notify");
     assert!(!recorded.iter().any(told));
     h.host.finish().unwrap();
+}
+
+#[test]
+fn a_collection_of_virtual_copies_refreshes() {
+    let h = Harness::new();
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    app.sql(
+        "UPDATE photos SET master_id=1 WHERE id=3;
+         INSERT INTO collections VALUES(50,'SmugMug',NULL,'set'),(51,'Trip',50,'collection');
+         INSERT INTO collection_photos VALUES(51,3);",
+    );
+    let done = refresh(&*app, &*h.ledger);
+    assert!(done.is_ok(), "{done:?}");
+}
+
+struct Changing<'a>(&'a FakeApp, AtomicUsize);
+impl App for Changing<'_> {
+    fn catalog(&self) -> Result<PathBuf, String> {
+        Ok(self.0.catalog.clone())
+    }
+    fn ask(&self, request: Value) -> Result<Value, String> {
+        let answer = self.0.ask(request.clone())?;
+        if request["cmd"] == "photos" && request["limit"] == 1 {
+            if self.1.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                put(self.0, "Trip", 4);
+            } else {
+                take(self.0, "Trip", 4);
+            }
+        }
+        Ok(answer)
+    }
+}
+
+#[test]
+fn a_refresh_that_gave_up_keeps_decisions() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    put(&app, "Never published", 3);
+    let changing = Changing(&app, AtomicUsize::new(0));
+    let failed = refresh(&changing, &*h.ledger);
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(changing.1.load(Ordering::SeqCst), 8);
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[NEVER], vec![3]);
+    sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}
+
+#[test]
+fn a_first_refresh_that_failed_starts_over() {
+    let (_dir, app, ledger) = setup();
+    app.sql("INSERT INTO collections VALUES (50,'SmugMug',NULL,'set'),(51,'Trip',50,'collection'),(52,'Needs publishing',50,'set'); INSERT INTO collection_photos VALUES (51,3);");
+    assert!(refresh(&app, &*ledger).is_err());
+    app.sql("UPDATE collections SET name='Unrelated' WHERE id=52; INSERT INTO collection_photos VALUES (51,4);");
+    let done = refresh(&app, &*ledger).unwrap();
+    assert!(done.publish.is_empty(), "{done:?}");
+}
+
+#[test]
+fn the_record_knows_the_last_collection_a_refresh_made() {
+    let (dir, app, ledger) = setup();
+    let mut zulu = album_at("/api/v2/album/Zulu");
+    zulu.name = "Zulu".into();
+    let s = went(ledger.store.begin_upload(
+        "u4",
+        &zulu,
+        "4.jpg",
+        &md5_bytes(b"zulu"),
+        ledger.store.mark().unwrap(),
+        "nicky",
+        None,
+    ));
+    ledger
+        .store
+        .finish_upload(
+            s.id,
+            &RemoteImage {
+                uri: "/api/v2/image/Z4".into(),
+                url: None,
+            },
+        )
+        .unwrap();
+    refresh(&app, &*ledger).unwrap();
+    let before = ledger.view(&app.catalog).unwrap();
+    assert_eq!(before.id.collections, 6);
+    app.sql("DELETE FROM collection_photos; DELETE FROM collections; INSERT INTO collections VALUES (1,'SmugMug',NULL,'set'),(4,'Private',1,'collection'); INSERT INTO collection_photos VALUES (4,3);");
+    let after = ledger.view(&app.catalog).unwrap();
+    assert_eq!(after.id.collections, 4);
+    assert!(
+        !after.remembered.ready,
+        "{:?} {:?} {:?}",
+        dir,
+        after.remembered,
+        crate::plan::work(&after)
+    );
+}
+
+#[test]
+fn the_never_published_list_is_there_from_the_start() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    let one = refresh(&*app, &*h.ledger).unwrap();
+    assert!(app.tree().contains_key(NEVER), "{one:?} {:?}", app.tree());
+}
+
+#[test]
+fn an_update_keeps_the_collections_an_earlier_build_went_by() {
+    let (h, app) = super::sync::start_with_trip();
+    app.sql("INSERT INTO collection_photos VALUES (51, 3)");
+    let record = Connection::open(h.ledger._dir.path().join("published.sqlite")).unwrap();
+    record.execute("INSERT INTO legacy VALUES (1)", []).unwrap();
+    let done = refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!((done.ignored, done.blocked.len()), (1, 0), "{done:?}");
+    let links = h.ledger.view(&app.catalog).unwrap().remembered.links;
+    assert_eq!(links[&51], TRIP);
+    put(&app, "Trip", 4);
+    let results = sync(&h, &[3, 4]);
+    assert_eq!((results[0].0, results[1].0), (Sent::Skipped, Sent::Sent));
+}
+
+#[test]
+fn a_record_from_before_collections_gets_no_links_by_name() {
+    let h = Harness::with_legacy_ledger(
+        3,
+        "INSERT INTO sends(photo_uuid,kind,album,image,file_name,file_md5,gallery,started,state,settled)
+         VALUES ('u1','upload','/api/v2/album/Trip','/api/v2/image/K1','1.jpg','bytes','Trip',123,'finished',1);
+         INSERT INTO published_copies VALUES('/api/v2/image/K1','u1','/api/v2/album/Trip',NULL);",
+    );
+    let app = Arc::new(FakeApp::new(h.data_dir.path()));
+    serve(&app, h.data_dir.path());
+    h.smug.set_albums(vec![album_at(TRIP)]);
+    app.sql("INSERT INTO collections VALUES(50,'SmugMug',NULL,'set'),(51,'Trip',50,'collection'),(52,'Needs republishing',50,'collection'); INSERT INTO collection_photos VALUES (52,4);");
+    let done = refresh(&*app, &*h.ledger);
+    let tree = app.tree();
+    let links = h.ledger.view(&app.catalog).unwrap().remembered.links;
+    put(&app, "Trip", 3);
+    if done.is_ok() {
+        sync(&h, &[3]);
+    }
+    assert!(
+        sends(&h).is_empty() && tree[EDITED] == vec![4] && !links.contains_key(&51),
+        "{:?} {links:?} {tree:?} {done:?}",
+        sends(&h)
+    );
 }
