@@ -1515,7 +1515,16 @@ fn top_folder_returns_verified_root_node_and_rejects_bad_replies() {
         if req.target.starts_with("/api/v2!authuser") {
             authuser_reply(Some("/api/v2/node/Top1"), None)
         } else {
-            ok_reply(json!({ "Node": node_row("Top1", "Top", "Folder", None, None, None) }))
+            // `Uris` may be missing altogether.
+            ok_reply(json!({
+                "Node": {
+                    "Uri": "/api/v2/node/Top1",
+                    "Name": "Top",
+                    "Type": "Folder",
+                    "NodeID": "Top1",
+                    "IsRoot": false
+                }
+            }))
         }
     });
     assert_safe_listing_error(
