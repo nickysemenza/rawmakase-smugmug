@@ -1,5 +1,6 @@
 mod cases;
 mod collections;
+mod decisions;
 mod guards;
 mod rechecks;
 mod sync;
@@ -84,6 +85,7 @@ struct FakeSmug {
     replace_fn: Mutex<Option<ReplaceFn>>,
     /// What each folder holds, by its node. `/api/v2/node/top` is the top one.
     folders: Mutex<HashMap<String, Vec<Child>>>,
+    offline: AtomicBool,
     held_fn: Mutex<Option<HeldFn>>,
     album_images_fn: Mutex<Option<AlbumImagesFn>>,
     find_fn: Mutex<Option<FindFn>>,
@@ -109,6 +111,7 @@ impl FakeSmug {
             upload_fn: Mutex::new(None),
             replace_fn: Mutex::new(None),
             folders: Mutex::default(),
+            offline: AtomicBool::new(false),
             held_fn: Mutex::new(None),
             album_images_fn: Mutex::new(None),
             find_fn: Mutex::new(None),
@@ -237,6 +240,9 @@ impl FakeSmug {
 
 impl SmugMug for FakeSmug {
     fn whoami(&self, _: &AtomicBool) -> Result<String, SmugError> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(SmugError::Unreachable("offline".into()));
+        }
         Ok("nicky".into())
     }
 
@@ -254,6 +260,7 @@ impl SmugMug for FakeSmug {
     }
 
     fn children(&self, node: &str, _: &AtomicBool) -> Result<Vec<Child>, SmugError> {
+        self.log.push(format!("smug.children {node}"));
         let folders = self.folders.lock().unwrap();
         Ok(folders.get(node).cloned().unwrap_or_default())
     }
