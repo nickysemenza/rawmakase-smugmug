@@ -134,3 +134,289 @@ fn a_deleted_empty_list_stays_deleted_until_a_photo_needs_it() {
     assert_eq!(sync(&h, &[3])[0].0, Sent::Skipped);
     h.host.finish().unwrap();
 }
+
+/// Opens the record as version 5 left it, so that the real upgrade runs.
+fn upgrade(h: &Harness) {
+    let path = h.ledger._dir.path().join("published.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE old_holds; DROP TABLE gaps; PRAGMA user_version = 5;")
+        .unwrap();
+    drop(db);
+    drop(ledger::Store::open(&path).unwrap());
+    assert!(path.with_file_name("published-v5.sqlite").exists());
+}
+
+fn upgrade_with_gap(h: &Harness, app: &FakeApp) {
+    as_version_5(h, app);
+    upgrade(h);
+}
+
+#[test]
+fn new_never_before_upgrade_refresh() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    put(&app, "Never published", 4);
+    look(&h, &app);
+    let after = app.tree()[NEVER].clone();
+    put(&app, "Trip", 4);
+    let result = sync(&h, &[4]);
+    assert!(
+        sends(&h).is_empty(),
+        "Never={after:?}, {result:?}, {:?}",
+        sends(&h)
+    );
+}
+
+#[test]
+fn new_never_during_upgrade_sync() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    put(&app, "Trip", 4);
+    h.begin(1, json!({"action":"Sync galleries"})).unwrap();
+    put(&app, "Never published", 4);
+    h.file(0, "4.jpg", Some("u4")).unwrap();
+    h.end(1, false).unwrap();
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+    look(&h, &app);
+    collection(&app, "collection", "Friends", "SmugMug");
+    put(&app, "Friends", 4);
+    let result = sync(&h, &[4]);
+    assert!(sends(&h).is_empty(), "{result:?}, {:?}", sends(&h));
+}
+
+#[test]
+fn moved_out_during_upgrade() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    app.sql("UPDATE collections SET parent=NULL WHERE name='Trip'");
+    look(&h, &app);
+    app.sql("UPDATE collections SET parent=50 WHERE name='Trip'");
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{result:?}, {:?}", sends(&h));
+}
+
+#[test]
+fn delete_undo_during_upgrade_sync() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    app.sql(
+        "DELETE FROM collection_photos WHERE collection=51; DELETE FROM collections WHERE id=51;",
+    );
+    sync(&h, &[1]);
+    app.sql("INSERT INTO collections VALUES (51,'Trip',50,'collection'); INSERT INTO collection_photos VALUES (51,1),(51,3)");
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{result:?}, {:?}", sends(&h));
+}
+
+#[test]
+fn new_add_in_rebuilt_collection() {
+    let (h, app) = start();
+    look(&h, &app);
+    app.sql(
+        "DELETE FROM collection_photos WHERE collection=51; DELETE FROM collections WHERE id=51;",
+    );
+    look(&h, &app);
+    assert_eq!(app.tree()["SmugMug/Trip"], [1]);
+    put(&app, "Trip", 3);
+    let done = look(&h, &app);
+    let result = sync(&h, &[3]);
+    assert_eq!(result[0].0, Sent::Sent, "{result:?}, {done:?}");
+}
+
+#[test]
+fn new_add_after_restore() {
+    let (h, app) = start();
+    look(&h, &app);
+    app.sql("INSERT INTO meta VALUES ('collection_id_high','900')");
+    look(&h, &app);
+    take(&app, "Trip", 3);
+    app.sql("UPDATE meta SET value='500'");
+    assert!(h.ledger.view(&app.catalog).unwrap().remembered.restored);
+    look(&h, &app);
+    put(&app, "Trip", 3);
+    let result = sync(&h, &[3]);
+    assert_eq!(result[0].0, Sent::Sent, "{result:?}");
+}
+
+/// Fails the first removal, before or after the app did it.
+struct Interrupt<'a>(&'a FakeApp, bool);
+impl crate::collections::App for Interrupt<'_> {
+    fn catalog(&self) -> Result<PathBuf, String> {
+        Ok(self.0.catalog.clone())
+    }
+    fn ask(&self, request: Value) -> Result<Value, String> {
+        let fails = request["cmd"] == "remove_from_collection";
+        if !fails || self.1 {
+            let reply = self.0.ask(request)?;
+            if !fails {
+                return Ok(reply);
+            }
+        }
+        Err("interrupted".into())
+    }
+}
+
+#[test]
+fn new_never_after_interrupted_migration() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    assert_eq!(
+        refresh(&Interrupt(&app, true), &*h.ledger).unwrap_err(),
+        "interrupted"
+    );
+    assert_eq!(app.tree()[NEVER], NONE);
+    put(&app, "Never published", 3);
+    look(&h, &app);
+    collection(&app, "collection", "Friends", "SmugMug");
+    put(&app, "Friends", 3);
+    let result = sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{result:?}, {:?}", sends(&h));
+}
+
+#[test]
+fn a_refused_removal_is_finished_by_the_next_refresh() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    refresh(&Interrupt(&app, false), &*h.ledger).unwrap_err();
+    assert_eq!(app.tree()[NEVER], [3]);
+    let done = look(&h, &app);
+    assert_eq!((done.ignored, done.aside), (1, 0));
+    assert_eq!(app.tree()[NEVER], NONE);
+}
+
+#[test]
+fn new_never_with_empty_v5() {
+    let (h, app) = super::sync::synced();
+    upgrade(&h);
+    put(&app, "Never published", 4);
+    look(&h, &app);
+    put(&app, "Trip", 4);
+    sync(&h, &[4]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}
+
+#[test]
+fn prior_explicit_never() {
+    let (h, app) = super::sync::synced();
+    put(&app, "Never published", 4);
+    look(&h, &app);
+    assert_eq!(app.tree()[NEVER], [4]);
+    upgrade(&h);
+    look(&h, &app);
+    put(&app, "Trip", 4);
+    sync(&h, &[4]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}
+
+#[test]
+fn manual_recreation_after_deletion() {
+    let (h, app) = super::sync::synced();
+    app.sql(
+        "INSERT INTO meta SELECT 'collection_id_high', cast(max(id) as text) FROM collections;
+             DELETE FROM collections WHERE name='Never published';",
+    );
+    put(&app, "Trip", 4);
+    refresh(&*app, &*h.ledger).unwrap();
+    assert_eq!(app.tree()[NEW], [4]);
+    if !app.tree().contains_key(NEVER) {
+        app.sql("INSERT INTO collections SELECT 90,'Never published',id,'collection' FROM collections WHERE name='SmugMug'");
+    }
+    put(&app, "Never published", 4);
+    let result = sync(&h, &[4]);
+    assert!(sends(&h).is_empty(), "{result:?}, {:?}", sends(&h));
+}
+
+#[test]
+fn apply_matches_persistence() {
+    let (h, app) = start();
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    let compare = || {
+        let v = h.ledger.view(&app.catalog).unwrap();
+        let in_memory = crate::collections::observe(&*h.ledger, v)
+            .map_err(|e| e.into_message())
+            .unwrap();
+        assert_eq!(
+            in_memory.remembered,
+            h.ledger.view(&app.catalog).unwrap().remembered
+        );
+    };
+    compare();
+    look(&h, &app);
+    put(&app, "Never published", 4);
+    take(&app, "Trip", 3);
+    compare();
+    put(&app, "Needs publishing", 4);
+    compare();
+    app.sql(
+        "DELETE FROM collection_photos WHERE collection=51; DELETE FROM collections WHERE id=51;",
+    );
+    compare();
+    app.sql("INSERT INTO collections VALUES (51,'Trip',50,'collection'); INSERT INTO collection_photos VALUES (51,1),(51,3)");
+    compare();
+    app.sql("INSERT INTO meta VALUES ('collection_id_high','900')");
+    compare();
+    app.sql("UPDATE meta SET value='500'");
+    compare();
+}
+
+/// Version 5 didn't keep when a photo joined a collection, so one that did
+/// before the first refresh of the new version waits until it is asked for.
+#[test]
+fn new_add_to_second_gallery_before_first_upgrade_look() {
+    let (h, app) = start();
+    let mut friends = album_at("/api/v2/album/Friends");
+    friends.name = "Friends".into();
+    h.smug.set_albums(vec![album_at(TRIP), friends.clone()]);
+    let s = went(h.ledger.store.begin_upload(
+        "u2",
+        &friends,
+        "2.jpg",
+        &md5_bytes(b"friends"),
+        h.ledger.store.mark().unwrap(),
+        "nicky",
+        None,
+    ));
+    h.ledger
+        .store
+        .finish_upload(
+            s.id,
+            &RemoteImage {
+                uri: "/api/v2/image/F2".into(),
+                url: None,
+            },
+        )
+        .unwrap();
+    look(&h, &app);
+    assert_eq!(app.tree()["SmugMug/Friends"], [2]);
+    upgrade_with_gap(&h, &app);
+    put(&app, "Friends", 3);
+    assert_eq!(look(&h, &app).ignored, 1);
+    sync(&h, &[3]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+    put(&app, "Needs publishing", 3);
+    look(&h, &app);
+    assert_eq!(sync(&h, &[3])[0].0, Sent::Sent);
+}
+
+#[test]
+fn v5_restore_preserves_new_never() {
+    let (h, app) = start();
+    look(&h, &app);
+    app.sql("INSERT INTO meta VALUES ('collection_id_high','900')");
+    look(&h, &app);
+    upgrade_with_gap(&h, &app);
+    app.sql("UPDATE meta SET value='500'");
+    put(&app, "Never published", 4);
+    assert!(h.ledger.view(&app.catalog).unwrap().remembered.restored);
+    look(&h, &app);
+    put(&app, "Trip", 4);
+    sync(&h, &[4]);
+    assert!(sends(&h).is_empty(), "{:?}", sends(&h));
+}

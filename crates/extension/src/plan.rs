@@ -311,6 +311,22 @@ pub(crate) fn own_list(view: &CatalogView, name: &str) -> Option<i64> {
         .or_else(|| lists.pop())
 }
 
+/// The Never published list the person made again after deleting the plugin's.
+/// Nothing else can be meant by that name there.
+pub(crate) fn remade_never(view: &CatalogView) -> Option<i64> {
+    let known = &view.remembered;
+    if !known.known || !active_lists(view, NEVER).is_empty() {
+        return None;
+    }
+    let taken = |id| known.lists.contains_key(id) || known.links.contains_key(id);
+    let remade = view.collections.iter().find(|(id, c)| {
+        let parent = c.parent.and_then(|p| view.collections.get(&p));
+        let there = c.name == NEVER && parent.is_some_and(is_root);
+        c.kind == "collection" && there && !taken(id)
+    });
+    remade.map(|(&id, _)| id)
+}
+
 /// Plugin lists that currently exist more than once in the catalog.
 pub(crate) fn duplicate_lists(view: &CatalogView) -> Vec<(String, Vec<String>)> {
     let mut dups = Vec::new();
@@ -471,31 +487,58 @@ fn add_gap(gaps: &mut Gaps, photo: i64, album: &str) {
     gaps.entry(photo).or_default().insert(album.to_owned());
 }
 
-/// Turns the holds of version 5 into gaps of the galleries the photos are in
-/// the collections of, so other galleries get them. Those in a collection
-/// without a gallery stay held.
-fn sort_old_holds(view: &CatalogView, now: &mut Observed) {
+/// Tells the photos version 5 set aside by itself from the person's own, once:
+/// those a gallery lacks although they are in its collection become old gaps.
+/// Any other stays held, as does one the person just put in Never published
+/// (`fresh`), so that nothing is sent on a guess.
+fn sort_old_holds(view: &CatalogView, fresh: &Photos, now: &mut Observed) {
     let known = &view.remembered;
-    let mut held = &(&known.held - &now.release) | &now.hold;
+    now.sorted = true;
+    let old = &(&known.held - &now.release) - fresh;
     let mut gaps = Gaps::new();
+    let mut seen = BTreeSet::new();
     for (collection, _) in places(view, &BTreeSet::new()) {
         let link = known.links.get(&collection);
-        let album = link.filter(|a| link_is_itself(view, collection, a));
-        for photo in unpublished(view, collection, album) {
-            match album {
-                Some(album) => add_gap(&mut gaps, photo, album),
-                None => {
-                    held.remove(&photo);
-                }
+        let Some(album) = link.filter(|a| link_is_itself(view, collection, a)) else {
+            continue;
+        };
+        seen.insert(album);
+        for photo in &unpublished(view, collection, Some(album)) & &old {
+            add_gap(&mut gaps, photo, album);
+        }
+    }
+    // A collection that is elsewhere for now may have them too. If it comes back
+    // without one, that gap is over.
+    let former = known.former.values().map(|(album, _)| album);
+    let elsewhere = known.links.values().chain(former);
+    let elsewhere: BTreeSet<&String> = elsewhere.filter(|a| !seen.contains(a)).collect();
+    for (photo, mut albums) in gaps {
+        albums.extend(elsewhere.iter().map(|a| (*a).clone()));
+        now.ignore.entry(photo).or_default().extend(albums);
+        now.release.insert(photo);
+    }
+}
+
+/// The gaps that are over: the person asked for the photo, or took it out of
+/// the collection, so that putting it back is news.
+fn gaps_over(view: &CatalogView, asked: &Photos) -> Gaps {
+    let known = &view.remembered;
+    let mut lacking: BTreeMap<&String, Photos> = BTreeMap::new();
+    for (&id, album) in &known.links {
+        if link_is_itself(view, id, album) {
+            lacking.insert(album, unpublished(view, id, Some(album)));
+        }
+    }
+    let mut over = Gaps::new();
+    for (&photo, albums) in &known.gaps {
+        for album in albums {
+            let left = lacking.get(album).is_some_and(|l| !l.contains(&photo));
+            if left || asked.contains(&photo) {
+                add_gap(&mut over, photo, album);
             }
         }
     }
-    gaps.retain(|photo, _| held.contains(photo));
-    for (photo, albums) in gaps {
-        now.ignore.entry(photo).or_default().extend(albums);
-    }
-    now.release.extend(&known.held & &held);
-    now.hold.retain(|photo| !held.contains(photo));
+    over
 }
 
 /// Applies `now` to the remembered state in memory, matching `Ledger::observe`.
@@ -529,6 +572,7 @@ pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
     }
     known.list_known = now.list_known;
     known.moved = false;
+    known.old_holds &= !now.sorted;
     if now.restored {
         known.former.clear();
         known.restored = false;
@@ -540,6 +584,7 @@ pub(crate) fn apply_observed(known: &mut Remembered, now: Observed) {
 pub(crate) fn has_changes(known: &Remembered, now: &Observed) -> bool {
     known.moved
         || now.restored
+        || now.sorted
         || !now.gone.is_empty()
         || !now.links.is_empty()
         || !now.link_names.is_empty()
@@ -585,11 +630,35 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     }
 
     let new_ids = active_lists(view, NEW);
-    let never_ids = active_lists(view, NEVER);
+    let mut never_ids = active_lists(view, NEVER);
     let edited_ids = active_lists(view, EDITED);
 
+    // One the person made again counts before a refresh takes it over, and
+    // everything in it is news until then.
+    let remade = remade_never(view);
+    let own_never = never_ids.clone();
+    never_ids.extend(remade);
+
+    let known_all = |id: i64| -> Photos {
+        known
+            .list_known
+            .get(&id)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
+    };
+
+    // An addition to any active own list is news when it isn't in that list's
+    // known membership (confirmed or not). Never published wins over Needs publishing.
+    let mut fresh_never = Photos::new();
+    for &id in &never_ids {
+        fresh_never.extend(members(id) - &known_all(id));
+    }
+    fresh_never.retain(|p| view.uuids.contains_key(p));
+
+    let sort = known.old_holds && known.known;
     if known.restored {
         now.restored = true;
+        now.unignore = gaps_over(view, &none);
         for (&id, info) in &known.lists {
             if info.active && !view.collections.contains_key(&id) {
                 now.retire_lists.insert(id);
@@ -620,25 +689,18 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
                 }
             }
         }
-        for &id in edited_ids.iter().chain(&new_ids).chain(&never_ids) {
+        for &id in edited_ids.iter().chain(&new_ids).chain(&own_never) {
             if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
                 now.list_known
                     .insert(id, photos.iter().map(|&p| (p, true)).collect());
             }
         }
-        if known.old_holds {
-            sort_old_holds(view, &mut now);
+        if sort {
+            sort_old_holds(view, &fresh_never, &mut now);
         }
         return now;
     }
 
-    let known_all = |id: i64| -> Photos {
-        known
-            .list_known
-            .get(&id)
-            .map(|m| m.keys().copied().collect())
-            .unwrap_or_default()
-    };
     let known_confirmed = |id: i64| -> Photos {
         known
             .list_known
@@ -646,14 +708,6 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
             .map(|m| m.iter().filter(|&(_, &c)| c).map(|(&p, _)| p).collect())
             .unwrap_or_default()
     };
-
-    // An addition to any active own list is news when it isn't in that list's
-    // known membership (confirmed or not). Never published wins over Needs publishing.
-    let mut fresh_never = Photos::new();
-    for &id in &never_ids {
-        fresh_never.extend(members(id) - &known_all(id));
-    }
-    fresh_never.retain(|p| view.uuids.contains_key(p));
 
     let mut fresh_new = Photos::new();
     for &id in &new_ids {
@@ -664,25 +718,10 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     let released = &fresh_new - &fresh_never;
     now.release = &known.held & &released;
     now.hold = &fresh_never - &known.held;
-    if known.old_holds {
-        sort_old_holds(view, &mut now);
+    if sort {
+        sort_old_holds(view, &fresh_never, &mut now);
     }
-    // A gap is over once the person asks for the photo, or takes it out of the
-    // collection: putting it back is then news.
-    for (photo, albums) in &known.gaps {
-        let over = |album: &&String| {
-            released.contains(photo)
-                || known.links.iter().any(|(id, linked)| {
-                    linked == *album
-                        && link_is_itself(view, *id, linked)
-                        && !unpublished(view, *id, Some(linked)).contains(photo)
-                })
-        };
-        let albums: BTreeSet<String> = albums.iter().filter(over).cloned().collect();
-        if !albums.is_empty() {
-            now.unignore.insert(*photo, albums);
-        }
-    }
+    now.unignore = gaps_over(view, &released);
 
     let published: Photos = view
         .galleries
@@ -706,7 +745,7 @@ pub(crate) fn observe(view: &CatalogView) -> Observed {
     let taken_back = &all_edited_confirmed - &all_edited_members;
     now.unmarked = &taken_back & &known.marked;
 
-    for &id in edited_ids.iter().chain(&new_ids).chain(&never_ids) {
+    for &id in edited_ids.iter().chain(&new_ids).chain(&own_never) {
         if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
             now.list_known
                 .insert(id, photos.iter().map(|&p| (p, true)).collect());

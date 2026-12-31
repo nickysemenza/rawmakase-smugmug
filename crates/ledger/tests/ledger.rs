@@ -2649,6 +2649,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         release: BTreeSet::from([1]),
         ignore: BTreeMap::new(),
         unignore: BTreeMap::new(),
+        sorted: false,
         marked: BTreeSet::from([2]),
         unmarked: BTreeSet::new(),
         list_known: BTreeMap::from([
@@ -2717,6 +2718,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         release: BTreeSet::new(),
         ignore: BTreeMap::new(),
         unignore: BTreeMap::new(),
+        sorted: false,
         marked: BTreeSet::from([3]),
         unmarked: BTreeSet::new(),
         list_known: BTreeMap::from([(11, BTreeMap::from([(3, true)]))]),

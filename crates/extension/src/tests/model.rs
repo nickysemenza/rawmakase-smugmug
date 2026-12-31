@@ -1085,6 +1085,7 @@ impl Oracle {
                 .map(|(album, _)| album)
                 .collect();
             if matching.len() == 1 {
+                self.gaps.retain(|(_, album)| album != matching[0]);
                 self.identity_album
                     .insert(ident, (col_id, matching[0].clone(), name.to_owned()));
                 self.ever_album.insert(ident, (col_id, matching[0].clone()));
@@ -1196,7 +1197,8 @@ impl Oracle {
                     // Confirmed once the app confirmed the addition!
                     entry.insert(p, prev || acked);
                 }
-            } else if (role == NEVER || (acked && applied))
+            } else if applied
+                && (role == NEVER || acked)
                 && let Some(entry) = self.list_known.get_mut(&ident)
             {
                 for p in photos {

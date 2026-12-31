@@ -398,8 +398,15 @@ fn refresh_once(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, Observe
                     .placing(&tree.id(&view), rev, list, &during)
                     .map_err(ledger_err)?;
             }
-            tree.change("remove_from_collection", list, &stale)
-                .map_err(ObserveError::Other)?;
+            if let Err(e) = tree.change("remove_from_collection", list, &stale) {
+                // What is still there wasn't put back by the person.
+                if let Ok(now) = read() {
+                    let left = now.members.get(&list).unwrap_or(&none) & listed;
+                    let left = confirmed_map(&left, &|_| true);
+                    let _ = ledger.placing(&tree.id(&view), rev, list, &left);
+                }
+                return Err(ObserveError::Other(e));
+            }
             tree.change("add_to_collection", list, &missing)
                 .map_err(ObserveError::Other)?;
         } else {
@@ -543,7 +550,8 @@ fn own(
         .ok_or_else(|| ObserveError::Other(taken("set", name)))?;
     // Earlier builds had this list and no record of it.
     let earlier = name == plan::EDITED && view.remembered.legacy;
-    let free = !view.members.contains_key(&list) || earlier;
+    let remade = plan::remade_never(view) == Some(list) && name == plan::NEVER;
+    let free = !view.members.contains_key(&list) || earlier || remade;
     let known_other = !tree.made.contains(&list) && view.remembered.lists.contains_key(&list);
     if !free || view.remembered.links.contains_key(&list) || known_other {
         return Err(ObserveError::Other(taken("collection", name)));

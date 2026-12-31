@@ -426,7 +426,8 @@ pub struct Remembered {
     /// Albums that lacked a photo of their collection when the plugin first saw
     /// it. Only those are left without it; others still get it.
     pub gaps: Gaps,
-    /// `held` is from version 5, which set photos aside by itself too.
+    /// `held` is from version 5, which set photos aside by itself too, and
+    /// isn't sorted yet.
     pub old_holds: bool,
     /// What the plugin knows to be in each of its own lists (`photo -> confirmed`),
     /// where `confirmed` is set once the app confirmed the addition or a look saw
@@ -454,6 +455,8 @@ pub struct Observed {
     pub ignore: Gaps,
     /// Gaps that are over.
     pub unignore: Gaps,
+    /// The holds of version 5 are sorted, for good.
+    pub sorted: bool,
     /// Photos newly marked for republishing.
     pub marked: BTreeSet<i64>,
     /// Photos whose manual mark was taken back.
@@ -645,8 +648,9 @@ pub trait Ledger: Send + Sync {
     /// Links a collection to a gallery and records the gallery's path. With
     /// `creation`, that is settled together with it. With `owner`, checks and
     /// claims the record for that member in the same transaction. With
-    /// `fingerprint`, checks the catalog hasn't changed before commit. Returns
-    /// the new revision.
+    /// `fingerprint`, checks the catalog hasn't changed before commit; without
+    /// it, the collection was made just now and is empty, so the gallery's old
+    /// gaps are over. Returns the new revision.
     #[allow(clippy::too_many_arguments)]
     fn link(
         &self,

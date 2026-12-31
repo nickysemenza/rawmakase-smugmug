@@ -98,8 +98,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_creations_unsettled
 ";
 
 // Schema v6 tells the photos the person set aside (`held`) from the albums that
-// lacked one from the start (`gaps`). `old_holds` has a row until a refresh has
-// sorted the holds of v5, which didn't.
+// lacked one from the start (`gaps`). `old_holds` has a row until the holds of
+// v5, which didn't, are sorted.
 const V6_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS gaps (
     photo_uuid TEXT NOT NULL,
@@ -771,7 +771,10 @@ impl Store {
                     if cur == 5 {
                         tx.execute_batch(V6_TABLES_SQL)?;
                         if opened == 5 {
-                            tx.execute("INSERT INTO old_holds VALUES (1)", [])?;
+                            tx.execute(
+                                "INSERT INTO old_holds SELECT 1 WHERE EXISTS (SELECT 1 FROM held)",
+                                [],
+                            )?;
                         }
                         cur = 6;
                     }
@@ -1226,6 +1229,9 @@ impl Ledger for Store {
             }
         }
         put_gaps(&tx, &observed.ignore, &uuids)?;
+        if observed.sorted {
+            tx.execute("DELETE FROM old_holds", [])?;
+        }
         for id in &observed.marked {
             if let Some(uuid) = uuids.get(id) {
                 tx.execute(
@@ -1277,7 +1283,7 @@ impl Ledger for Store {
                 tx.execute("DELETE FROM list_known WHERE collection = ?1", [list])?;
                 put_list_known(&tx, *list, photos.iter().map(|&p| (p, true)))?;
             }
-            tx.execute_batch("DELETE FROM legacy; DELETE FROM old_holds;")?;
+            tx.execute_batch("DELETE FROM legacy;")?;
         }
         tx.commit()?;
         Ok(next_rev)
@@ -1374,6 +1380,9 @@ impl Ledger for Store {
             params![catalog.collections, catalog.photos, next_rev],
         )?;
         insert_link(&tx, collection, &album, &col_name)?;
+        if fingerprint.is_none() {
+            tx.execute("DELETE FROM gaps WHERE album = ?1", [&album])?;
+        }
         tx.execute(
             "INSERT INTO galleries (album, path) VALUES (?1, ?2)
              ON CONFLICT (album) DO UPDATE SET path = excluded.path",

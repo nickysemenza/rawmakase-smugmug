@@ -25,9 +25,9 @@ Replacing a photo doesn't keep a copy of what SmugMug had. Nothing is ever delet
 | Needs republishing | Published photos you've edited since. Add one yourself to send it again. |
 | Never published | Photos you put there to keep them out of every gallery. Copies already published are still updated. To publish one after all, add it to Needs publishing. |
 
-Photos that a gallery's collection had but its gallery lacked when the plugin first saw them are old gaps: they stay out of that gallery, there is nothing to sort out, and other galleries still get them. To fill one, add the photo to Needs publishing, or take it out of the collection, refresh, and put it back.
+Photos that a gallery's collection had but its gallery lacked when the plugin first saw them are old gaps: they stay out of that gallery, there is nothing to sort out, and other galleries still get them. To fill one, add the photo to Needs publishing, or take it out of the collection, refresh, and put it back. Updating from a version without old gaps sorts Never published once: photos in it that a gallery lacks become old gaps, and the rest stay in it.
 
-A photo you put in Never published stays out of every gallery synced from collections, including ones it joins later, until you add it to Needs publishing. **Add to gallery** sends it anyway. Taking one out of the list changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it. You can delete Never published when it's empty; it comes back once a photo has to be in it.
+A photo you put in Never published stays out of every gallery synced from collections, including ones it joins later, until you add it to Needs publishing. **Add to gallery** sends it anyway. Taking one out of the list changes nothing, because Undo would look the same. Undo that puts a photo back in a list counts as adding it. You can delete Never published when it's empty; it comes back once a photo has to be in it. One you make again under that name works the same.
 
 Select the photos in the first two lists and export with **Sync galleries**. A refresh runs by itself after each export that sent something.
 
