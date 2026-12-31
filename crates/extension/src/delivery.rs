@@ -25,11 +25,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// From the app taking the edits to its export reaching this program, which it
-/// may have to start first, in seconds.
-const START_SLACK: i64 = 2;
-/// How soon after an export ends the app announces one that waited for it.
-const QUEUED: Duration = Duration::from_secs(3);
+/// From the app taking the edits to its next step, in seconds.
+const SLACK: i64 = 2;
+/// How soon the app goes on after starting this program or ending an export.
+const JUST_NOW: Duration = Duration::from_secs(10);
 
 const OPTION_ACTION: &str = "action";
 const OPTION_GALLERY: &str = "gallery";
@@ -63,6 +62,8 @@ pub(crate) struct Destination {
     pub(crate) photo_locks: Arc<PhotoLocks>,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) open: BTreeMap<String, Delivery>,
+    /// When this program started, in seconds since 1970.
+    pub(crate) started: i64,
     pub(crate) latest: Option<Latest>,
 }
 
@@ -99,6 +100,8 @@ struct Shared {
     data_dir: PathBuf,
     /// A time before the app took the edits it exports, in seconds since 1970.
     began: i64,
+    /// A file turned out to be older than that, so the time isn't known.
+    older: AtomicBool,
     /// The gallery's images, listed once per delivery, and the ledger's mark
     /// from just before. The ledger knows what was sent there since.
     listing: Mutex<Option<(i64, Vec<FoundImage>)>>,
@@ -344,7 +347,9 @@ impl Shared {
     /// Without this the photo only stays listed as edited, so a failure here
     /// isn't the send's.
     fn note(&self, photo_uuid: &str, image: &str) {
-        let _ = self.ledger.note_exported(photo_uuid, image, self.began);
+        if !self.older.load(Ordering::Relaxed) {
+            let _ = self.ledger.note_exported(photo_uuid, image, self.began);
+        }
     }
 
     /// Fails if a send for the photo, or to one of `copies`, is pending.
@@ -580,7 +585,19 @@ impl Shared {
     }
 }
 
-fn unix_time(at: SystemTime) -> i64 {
+/// A time before the app took the edits of an export announced at `now`. The
+/// app doesn't say when that was. It then starts this program if need be, and
+/// holds an export back while an earlier one is sent, so it can be as old as
+/// either. Too early a time only lists a photo as edited that isn't. `latest`
+/// is the earlier one's own such time, and how long ago it was last heard of.
+pub(crate) fn taken_after(now: i64, started: i64, latest: Option<(i64, Duration)>) -> i64 {
+    let just_started = now - started < JUST_NOW.as_secs() as i64;
+    let earliest = if just_started { started } else { now } - SLACK;
+    let queued = latest.filter(|(_, heard)| *heard < JUST_NOW);
+    queued.map_or(earliest, |(began, _)| began.min(earliest))
+}
+
+pub(crate) fn unix_time(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
@@ -608,8 +625,9 @@ impl ExportDestination for Destination {
         let began = self.began();
         let secret = setting(cx.settings(), SETTING_API_SECRET);
         self.redactor.learn(cx.data_dir(), &secret);
-        self.start(cx, begin, began)
-            .map_err(|e| self.redactor.error(e))
+        let started = self.start(cx, begin, began);
+        self.heard();
+        started.map_err(|e| self.redactor.error(e))
     }
 
     fn file(&mut self, _: &Context, file: ExportFile) -> Result<(), RemoteError> {
@@ -618,6 +636,11 @@ impl ExportDestination for Destination {
             .get_mut(&file.delivery)
             .ok_or_else(|| unknown(&file.delivery))?;
         let shared = &delivery.shared;
+        // As when the app held it back while this program crashed.
+        let written = std::fs::metadata(&file.path).and_then(|m| m.modified());
+        if written.is_ok_and(|at| unix_time(at) < shared.began) {
+            shared.older.store(true, Ordering::Relaxed);
+        }
         let refused = match &file.photo_uuid {
             None => Some(match shared.action {
                 Action::UpdatePublished => FileOutcome::skipped("photo has no catalog ID"),
@@ -656,14 +679,9 @@ impl ExportDestination for Destination {
 }
 
 impl Destination {
-    /// A time before the app took the edits it now exports. It does that before
-    /// it says so, and an export made while another is sent isn't announced
-    /// until that one ends; it can then be as old as the other. Too early a
-    /// time only lists a photo as edited that isn't.
     fn began(&mut self) -> i64 {
-        let now = unix_time(SystemTime::now()) - START_SLACK;
-        let queued = self.latest.as_ref().filter(|l| l.heard.elapsed() < QUEUED);
-        let began = queued.map_or(now, |l| l.began.min(now));
+        let latest = self.latest.as_ref().map(|l| (l.began, l.heard.elapsed()));
+        let began = taken_after(unix_time(SystemTime::now()), self.started, latest);
         self.latest = Some(Latest {
             began,
             heard: Instant::now(),
@@ -700,6 +718,7 @@ impl Destination {
             photo_locks: self.photo_locks.clone(),
             data_dir: cx.data_dir().to_path_buf(),
             began,
+            older: AtomicBool::new(false),
             listing: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),

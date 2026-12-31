@@ -160,6 +160,7 @@ pub(crate) fn extension_with_hooks(
         photo_locks: photo_locks.clone(),
         redactor: redactor.clone(),
         open: Default::default(),
+        started: delivery::unix_time(std::time::SystemTime::now()),
         latest: None,
     };
     let panel = Arc::new(panel::Inner {

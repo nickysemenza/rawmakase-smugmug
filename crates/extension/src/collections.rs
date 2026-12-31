@@ -293,7 +293,7 @@ impl<'a> Tree<'a> {
         // As the app itself does with a new name.
         let name = name.trim();
         // The app takes neither.
-        if name.is_empty() || name == "Quick Collection" {
+        if name.is_empty() || name == "quick collection" {
             return Ok(None);
         }
         let key = (parent, name.to_string());

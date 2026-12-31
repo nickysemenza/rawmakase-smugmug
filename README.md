@@ -13,7 +13,7 @@ A [RAWmakase](https://github.com/pch/rawmakase) extension that publishes exports
 
 Extensions can't reach collections yet, so Refresh goes through RAWmakase's external control. Turn on **Allow local scripts and applications** in Preferences > General > Scripting first. RAWmakase refuses changes while Preferences is open, so a refresh you start there goes ahead once you close it. You can also give **Refresh SmugMug Collections** a keyboard shortcut.
 
-Refresh doesn't notice an edit you reset to the original or replaced with **Read Metadata from Files**, or a changed title or caption. It can list a photo that is up to date, for example one you edited just before exporting it. It never takes a photo out of a gallery's collection.
+Refresh doesn't notice an edit you reset to the original or replaced with **Read Metadata from Files**, or a changed title or caption. It can list a photo that is up to date, for example one you edited just before exporting it. If you leave Develop right after an edit, give RAWmakase a second to save it before you refresh. It never takes a photo out of a gallery's collection.
 
 You sign in through the browser, with your own SmugMug API key.
 

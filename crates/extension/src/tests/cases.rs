@@ -712,21 +712,70 @@ fn a_failed_update_leaves_the_photo_listed_as_edited() {
     h.host.finish().unwrap();
 }
 
+/// Has the gallery list take over 3 seconds, then answer `albums`.
+fn slow_albums(h: &Harness, albums: Result<Vec<Album>, SmugError>) {
+    h.smug.on_albums(move |_| {
+        std::thread::sleep(Duration::from_millis(3100));
+        albums.clone()
+    });
+}
+
+const LATELY: &str = "datetime('now', '-3 seconds')";
+
 #[test]
 fn an_edit_made_once_an_export_began_is_still_listed() {
     let h = harness();
     h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
-    // Finding the gallery takes a while, and the edit comes meanwhile.
-    h.smug.on_albums(|_| {
-        std::thread::sleep(Duration::from_millis(3100));
-        Ok(vec![album_at(TRIP)])
-    });
+    slow_albums(&h, Ok(vec![album_at(TRIP)]));
     begin(&h, "one", add_to("Trip"));
     // One queued behind it can be as old, however late it is announced.
     file(&h, "one", 0, "other.jpg", b"other", "u2");
     end(&h, "one", 1);
     export(&h, update(), "a.jpg", b"edited", "u1");
     assert!(export_noted(&h));
-    assert!(listed_as_edited(&h, "datetime('now', '-3 seconds')"));
+    assert!(listed_as_edited(&h, LATELY));
     h.host.finish().unwrap();
+}
+
+#[test]
+fn an_export_queued_behind_one_that_failed_is_as_old() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    slow_albums(&h, Err(SmugError::Unreachable("down".into())));
+    let req = begin_req("one", h.export_dir.path(), 1, add_to("Trip"));
+    h.host.request(req).unwrap_err();
+    export(&h, update(), "a.jpg", b"edited", "u1");
+    assert!(export_noted(&h));
+    assert!(listed_as_edited(&h, LATELY));
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn a_file_older_than_its_export_notes_nothing() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    begin(&h, "one", update());
+    let path = h.export_dir.path().join("a.jpg");
+    std::fs::write(&path, b"edited").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    let opened = std::fs::File::options().write(true).open(&path).unwrap();
+    opened.set_modified(old).unwrap();
+    h.host
+        .request(file_req("one", 0, &path, Some("u1")))
+        .unwrap();
+    assert_eq!(end(&h, "one", 1)[0].result, Sent::Sent);
+    assert!(!export_noted(&h));
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn an_export_is_as_old_as_what_may_have_held_it_back() {
+    use crate::delivery::taken_after;
+    let ago = Duration::from_secs;
+    assert_eq!(taken_after(1000, 0, None), 998);
+    // This program was started for it.
+    assert_eq!(taken_after(1000, 995, None), 993);
+    // It waited for one that ended just now, itself held back since 400.
+    assert_eq!(taken_after(1000, 0, Some((400, ago(4)))), 400);
+    assert_eq!(taken_after(1000, 0, Some((400, ago(60)))), 998);
 }
