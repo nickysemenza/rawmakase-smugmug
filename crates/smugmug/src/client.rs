@@ -18,6 +18,9 @@ use std::time::Duration;
 const DEFAULT_OAUTH_ORIGIN: &str = "https://secure.smugmug.com";
 const MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
+/// Waits before fetching an original again that wasn't the file SmugMug says it
+/// holds, in units of the retry base: 5, 10, 20 and 40 seconds.
+const SETTLING: [u32; 4] = [25, 50, 100, 200];
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// How long to wait for an answer to a read, or for a whole file to move.
@@ -139,11 +142,119 @@ impl Client {
         err: &SmugMugError,
     ) -> Result<(), SmugError> {
         let delay = compute_backoff(self.retry_base_delay, attempt, err.retry_after_seconds());
+        self.pause(stop, delay).await
+    }
+
+    async fn pause(&self, stop: &AtomicBool, delay: Duration) -> Result<(), SmugError> {
         run_cancellable(stop, async {
             tokio::time::sleep(delay).await;
             Ok(())
         })
         .await
+    }
+
+    /// Saves the original once. `None` if what came isn't the file SmugMug says
+    /// it holds.
+    fn fetch_original(
+        &self,
+        image: &str,
+        folder: &Path,
+        stop: &AtomicBool,
+    ) -> Result<Option<Saved>, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        let Some((expected_key, expected_canonical)) = parse_image_uri(image) else {
+            return Err(SmugError::Refused(format!("invalid image URI: {image}")));
+        };
+
+        self.runtime.block_on(async {
+            let img = self
+                .read(stop, || Image::from_uri(self.api.clone(), image))
+                .await?;
+
+            verify_image_identity(&img, expected_key, &expected_canonical)?;
+
+            if img.is_video {
+                return Err(SmugError::Refused(format!(
+                    "image {image} is a video, not a photo"
+                )));
+            }
+            if img.is_processing {
+                return Err(SmugError::Refused(format!(
+                    "image {image} is still processing on SmugMug"
+                )));
+            }
+            if img.archived_uri.as_deref().is_none_or(str::is_empty) {
+                return Err(SmugError::NotFound(format!(
+                    "image {image} has no ArchivedUri"
+                )));
+            }
+            let Some(expected_size) = img.archived_size.filter(|&s| s > 0) else {
+                return Err(SmugError::Uncertain(format!(
+                    "image {image} is missing a positive ArchivedSize"
+                )));
+            };
+            let Some(raw_md5) = img.archived_md5.as_deref().filter(|m| is_valid_md5_hex(m)) else {
+                return Err(SmugError::Uncertain(format!(
+                    "image {image} is missing a valid 32-hex ArchivedMD5"
+                )));
+            };
+            let expected_md5 = raw_md5.to_ascii_lowercase();
+
+            ensure_dir_durable(folder, &mut sync_dir)
+                .map_err(|err| SmugError::Refused(format!("preparing the backup folder: {err}")))?;
+            let safe_name = sanitize_remote_filename(&img.file_name, &img.image_key, &img.format);
+
+            for attempt in 0..=MAX_RETRIES {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(SmugError::Cancelled);
+                }
+                let (tmp_path, std_file) = create_temp_file_in(folder)?;
+                let mut guard = TempFileGuard::new(tmp_path.clone());
+                let mut async_file = tokio::fs::File::from_std(std_file);
+
+                let dl = run_cancellable(stop, async {
+                    let download = img.download_archive_to_writer(&mut async_file);
+                    Ok(limited(self.transfer_limit, download).await)
+                })
+                .await?;
+
+                match dl {
+                    Ok(downloaded) => {
+                        if downloaded.bytes != expected_size || downloaded.md5 != expected_md5 {
+                            return Ok(None);
+                        }
+                        async_file.sync_all().await.map_err(|err| {
+                            SmugError::Refused(format!("syncing downloaded original: {err}"))
+                        })?;
+                        drop(async_file);
+                        let final_path = place_unique_file(&tmp_path, folder, &safe_name)?;
+                        guard.disarm();
+                        return Ok(Some(Saved {
+                            path: final_path,
+                            md5: expected_md5,
+                        }));
+                    }
+                    Err(err) => {
+                        drop(async_file);
+                        drop(guard);
+                        let mapped = map_error(&err);
+                        let retryable = match err {
+                            SmugMugError::ChecksumMismatch { .. }
+                            | SmugMugError::SizeMismatch { .. } => return Ok(None),
+                            SmugMugError::Io(_) => false,
+                            _ => err.outcome() == RequestOutcome::NeverSent,
+                        };
+                        if !retryable || attempt == MAX_RETRIES {
+                            return Err(mapped);
+                        }
+                        self.back_off(stop, attempt, &err).await?;
+                    }
+                }
+            }
+            unreachable!("loop returns on final attempt")
+        })
     }
 
     /// Sends `file` once and validates the returned image (and album, for uploads) URIs.
@@ -578,101 +689,17 @@ impl SmugMug for Client {
         folder: &Path,
         stop: &AtomicBool,
     ) -> Result<Saved, SmugError> {
-        if stop.load(Ordering::Relaxed) {
-            return Err(SmugError::Cancelled);
+        for wait in SETTLING {
+            if let Some(saved) = self.fetch_original(image, folder, stop)? {
+                return Ok(saved);
+            }
+            self.runtime
+                .block_on(self.pause(stop, self.retry_base_delay * wait))?;
         }
-        let Some((expected_key, expected_canonical)) = parse_image_uri(image) else {
-            return Err(SmugError::Refused(format!("invalid image URI: {image}")));
-        };
-
-        self.runtime.block_on(async {
-            let img = self
-                .read(stop, || Image::from_uri(self.api.clone(), image))
-                .await?;
-
-            verify_image_identity(&img, expected_key, &expected_canonical)?;
-
-            if img.is_video {
-                return Err(SmugError::Refused(format!(
-                    "image {image} is a video, not a photo"
-                )));
-            }
-            if img.is_processing {
-                return Err(SmugError::Refused(format!(
-                    "image {image} is still processing on SmugMug"
-                )));
-            }
-            if img.archived_uri.as_deref().is_none_or(str::is_empty) {
-                return Err(SmugError::NotFound(format!(
-                    "image {image} has no ArchivedUri"
-                )));
-            }
-            let Some(expected_size) = img.archived_size.filter(|&s| s > 0) else {
-                return Err(SmugError::Uncertain(format!(
-                    "image {image} is missing a positive ArchivedSize"
-                )));
-            };
-            let Some(raw_md5) = img.archived_md5.as_deref().filter(|m| is_valid_md5_hex(m)) else {
-                return Err(SmugError::Uncertain(format!(
-                    "image {image} is missing a valid 32-hex ArchivedMD5"
-                )));
-            };
-            let expected_md5 = raw_md5.to_ascii_lowercase();
-
-            ensure_dir_durable(folder, &mut sync_dir)
-                .map_err(|err| SmugError::Refused(format!("preparing the backup folder: {err}")))?;
-            let safe_name = sanitize_remote_filename(&img.file_name, &img.image_key, &img.format);
-
-            for attempt in 0..=MAX_RETRIES {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(SmugError::Cancelled);
-                }
-                let (tmp_path, std_file) = create_temp_file_in(folder)?;
-                let mut guard = TempFileGuard::new(tmp_path.clone());
-                let mut async_file = tokio::fs::File::from_std(std_file);
-
-                let dl = run_cancellable(stop, async {
-                    let download = img.download_archive_to_writer(&mut async_file);
-                    Ok(limited(self.transfer_limit, download).await)
-                })
-                .await?;
-
-                match dl {
-                    Ok(downloaded) => {
-                        if downloaded.bytes != expected_size || downloaded.md5 != expected_md5 {
-                            return Err(SmugError::Uncertain(format!(
-                                "downloaded original did not match SmugMug size/MD5 for {image}"
-                            )));
-                        }
-                        async_file.sync_all().await.map_err(|err| {
-                            SmugError::Refused(format!("syncing downloaded original: {err}"))
-                        })?;
-                        drop(async_file);
-                        let final_path = place_unique_file(&tmp_path, folder, &safe_name)?;
-                        guard.disarm();
-                        return Ok(Saved {
-                            path: final_path,
-                            md5: expected_md5,
-                        });
-                    }
-                    Err(err) => {
-                        drop(async_file);
-                        drop(guard);
-                        let mapped = map_error(&err);
-                        let retryable = match err {
-                            SmugMugError::ChecksumMismatch { .. }
-                            | SmugMugError::SizeMismatch { .. }
-                            | SmugMugError::Io(_) => false,
-                            _ => err.outcome() == RequestOutcome::NeverSent,
-                        };
-                        if !retryable || attempt == MAX_RETRIES {
-                            return Err(mapped);
-                        }
-                        self.back_off(stop, attempt, &err).await?;
-                    }
-                }
-            }
-            unreachable!("loop returns on final attempt")
+        self.fetch_original(image, folder, stop)?.ok_or_else(|| {
+            SmugError::Uncertain(
+                "SmugMug doesn't yet hand out the file it says it has, as happens just after an update; try again in a few minutes".into(),
+            )
         })
     }
 

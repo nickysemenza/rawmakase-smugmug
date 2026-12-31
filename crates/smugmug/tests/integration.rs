@@ -1460,3 +1460,59 @@ fn signin_token_exchange_respects_read_limit_and_stop() {
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 }
+
+/// SmugMug can hand out a short file for a while after an update.
+#[test]
+fn save_original_waits_for_the_whole_file_and_stops_when_asked() {
+    let payload = b"the-whole-original".to_vec();
+    let md5: String = Md5::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let short_for = |times: usize| {
+        let (payload, md5) = (payload.clone(), md5.clone());
+        let served = AtomicUsize::new(0);
+        FakeServer::start(move |req| {
+            if req.target.starts_with("/api/v2/image/Img1") {
+                let host = req.headers.get("host").unwrap();
+                let url = format!("http://{host}/orig.jpg");
+                let img = image_json(&url, payload.len() as u64, &md5, "photo.jpg");
+                let response = json!({"Image": img});
+                Reply::json(json!({"Code": 200, "Message": "Ok", "Response": response}))
+            } else if served.fetch_add(1, Ordering::SeqCst) < times {
+                Reply::bytes("200 OK", vec![], payload[..5].to_vec())
+            } else {
+                Reply::bytes("200 OK", vec![], payload.clone())
+            }
+        })
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let files = || std::fs::read_dir(folder.path()).unwrap().count();
+    let stop = AtomicBool::new(false);
+    let save = |server: &FakeServer, base: Duration| {
+        test_client(server.endpoints())
+            .with_retry_base_delay(base)
+            .save_original("/api/v2/image/Img1", folder.path(), &stop)
+    };
+
+    let saved = save(&short_for(3), Duration::from_millis(1)).unwrap();
+    assert_eq!(std::fs::read(&saved.path).unwrap(), payload);
+    assert_eq!(files(), 1);
+
+    let never = short_for(usize::MAX);
+    let err = save(&never, Duration::from_millis(1)).unwrap_err();
+    assert!(err.to_string().contains("try again"), "{err}");
+    assert_eq!(files(), 1);
+
+    // The first wait here is 25 seconds.
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let err = save(&never, Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(err, SmugError::Cancelled), "{err:?}");
+    });
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

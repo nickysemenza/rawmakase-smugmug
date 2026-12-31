@@ -19,3 +19,6 @@ tempfile.workspace = true
 rawmakase-extension.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }

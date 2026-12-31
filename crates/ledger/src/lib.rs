@@ -3,6 +3,7 @@
 mod import;
 mod plan_hash;
 mod uri;
+mod view;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -10,15 +11,28 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::{
-    Album, Claim, Ledger, LedgerError, MatchReport, PublishedCopy, RemoteImage, Saved, SendKind,
-    Sending,
+    Album, CatalogView, Claim, Ledger, LedgerError, MatchReport, PublishedCopy, RemoteImage, Saved,
+    SendKind, Sending,
 };
 use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
+/// The oldest version `open` brings up to date.
+const OLDEST_UPGRADED: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+// `published_copies.exported` is when the photo SmugMug holds was exported, in
+// seconds since 1970; NULL if Lightroom published it. `galleries.path` is a
+// JSON array of the folders and the gallery's name.
+const UPGRADE_3_TO_4: &str = "
+ALTER TABLE published_copies ADD COLUMN exported INTEGER;
+UPDATE published_copies SET exported = (
+    SELECT MAX(started) FROM sends
+    WHERE sends.image = published_copies.image AND state = 'finished');
+CREATE TABLE galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
+";
 
 // `sends.settled` counts up as sends are settled: 1 for the first.
 const SCHEMA_SQL: &str = "
@@ -26,8 +40,10 @@ CREATE TABLE IF NOT EXISTS published_copies (
     image TEXT PRIMARY KEY,
     photo_uuid TEXT NOT NULL,
     album TEXT NOT NULL,
-    url TEXT
+    url TEXT,
+    exported INTEGER
 );
+CREATE TABLE IF NOT EXISTS galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_published_copies_photo_album
     ON published_copies (photo_uuid, album);
 
@@ -88,9 +104,9 @@ fn check_schema_version(version: u32) -> Result<(), LedgerError> {
             "ledger schema version {version} is newer than supported version {SCHEMA_VERSION}"
         )));
     }
-    if version > 0 && version < SCHEMA_VERSION {
+    if version > 0 && version < OLDEST_UPGRADED {
         return Err(err(format!(
-            "ledger schema version {version} is older than required version {SCHEMA_VERSION}; remove the old ledger file and re-import"
+            "ledger schema version {version} is older than required version {OLDEST_UPGRADED}; remove the old ledger file and re-import"
         )));
     }
     Ok(())
@@ -257,14 +273,16 @@ impl Store {
              PRAGMA foreign_keys = ON;",
         )?;
 
-        if version == 0 {
+        if version < SCHEMA_VERSION {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             check_schema_version(version)?;
             if version == 0 {
                 tx.execute_batch(SCHEMA_SQL)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            } else if version < SCHEMA_VERSION {
+                tx.execute_batch(UPGRADE_3_TO_4)?;
             }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
 
@@ -472,6 +490,20 @@ impl Ledger for Store {
         ))?;
         let sends = stmt.query_map([], sending_from_row)?;
         Ok(sends.collect::<Result<_, _>>()?)
+    }
+
+    fn note_exported(&self, photo_uuid: &str, image: &str, at: i64) -> Result<(), LedgerError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE published_copies SET exported = ?3 WHERE image = ?1 AND photo_uuid = ?2",
+            params![uri::canonical_api_image(image)?, photo_uuid, at],
+        )?;
+        Ok(())
+    }
+
+    fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
+        let mut conn = self.lock_conn()?;
+        view::read(&conn.transaction()?, rawmakase)
     }
 
     fn import(

@@ -847,6 +847,7 @@ version = "0.1.0"
 dependencies = [
  "contract",
  "rusqlite",
+ "serde_json",
  "sha2",
  "tempfile",
 ]
@@ -1157,6 +1158,7 @@ dependencies = [
  "ledger",
  "md-5",
  "rawmakase-extension",
+ "rusqlite",
  "serde",
  "serde_json",
  "smugmug-client",

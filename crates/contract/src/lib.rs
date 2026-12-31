@@ -1,5 +1,6 @@
 //! What the plugin's parts agree on: SmugMug as the delivery sees it, and the
 //! record of which photo is published where.
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -101,6 +102,8 @@ pub trait SmugMug: Send + Sync {
     /// Saves the image's current original into `folder`. Fails unless SmugMug
     /// answered for this very image, it is a photo and not a video, SmugMug has
     /// finished processing it, and the whole file matches its size and MD5.
+    /// Just after a replacement SmugMug can hand out a shorter file for a while,
+    /// so a file that doesn't match is fetched again for about a minute.
     /// The file, its name and the folder's own name are on disk before this
     /// returns, and it never takes the place of another file.
     fn save_original(
@@ -216,6 +219,34 @@ pub struct MatchReport {
     pub plan: String,
 }
 
+/// One published gallery, as a RAWmakase catalog sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gallery {
+    /// `/api/v2/album/<key>`
+    pub album: String,
+    /// Its folders and its own name, as Lightroom showed them; only the name
+    /// for a gallery this plugin alone published to. `None` if neither is known.
+    pub path: Option<Vec<String>>,
+    /// The catalog's ids of the photos recorded there.
+    pub photos: Vec<i64>,
+}
+
+/// What a RAWmakase catalog file says about the published photos.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogView {
+    /// How many photos the catalog has, published or not.
+    pub photos: usize,
+    /// The id and file name of one published photo.
+    pub sample: Option<(i64, String)>,
+    pub galleries: Vec<Gallery>,
+    /// Published photos edited since what SmugMug has was exported.
+    pub edited: BTreeSet<i64>,
+    /// Every collection's name and the set it is in, by id.
+    pub collections: BTreeMap<i64, (String, Option<i64>)>,
+    /// The photos in each collection that has any.
+    pub members: BTreeMap<i64, BTreeSet<i64>>,
+}
+
 pub type LedgerError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The plugin's own record, which RAWmakase doesn't keep.
@@ -261,6 +292,11 @@ pub trait Ledger: Send + Sync {
     fn abandon(&self, id: i64) -> Result<(), LedgerError>;
     /// Oldest first.
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError>;
+    /// SmugMug holds the photo as it was at `at` (seconds since 1970) in
+    /// `image`. An edit saved after that isn't published yet.
+    fn note_exported(&self, photo_uuid: &str, image: &str, at: i64) -> Result<(), LedgerError>;
+    /// Reads a RAWmakase catalog file, which may be open in the app.
+    fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
     /// Matches a Lightroom catalog's SmugMug copies to a RAWmakase catalog's
     /// photos. Writes to neither. Records nothing unless `approved` is the
     /// `plan` of an earlier report, still the same, and no send is unsettled.

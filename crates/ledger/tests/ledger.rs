@@ -140,6 +140,8 @@ fn create_lightroom_catalog(
         );
         CREATE TABLE AgLibraryPublishedCollection (
             id_local INTEGER PRIMARY KEY,
+            name NOT NULL DEFAULT '',
+            parent INTEGER,
             remoteCollectionId
         );
         CREATE TABLE AgRemotePhoto (
@@ -1668,13 +1670,13 @@ fn open_wal_and_unreadable_catalog_handling() {
              CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot);
              CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder, baseName, extension, idx_filename);
              CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, masterImage, rootFile);
-             CREATE TABLE AgLibraryPublishedCollection (id_local INTEGER PRIMARY KEY, remoteCollectionId);
+             CREATE TABLE AgLibraryPublishedCollection (id_local INTEGER PRIMARY KEY, name NOT NULL DEFAULT '', parent, remoteCollectionId);
              CREATE TABLE AgRemotePhoto (id_local INTEGER PRIMARY KEY, collection, photo, remoteId, url);
              INSERT INTO AgLibraryRootFolder VALUES (1, '/p/');
              INSERT INTO AgLibraryFolder VALUES (1, 1, '');
              INSERT INTO AgLibraryFile VALUES (1, 1, 'OPEN', 'ARW', 'OPEN.ARW');
              INSERT INTO Adobe_images VALUES (1, NULL, 1);
-             INSERT INTO AgLibraryPublishedCollection VALUES (1, '/album/OPEN01');
+             INSERT INTO AgLibraryPublishedCollection VALUES (1, 'Open', NULL, '/album/OPEN01');
              INSERT INTO AgRemotePhoto VALUES (1, 1, 1, '/image/OPENIMG', NULL);",
         )
         .unwrap();
@@ -2029,4 +2031,97 @@ fn bytes_that_reached_the_album_after_it_was_listed_are_already_there() {
         upload("u3", "aaaa", store.mark().unwrap()),
         Claim::Go(_)
     ));
+}
+
+const VIEW_TABLES: &str = "ALTER TABLE photos ADD COLUMN edited_at TEXT;
+     CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
+     CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);";
+
+#[test]
+fn a_version_3_ledger_is_upgraded_in_place_with_what_it_sent() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let store = Store::open(&path).unwrap();
+    record_via_upload(&store, "u1", "/api/v2/album/A", "/api/v2/image/K1", None);
+    let copies = store.copies_of("u1").unwrap();
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE sends SET started = 77;
+         INSERT INTO published_copies (image, photo_uuid, album)
+             VALUES ('/api/v2/image/K2', 'u2', '/api/v2/album/A');
+         ALTER TABLE published_copies DROP COLUMN exported;
+         DROP TABLE galleries;
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(conn);
+
+    for _ in 0..2 {
+        assert_eq!(Store::open(&path).unwrap().copies_of("u1").unwrap(), copies);
+    }
+    let conn = Connection::open(&path).unwrap();
+    let exported = |image: &str| -> Option<i64> {
+        let sql = "SELECT exported FROM published_copies WHERE image = ?1";
+        conn.query_row(sql, [image], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(exported("/api/v2/image/K1"), Some(77));
+    assert_eq!(exported("/api/v2/image/K2"), None);
+}
+
+#[test]
+fn an_import_learns_each_gallerys_folders() {
+    let dir = TempDir::new().unwrap();
+    let (lr, rmk) = sample_pair(dir.path(), false);
+    let conn = Connection::open(&lr).unwrap();
+    conn.execute_batch(
+        "INSERT INTO AgLibraryPublishedCollection (id_local, name, parent)
+             VALUES (9000, 'My SmugMug', NULL), (9001, 'Travel', 9000), (9002, 'Asia', 9001);
+         UPDATE AgLibraryPublishedCollection SET name = 'g' || id_local, parent = 9002
+             WHERE id_local < 9000;",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = Connection::open(&rmk).unwrap();
+    conn.execute_batch(VIEW_TABLES).unwrap();
+    drop(conn);
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // A gallery known only from an upload has its name.
+    let new = "/api/v2/album/New";
+    record_via_upload(&store, "u-new", new, "/api/v2/image/N1", None);
+    let checked = store.import(&lr, &rmk, None).unwrap();
+    assert_eq!(store.view(&rmk).unwrap().galleries.len(), 1);
+    store.import(&lr, &rmk, Some(&checked.plan)).unwrap();
+
+    let view = store.view(&rmk).unwrap();
+    assert!(view.galleries.len() > 1);
+    for gallery in &view.galleries {
+        let path = gallery.path.as_ref().unwrap();
+        if gallery.album == new {
+            assert_eq!(path, &["Trip"]);
+        } else {
+            assert_eq!(path[..2], ["Travel", "Asia"]);
+            assert!(path.len() == 3 && path[2].starts_with('g'), "{path:?}");
+            assert!(!gallery.photos.is_empty());
+        }
+    }
+    assert!(view.edited.is_empty());
+}
+
+#[test]
+fn a_view_waits_out_a_write_in_progress() {
+    let dir = TempDir::new().unwrap();
+    let (_, rmk) = sample_pair(dir.path(), false);
+    let conn = Connection::open(&rmk).unwrap();
+    conn.execute_batch(VIEW_TABLES).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO collections VALUES (1, 'x', NULL);")
+        .unwrap();
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    assert_eq!(store.view(&rmk).unwrap().collections.len(), 1);
+    writer.join().unwrap();
 }

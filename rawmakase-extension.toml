@@ -52,6 +52,11 @@ control = "toggle"
 default = false
 visible-when = { setting = "action", equals = "Add to gallery" }
 
+[[command]]
+id = "refresh-collections"
+title = "Refresh SmugMug Collections"
+places = ["extensions.menu"]
+
 [[panel]]
 id = "account"
 title = "SmugMug"

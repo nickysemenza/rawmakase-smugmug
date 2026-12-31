@@ -1,14 +1,16 @@
 //! Preferences panel: SmugMug account sign-in/out, known published photos,
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
+use crate::collections::{self, Refreshed};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use crate::{
-    BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SETTING_API_SECRET, SignIn,
-    SmugFactory, read_api_key, setting,
+    AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SETTING_API_SECRET,
+    SignIn, SmugFactory, read_api_key, setting,
 };
 use contract::{ApiKey, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
 use rawmakase_extension::protocol::controls::{Control, ControlKind};
+use rawmakase_extension::protocol::method::Level;
 use rawmakase_extension::{Context, ErrorCode, Panel, RemoteError};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -24,6 +26,10 @@ const CTRL_LIGHTROOM: &str = "lightroom-catalog";
 const CTRL_RAWMAKASE: &str = "rawmakase-catalog";
 const CTRL_CHECK: &str = "check";
 const CTRL_IMPORT: &str = "import";
+const CTRL_REFRESH: &str = "refresh";
+
+/// The longest message to the app, in bytes.
+const MAX_TOLD: usize = 512;
 
 /// Buttons on a pending send are `<verb>-send-<id>`; `record` adds the image key.
 const SEND: &str = "-send-";
@@ -43,6 +49,7 @@ pub(crate) struct Inner {
     pub(crate) ledger: LedgerFactory,
     pub(crate) sign_in: Arc<dyn SignIn>,
     pub(crate) opener: BrowserOpener,
+    pub(crate) app: AppFactory,
     pub(crate) process_lock: Arc<ProcessLock>,
     pub(crate) photo_locks: Arc<PhotoLocks>,
     pub(crate) redactor: Arc<Redactor>,
@@ -92,6 +99,10 @@ pub(crate) struct PanelState {
     looks: BTreeMap<i64, Look>,
     deciding: bool,
     send_status: Option<String>,
+
+    refreshing: bool,
+    /// What the last refresh did, or why it stopped.
+    refreshed: Option<Result<String, String>>,
 
     lightroom_path: Option<PathBuf>,
     rawmakase_path: Option<PathBuf>,
@@ -435,6 +446,47 @@ impl Inner {
         })
     }
 
+    /// Brings the open catalog's SmugMug collections up to date, once
+    /// Preferences is closed. The app then says how it went.
+    pub(crate) fn start_refresh(self: &Arc<Self>, cx: &Context) {
+        let mut state = self.lock();
+        if state.refreshing {
+            return;
+        }
+        state.refreshing = true;
+        state.refreshed = None;
+        drop(state);
+
+        let data_dir = cx.data_dir().to_path_buf();
+        let work = move |inner: &Self| {
+            let app = (inner.app)(&data_dir);
+            collections::wait_until_ready(&*app, &inner.quitting)?;
+            let _process = inner.process_lock.acquire(&data_dir)?;
+            let ledger =
+                (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
+            collections::refresh(&*app, &*ledger)
+        };
+        let host = cx.host().clone();
+        let started = self.spawn(cx, "smugmug-refresh", work, move |inner, state, outcome| {
+            state.refreshing = false;
+            let outcome = outcome.map(|done| format_refreshed(&done));
+            let (level, text) = match &outcome {
+                Ok(done) => (Level::Info, done),
+                Err(why) => (Level::Error, why),
+            };
+            let text = inner.redactor.line(&format!("SmugMug: {text}"), MAX_TOLD);
+            // Sent apart: the app may answer only once the state is free.
+            std::thread::spawn(move || host.notify(level, &text));
+            state.refreshed = Some(outcome);
+            true
+        });
+        if let Err(why) = started {
+            let mut state = self.lock();
+            state.refreshing = false;
+            state.refreshed = Some(Err(why));
+        }
+    }
+
     /// Checks the chosen catalogs, or imports what the last check showed.
     fn start_import(self: &Arc<Self>, cx: &Context, job: ImportJob) {
         let mut state = self.lock();
@@ -579,6 +631,7 @@ impl Panel for AccountPanel {
             CTRL_SIGN_IN => self.0.start_sign_in(cx),
             CTRL_CANCEL_SIGN_IN => self.0.cancel_sign_in(),
             CTRL_SIGN_OUT => self.0.sign_out(cx.data_dir()),
+            CTRL_REFRESH => self.0.start_refresh(cx),
             CTRL_CHECK => self.0.start_import(cx, ImportJob::Checking),
             CTRL_IMPORT => self.0.start_import(cx, ImportJob::Importing),
             _ if control.contains(SEND) => {
@@ -608,6 +661,36 @@ fn approved_plan(state: &PanelState) -> Option<&str> {
         && state.rawmakase_path.as_ref() == Some(&checked.rawmakase)
         && report.matched > 0;
     ready.then_some(&report.plan)
+}
+
+fn format_refreshed(done: &Refreshed) -> String {
+    let mut says = match done.edited {
+        0 => "Nothing needs republishing".to_string(),
+        n => format!(
+            "{n} {} republishing",
+            plural(n, "photo needs", "photos need")
+        ),
+    };
+    if done.added > 0 {
+        let n = done.added;
+        says += &format!(
+            " · {n} {} to galleries",
+            plural(n, "photo added", "photos added")
+        );
+    }
+    if done.unplaced > 0 {
+        let n = done.unplaced;
+        let galleries = plural(n, "gallery", "galleries");
+        says += &format!(
+            " · {n} {galleries} skipped: run Check and Import once more to learn their folders"
+        );
+    }
+    if done.blocked > 0 {
+        let n = done.blocked;
+        let galleries = plural(n, "gallery", "galleries");
+        says += &format!(" · {n} {galleries} skipped: something else has the name");
+    }
+    says
 }
 
 fn image_key(image: &RemoteImage) -> &str {
@@ -747,6 +830,24 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         }
         sections.push(section_control("Unconfirmed sends", unconfirmed));
     }
+
+    let mut collections = vec![help_control(
+        "Puts your galleries in the Library's Collections, under SmugMug, with the photos to publish again in Needs republishing.",
+    )];
+    collections.push(button_control(
+        CTRL_REFRESH,
+        "Refresh collections",
+        state.refreshing,
+    ));
+    if state.refreshing {
+        collections.push(help_control("Close Preferences and it goes ahead."));
+    }
+    match &state.refreshed {
+        Some(Ok(done)) => collections.push(label_control("Result", done)),
+        Some(Err(why)) => collections.push(help_control(why)),
+        None => {}
+    }
+    sections.push(section_control("Collections", collections));
 
     let busy = state.job.is_some();
     let have_both = state.lightroom_path.is_some() && state.rawmakase_path.is_some();

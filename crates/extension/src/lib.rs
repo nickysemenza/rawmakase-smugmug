@@ -1,6 +1,7 @@
 //! RAWmakase extension for publishing exports to SmugMug and updating
 //! photos already published there.
 pub mod account;
+mod collections;
 mod delivery;
 mod locks;
 mod panel;
@@ -13,7 +14,8 @@ use crate::locks::{PhotoLocks, ProcessLock};
 use crate::redact::Redactor;
 use contract::{ApiKey, Ledger, LedgerError, SmugError, SmugMug};
 use rawmakase_extension::protocol::method::AppEvent;
-use rawmakase_extension::{ErrorCode, Extension, RemoteError};
+use rawmakase_extension::protocol::method::CommandRun;
+use rawmakase_extension::{Context, ErrorCode, Extension, RemoteError};
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const DESTINATION_ID: &str = "smugmug";
 /// Preferences panel id declared in `rawmakase-extension.toml`.
 pub const PANEL_ID: &str = "account";
+/// Command id declared in `rawmakase-extension.toml`.
+pub const REFRESH_ID: &str = "refresh-collections";
 
 pub(crate) const SETTING_API_KEY: &str = "api-key";
 pub(crate) const SETTING_API_SECRET: &str = "api-secret";
@@ -33,6 +37,9 @@ pub type SmugFactory =
 
 /// Factory opening the local published-photo ledger in an extension data directory.
 pub type LedgerFactory = Arc<dyn Fn(&Path) -> Result<Arc<dyn Ledger>, LedgerError> + Send + Sync>;
+
+/// Factory connecting to the running app, given the extension data directory.
+pub(crate) type AppFactory = Arc<dyn Fn(&Path) -> Arc<dyn collections::App> + Send + Sync>;
 
 /// Browser launcher hook (defaults to `/usr/bin/open`; overridden in tests).
 pub(crate) type BrowserOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -131,6 +138,7 @@ pub fn extension(
         Arc::new(ledger),
         Arc::new(sign_in),
         Arc::new(open_in_browser),
+        Arc::new(|data_dir| Arc::new(collections::Control::new(data_dir))),
     )
 }
 
@@ -139,6 +147,7 @@ pub(crate) fn extension_with_hooks(
     ledger: LedgerFactory,
     sign_in: Arc<dyn SignIn>,
     opener: BrowserOpener,
+    app: AppFactory,
 ) -> Extension {
     let quitting = Arc::new(AtomicBool::new(false));
     let process_lock = Arc::new(ProcessLock::default());
@@ -157,6 +166,7 @@ pub(crate) fn extension_with_hooks(
         ledger,
         sign_in,
         opener,
+        app,
         process_lock,
         photo_locks,
         redactor,
@@ -166,6 +176,13 @@ pub(crate) fn extension_with_hooks(
     Extension::new()
         .export_destination(DESTINATION_ID, destination)
         .panel(PANEL_ID, panel::AccountPanel(panel.clone()))
+        .command(REFRESH_ID, {
+            let panel = panel.clone();
+            move |cx: &Context, _: CommandRun| {
+                panel.start_refresh(cx);
+                Ok(Value::Null)
+            }
+        })
         .on_event(move |event, _host| {
             if matches!(event, AppEvent::Quitting(_)) {
                 quitting.store(true, Ordering::Relaxed);

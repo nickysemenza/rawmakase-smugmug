@@ -23,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const OPTION_ACTION: &str = "action";
 const OPTION_GALLERY: &str = "gallery";
@@ -84,6 +84,8 @@ struct Shared {
     process_lock: Arc<ProcessLock>,
     photo_locks: Arc<PhotoLocks>,
     data_dir: PathBuf,
+    /// When the export was announced, in seconds since 1970.
+    began: i64,
     /// The gallery's images, listed once per delivery, and the ledger's mark
     /// from just before. The ledger knows what was sent there since.
     listing: Mutex<Option<(i64, Vec<FoundImage>)>>,
@@ -190,9 +192,7 @@ impl From<SmugError> for Stop {
             SmugError::Auth(_) => StopKind::Auth,
             SmugError::Unreachable(_) => StopKind::Unreachable,
             SmugError::Uncertain(why) => {
-                return Self::failed(format!(
-                    "nothing was sent, SmugMug's answer is no use: {why}"
-                ));
+                return Self::failed(format!("nothing was sent: {why}"));
             }
             SmugError::NotFound(_) | SmugError::Refused(_) => StopKind::Failed,
         };
@@ -314,12 +314,29 @@ impl Shared {
                 Some(album)
             }
         };
+        // The announcement waits for the delivery before it, by which time the
+        // file may already be written. The earlier time is the safe one: it can
+        // only show a photo as edited that isn't.
+        let written = std::fs::metadata(file).and_then(|m| m.modified());
+        let exported = written.map_or(self.began, |at| unix_time(at).min(self.began));
         let file = Snapshot::take(&self.data_dir.join(snapshot::FOLDER), file)
             .map_err(|e| Stop::failed(format!("couldn't copy the exported file: {e}")))?;
         match gallery {
-            Some(album) if copies.is_empty() => self.upload(photo_uuid, album, &file),
-            _ => self.replace_all(photo_uuid, &copies, gallery, &file),
+            Some(album) if copies.is_empty() => {
+                let sent = self.upload(photo_uuid, album, &file)?;
+                if let Some(image) = &sent.remote {
+                    self.note(photo_uuid, &image.uri, exported);
+                }
+                Ok(sent)
+            }
+            _ => self.replace_all(photo_uuid, &copies, gallery, &file, exported),
         }
+    }
+
+    /// Without this the photo only stays listed as edited, so a failure here
+    /// isn't the send's.
+    fn note(&self, photo_uuid: &str, image: &str, exported: i64) {
+        let _ = self.ledger.note_exported(photo_uuid, image, exported);
     }
 
     /// Fails if a send for the photo, or to one of `copies`, is pending.
@@ -394,6 +411,7 @@ impl Shared {
         copies: &[PublishedCopy],
         gallery: Option<&Album>,
         file: &Snapshot,
+        exported: i64,
     ) -> Result<FileOutcome, Stop> {
         let total = copies.len();
         let mut updated = 0;
@@ -403,6 +421,7 @@ impl Shared {
             match self.replace(copy, gallery, file) {
                 Ok(replaced) => {
                     updated += 1;
+                    self.note(photo_uuid, &copy.image, exported);
                     remote = replaced.or(remote);
                 }
                 Err(stop) if stop.kind == StopKind::Failed => {
@@ -554,6 +573,11 @@ impl Shared {
     }
 }
 
+fn unix_time(at: SystemTime) -> i64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 fn already_there(
     photo_uuid: &str,
     owner: Option<&PublishedCopy>,
@@ -644,6 +668,7 @@ impl Destination {
             process_lock: self.process_lock.clone(),
             photo_locks: self.photo_locks.clone(),
             data_dir: cx.data_dir().to_path_buf(),
+            began: unix_time(SystemTime::now()),
             listing: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),

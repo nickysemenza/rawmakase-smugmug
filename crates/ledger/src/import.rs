@@ -90,6 +90,8 @@ struct ImportPlan {
     report: MatchReport,
     image_remaps: Vec<ImageRemap>,
     inserts: Vec<PublishedCopy>,
+    /// Each gallery's folders and name. Only for show, so not in the digest.
+    galleries: BTreeMap<String, Vec<String>>,
 }
 
 pub(crate) fn run(
@@ -160,6 +162,11 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
             insert_stmt.execute(params![copy.image, copy.photo_uuid, copy.album, copy.url])?;
         }
     }
+    let mut gallery_stmt =
+        tx.prepare("INSERT OR REPLACE INTO galleries (album, path) VALUES (?1, ?2)")?;
+    for (album, path) in &plan.galleries {
+        gallery_stmt.execute(params![album, serde_json::to_string(path)?])?;
+    }
     Ok(())
 }
 
@@ -170,6 +177,8 @@ fn compute_plan(
 ) -> Result<ImportPlan, LedgerError> {
     let lr_conn = open_catalog_readonly(lightroom, "Lightroom")?;
     validate_lightroom_catalog(&lr_conn)?;
+
+    let galleries = read_gallery_paths(&lr_conn).map_err(|e| map_catalog_err(e, "Lightroom"))?;
 
     let mut rmk_conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
     validate_rawmakase_catalog(&rmk_conn)?;
@@ -574,6 +583,7 @@ fn compute_plan(
         report,
         image_remaps,
         inserts,
+        galleries,
     })
 }
 
@@ -695,7 +705,46 @@ fn lightroom_original_path(row: &LrRemoteRow, filename: &str) -> Option<String> 
     Some(format!("{root}{rel}{filename}"))
 }
 
-fn open_catalog_readonly(path: &Path, app_name: &str) -> Result<Connection, LedgerError> {
+/// The folders and name of each SmugMug gallery in Lightroom's Publish
+/// Services panel, without the service's own name.
+fn read_gallery_paths(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT id_local, CAST(name AS TEXT), parent, CAST(remoteCollectionId AS TEXT)
+         FROM AgLibraryPublishedCollection",
+    )?;
+    type Node = (String, Option<i64>, Option<String>);
+    let nodes: BTreeMap<i64, Node> = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
+        .collect::<Result<_, _>>()?;
+    let mut paths = BTreeMap::new();
+    for (name, parent, remote) in nodes.values() {
+        let Some(album) = remote
+            .as_deref()
+            .and_then(|r| canonical_lightroom_album(r.trim()))
+        else {
+            continue;
+        };
+        let mut path = vec![name.clone()];
+        let mut above = *parent;
+        // The bound ends a loop in a damaged catalog.
+        while let Some((name, parent, _)) = above.and_then(|id| nodes.get(&id))
+            && path.len() < 64
+        {
+            if parent.is_some() {
+                path.push(name.clone());
+            }
+            above = *parent;
+        }
+        path.reverse();
+        paths.insert(album, path);
+    }
+    Ok(paths)
+}
+
+pub(crate) fn open_catalog_readonly(
+    path: &Path,
+    app_name: &str,
+) -> Result<Connection, LedgerError> {
     let meta = fs::metadata(path).map_err(|e| {
         err(format!(
             "cannot open {app_name} catalog {}: {e}",
@@ -808,7 +857,7 @@ fn file_is_nonempty(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
-fn map_catalog_err(e: rusqlite::Error, app_name: &str) -> LedgerError {
+pub(crate) fn map_catalog_err(e: rusqlite::Error, app_name: &str) -> LedgerError {
     if let rusqlite::Error::SqliteFailure(ffi_err, _) = &e
         && matches!(
             ffi_err.code,
@@ -870,7 +919,7 @@ fn validate_lightroom_catalog(conn: &Connection) -> Result<(), LedgerError> {
     )))
 }
 
-fn validate_rawmakase_catalog(conn: &Connection) -> Result<(), LedgerError> {
+pub(crate) fn validate_rawmakase_catalog(conn: &Connection) -> Result<(), LedgerError> {
     let tables = table_names(conn, "RAWmakase")?;
     let has_photos = tables.contains("photos");
     let has_uuids = tables.contains("photo_uuids");

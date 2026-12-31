@@ -654,3 +654,54 @@ fn nothing_is_imported_while_a_photo_is_being_replaced() {
     assert_eq!(h.ledger.import_calls.lock().unwrap().len(), 2);
     h.host.finish().unwrap();
 }
+
+/// Whether the ledger has noted an export of photo `u1` in every gallery.
+fn export_noted(h: &Harness) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("Test.rawmakase");
+    let db = rusqlite::Connection::open(&catalog).unwrap();
+    // Edited long ago, so any noted export is later.
+    db.execute_batch(
+        "CREATE TABLE photos (id INTEGER PRIMARY KEY, filename TEXT, original_path TEXT,
+             master_id INTEGER, edited_at TEXT);
+         CREATE TABLE photo_uuids (photo INTEGER PRIMARY KEY, uuid TEXT);
+         CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
+         CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);
+         INSERT INTO photos VALUES (1, 'a.NEF', '', NULL, '2020-01-01 00:00:00');
+         INSERT INTO photo_uuids VALUES (1, 'u1');",
+    )
+    .unwrap();
+    assert!(!h.ledger.copies_of("u1").unwrap().is_empty());
+    h.ledger.view(&catalog).unwrap().edited.is_empty()
+}
+
+#[test]
+fn each_way_a_photo_reaches_smugmug_notes_the_export() {
+    let h = harness();
+    export(&h, add_to("Trip"), "a.jpg", b"new", "u1");
+    assert!(export_noted(&h));
+    h.host.finish().unwrap();
+
+    // Replaced, and already up to date.
+    for bytes in [b"edited".as_slice(), b"original-on-smugmug"] {
+        let h = harness();
+        h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+        assert!(!export_noted(&h));
+        let result = export(&h, update(), "a.jpg", bytes, "u1");
+        assert_eq!(result.result, Sent::Sent, "{result:?}");
+        assert!(export_noted(&h));
+        h.host.finish().unwrap();
+    }
+}
+
+#[test]
+fn a_failed_update_leaves_the_photo_listed_as_edited() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    h.smug
+        .on_replace(|_, _, _| Err(SmugError::Refused("no".into())));
+    let result = export(&h, update(), "a.jpg", b"edited", "u1");
+    assert_eq!(result.result, Sent::Failed);
+    assert!(!export_noted(&h));
+    h.host.finish().unwrap();
+}

@@ -1,5 +1,7 @@
 mod cases;
+mod collections;
 
+use crate::collections::Control as AppControl;
 use crate::delivery::{FileOutcome, check_format, pack_results};
 use crate::panel::format_time;
 use crate::redact::Redactor;
@@ -7,8 +9,8 @@ use crate::{
     CompletedSignIn, DESTINATION_ID, PANEL_ID, PendingSignIn, SignIn, extension_with_hooks,
 };
 use contract::{
-    Album, ApiKey, Claim, FoundImage, Held, Ledger, LedgerError, MatchReport, PublishedCopy,
-    RemoteImage, Saved, Sending, SmugError, SmugMug,
+    Album, ApiKey, CatalogView, Claim, FoundImage, Held, Ledger, LedgerError, MatchReport,
+    PublishedCopy, RemoteImage, Saved, Sending, SmugError, SmugMug,
 };
 use md5::{Digest, Md5};
 use rawmakase_extension::mock::{MockHost, Recorded};
@@ -567,6 +569,14 @@ impl Ledger for FakeLedger {
         Ok(())
     }
 
+    fn note_exported(&self, photo_uuid: &str, image: &str, at: i64) -> Result<(), LedgerError> {
+        self.store.note_exported(photo_uuid, image, at)
+    }
+
+    fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
+        self.store.view(rawmakase)
+    }
+
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError> {
         failure(&self.unsettled_err)?;
         self.store.unsettled()
@@ -690,6 +700,7 @@ impl Harness {
                 opener_urls.lock().unwrap().push(url.to_string());
                 Ok(())
             }),
+            Arc::new(|data_dir| Arc::new(AppControl::new(data_dir))),
         );
 
         let host =
