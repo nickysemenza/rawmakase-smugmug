@@ -449,6 +449,8 @@ impl Inner {
     /// Brings the open catalog's SmugMug collections up to date, once
     /// Preferences is closed. The app then says how it went.
     pub(crate) fn start_refresh(self: &Arc<Self>, cx: &Context) {
+        let secret = setting(cx.settings(), SETTING_API_SECRET);
+        self.redactor.learn(cx.data_dir(), &secret);
         let mut state = self.lock();
         if state.refreshing {
             return;
@@ -476,7 +478,9 @@ impl Inner {
             };
             let text = inner.redactor.line(&format!("SmugMug: {text}"), MAX_TOLD);
             // Sent apart: the app may answer only once the state is free.
-            std::thread::spawn(move || host.notify(level, &text));
+            if !inner.quitting.load(Ordering::Relaxed) {
+                std::thread::spawn(move || host.notify(level, &text));
+            }
             state.refreshed = Some(outcome);
             true
         });

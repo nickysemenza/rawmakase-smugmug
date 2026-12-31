@@ -24,13 +24,10 @@ const OLDEST_UPGRADED: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // `published_copies.exported` is when the photo SmugMug holds was exported, in
-// seconds since 1970; NULL if Lightroom published it. `galleries.path` is a
+// seconds since 1970; NULL if that isn't known, as for Lightroom's own. `galleries.path` is a
 // JSON array of the folders and the gallery's name.
 const UPGRADE_3_TO_4: &str = "
 ALTER TABLE published_copies ADD COLUMN exported INTEGER;
-UPDATE published_copies SET exported = (
-    SELECT MAX(started) FROM sends
-    WHERE sends.image = published_copies.image AND state = 'finished');
 CREATE TABLE galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
 ";
 

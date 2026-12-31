@@ -25,6 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// From the app taking the edits to its export reaching this program, which it
+/// may have to start first, in seconds.
+const START_SLACK: i64 = 2;
+/// How soon after an export ends the app announces one that waited for it.
+const QUEUED: Duration = Duration::from_secs(3);
+
 const OPTION_ACTION: &str = "action";
 const OPTION_GALLERY: &str = "gallery";
 const OPTION_CREATE_GALLERY: &str = "create-gallery";
@@ -57,11 +63,18 @@ pub(crate) struct Destination {
     pub(crate) photo_locks: Arc<PhotoLocks>,
     pub(crate) redactor: Arc<Redactor>,
     pub(crate) open: BTreeMap<String, Delivery>,
+    pub(crate) latest: Option<Latest>,
 }
 
 enum Action {
     UpdatePublished,
     AddToGallery(Album),
+}
+
+/// The last export: its `began`, and when it was last heard of.
+pub(crate) struct Latest {
+    began: i64,
+    heard: Instant,
 }
 
 pub(crate) struct Delivery {
@@ -84,7 +97,7 @@ struct Shared {
     process_lock: Arc<ProcessLock>,
     photo_locks: Arc<PhotoLocks>,
     data_dir: PathBuf,
-    /// When the export was announced, in seconds since 1970.
+    /// A time before the app took the edits it exports, in seconds since 1970.
     began: i64,
     /// The gallery's images, listed once per delivery, and the ledger's mark
     /// from just before. The ledger knows what was sent there since.
@@ -314,29 +327,24 @@ impl Shared {
                 Some(album)
             }
         };
-        // The announcement waits for the delivery before it, by which time the
-        // file may already be written. The earlier time is the safe one: it can
-        // only show a photo as edited that isn't.
-        let written = std::fs::metadata(file).and_then(|m| m.modified());
-        let exported = written.map_or(self.began, |at| unix_time(at).min(self.began));
         let file = Snapshot::take(&self.data_dir.join(snapshot::FOLDER), file)
             .map_err(|e| Stop::failed(format!("couldn't copy the exported file: {e}")))?;
         match gallery {
             Some(album) if copies.is_empty() => {
                 let sent = self.upload(photo_uuid, album, &file)?;
                 if let Some(image) = &sent.remote {
-                    self.note(photo_uuid, &image.uri, exported);
+                    self.note(photo_uuid, &image.uri);
                 }
                 Ok(sent)
             }
-            _ => self.replace_all(photo_uuid, &copies, gallery, &file, exported),
+            _ => self.replace_all(photo_uuid, &copies, gallery, &file),
         }
     }
 
     /// Without this the photo only stays listed as edited, so a failure here
     /// isn't the send's.
-    fn note(&self, photo_uuid: &str, image: &str, exported: i64) {
-        let _ = self.ledger.note_exported(photo_uuid, image, exported);
+    fn note(&self, photo_uuid: &str, image: &str) {
+        let _ = self.ledger.note_exported(photo_uuid, image, self.began);
     }
 
     /// Fails if a send for the photo, or to one of `copies`, is pending.
@@ -411,7 +419,6 @@ impl Shared {
         copies: &[PublishedCopy],
         gallery: Option<&Album>,
         file: &Snapshot,
-        exported: i64,
     ) -> Result<FileOutcome, Stop> {
         let total = copies.len();
         let mut updated = 0;
@@ -421,7 +428,7 @@ impl Shared {
             match self.replace(copy, gallery, file) {
                 Ok(replaced) => {
                     updated += 1;
-                    self.note(photo_uuid, &copy.image, exported);
+                    self.note(photo_uuid, &copy.image);
                     remote = replaced.or(remote);
                 }
                 Err(stop) if stop.kind == StopKind::Failed => {
@@ -598,9 +605,11 @@ fn already_there(
 
 impl ExportDestination for Destination {
     fn begin(&mut self, cx: &Context, begin: ExportBegin) -> Result<(), RemoteError> {
+        let began = self.began();
         let secret = setting(cx.settings(), SETTING_API_SECRET);
         self.redactor.learn(cx.data_dir(), &secret);
-        self.start(cx, begin).map_err(|e| self.redactor.error(e))
+        self.start(cx, begin, began)
+            .map_err(|e| self.redactor.error(e))
     }
 
     fn file(&mut self, _: &Context, file: ExportFile) -> Result<(), RemoteError> {
@@ -635,18 +644,40 @@ impl ExportDestination for Destination {
             .open
             .remove(&end.delivery)
             .ok_or_else(|| unknown(&end.delivery))?;
-        delivery
-            .finish(cx, &end, &self.redactor)
-            .map_err(|e| self.redactor.error(e))
+        let ended = delivery.finish(cx, &end, &self.redactor);
+        self.heard();
+        ended.map_err(|e| self.redactor.error(e))
     }
 
     fn stopped(&mut self, delivery: &str) {
         self.open.remove(delivery);
+        self.heard();
     }
 }
 
 impl Destination {
-    fn start(&mut self, cx: &Context, begin: ExportBegin) -> Result<(), RemoteError> {
+    /// A time before the app took the edits it now exports. It does that before
+    /// it says so, and an export made while another is sent isn't announced
+    /// until that one ends; it can then be as old as the other. Too early a
+    /// time only lists a photo as edited that isn't.
+    fn began(&mut self) -> i64 {
+        let now = unix_time(SystemTime::now()) - START_SLACK;
+        let queued = self.latest.as_ref().filter(|l| l.heard.elapsed() < QUEUED);
+        let began = queued.map_or(now, |l| l.began.min(now));
+        self.latest = Some(Latest {
+            began,
+            heard: Instant::now(),
+        });
+        began
+    }
+
+    fn heard(&mut self) {
+        if let Some(latest) = &mut self.latest {
+            latest.heard = Instant::now();
+        }
+    }
+
+    fn start(&mut self, cx: &Context, begin: ExportBegin, began: i64) -> Result<(), RemoteError> {
         if cx.is_cancelled() {
             return Err(RemoteError::new(ErrorCode::Cancelled, "stopped"));
         }
@@ -668,7 +699,7 @@ impl Destination {
             process_lock: self.process_lock.clone(),
             photo_locks: self.photo_locks.clone(),
             data_dir: cx.data_dir().to_path_buf(),
-            began: unix_time(SystemTime::now()),
+            began,
             listing: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),

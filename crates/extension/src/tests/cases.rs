@@ -657,22 +657,28 @@ fn nothing_is_imported_while_a_photo_is_being_replaced() {
 
 /// Whether the ledger has noted an export of photo `u1` in every gallery.
 fn export_noted(h: &Harness) -> bool {
+    // Edited long ago, so any noted export is later.
+    !listed_as_edited(h, "'2020-01-01 00:00:00'")
+}
+
+/// Whether photo `u1`, edited at SQL time `edited`, is to be published again.
+fn listed_as_edited(h: &Harness, edited: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("Test.rawmakase");
     let db = rusqlite::Connection::open(&catalog).unwrap();
-    // Edited long ago, so any noted export is later.
     db.execute_batch(
         "CREATE TABLE photos (id INTEGER PRIMARY KEY, filename TEXT, original_path TEXT,
              master_id INTEGER, edited_at TEXT);
          CREATE TABLE photo_uuids (photo INTEGER PRIMARY KEY, uuid TEXT);
          CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, parent INTEGER);
          CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);
-         INSERT INTO photos VALUES (1, 'a.NEF', '', NULL, '2020-01-01 00:00:00');
          INSERT INTO photo_uuids VALUES (1, 'u1');",
     )
     .unwrap();
+    let photo = format!("INSERT INTO photos VALUES (1, 'a.NEF', '', NULL, {edited})");
+    db.execute_batch(&photo).unwrap();
     assert!(!h.ledger.copies_of("u1").unwrap().is_empty());
-    h.ledger.view(&catalog).unwrap().edited.is_empty()
+    !h.ledger.view(&catalog).unwrap().edited.is_empty()
 }
 
 #[test]
@@ -703,5 +709,24 @@ fn a_failed_update_leaves_the_photo_listed_as_edited() {
     let result = export(&h, update(), "a.jpg", b"edited", "u1");
     assert_eq!(result.result, Sent::Failed);
     assert!(!export_noted(&h));
+    h.host.finish().unwrap();
+}
+
+#[test]
+fn an_edit_made_once_an_export_began_is_still_listed() {
+    let h = harness();
+    h.ledger.add_copy(copy("u1", TRIP, "IMG1"));
+    // Finding the gallery takes a while, and the edit comes meanwhile.
+    h.smug.on_albums(|_| {
+        std::thread::sleep(Duration::from_millis(3100));
+        Ok(vec![album_at(TRIP)])
+    });
+    begin(&h, "one", add_to("Trip"));
+    // One queued behind it can be as old, however late it is announced.
+    file(&h, "one", 0, "other.jpg", b"other", "u2");
+    end(&h, "one", 1);
+    export(&h, update(), "a.jpg", b"edited", "u1");
+    assert!(export_noted(&h));
+    assert!(listed_as_edited(&h, "datetime('now', '-3 seconds')"));
     h.host.finish().unwrap();
 }

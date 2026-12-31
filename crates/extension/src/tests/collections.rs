@@ -95,7 +95,10 @@ impl App for FakeApp {
         match cmd {
             "photos" => {
                 let query = request["query"].as_str().unwrap_or("");
-                let mut stmt = db.prepare("SELECT id, filename FROM photos").unwrap();
+                let (skip, limit) = (request["offset"].as_u64(), request["limit"].as_u64());
+                let mut stmt = db
+                    .prepare("SELECT id, filename FROM photos ORDER BY id")
+                    .unwrap();
                 let photos: Vec<Value> = stmt
                     .query_map([], |r| {
                         Ok(json!({"id": r.get::<_, i64>(0)?, "filename": r.get::<_, String>(1)?}))
@@ -104,7 +107,13 @@ impl App for FakeApp {
                     .map(Result::unwrap)
                     .filter(|p| p["filename"].as_str().unwrap().contains(query))
                     .collect();
-                Ok(json!({"total": photos.len(), "photos": photos}))
+                let total = photos.len();
+                let page: Vec<Value> = photos
+                    .into_iter()
+                    .skip(skip.unwrap_or(0) as usize)
+                    .take(limit.unwrap_or(100).min(500) as usize)
+                    .collect();
+                Ok(json!({"total": total, "photos": page}))
             }
             "collections" => {
                 let mut stmt = db
@@ -183,7 +192,7 @@ fn a_photo_is_listed_from_its_edit_until_it_is_published_again() {
     let (_dir, app, ledger) = setup();
     app.sql(
         "UPDATE photos SET edited_at = '2026-12-31 01:59:59' WHERE id = 1;
-         UPDATE photos SET edited_at = '2026-12-31 02:00:01' WHERE id IN (2, 3);",
+         UPDATE photos SET edited_at = '2026-12-31 02:00:00' WHERE id IN (2, 3);",
     );
     let done = refresh(&app, &*ledger).unwrap();
     assert_eq!((done.edited, done.added), (1, 2));
@@ -409,4 +418,82 @@ fn the_panels_button_says_how_it_went_in_the_app_and_the_panel() {
     collect_texts(&latest_panel_update(&recorded).unwrap(), &mut texts);
     assert!(texts.join(" ").contains("external control"), "{texts:?}");
     h.host.finish().unwrap();
+}
+
+#[test]
+fn a_catalog_opened_midway_isnt_changed() {
+    /// Has another catalog open after some changes to the first.
+    struct Switching<'a> {
+        first: &'a FakeApp,
+        other: &'a FakeApp,
+        after: usize,
+    }
+    impl App for Switching<'_> {
+        // The app writes down which one it has open only later.
+        fn catalog(&self) -> Result<PathBuf, String> {
+            self.first.catalog()
+        }
+        fn ask(&self, request: Value) -> Result<Value, String> {
+            let made = self.first.changes.lock().unwrap().len();
+            match made < self.after {
+                true => self.first.ask(request),
+                false => self.other.ask(request),
+            }
+        }
+    }
+    // The set, the list, its photo, the gallery, and the gallery's photos.
+    for after in 1..5 {
+        let (_dir, first, ledger) = setup();
+        first.sql("UPDATE photos SET edited_at = '2027-01-01 00:00:00' WHERE id = 1");
+        let dir = tempfile::tempdir().unwrap();
+        let other = FakeApp::new(dir.path());
+        other.sql("INSERT INTO collections VALUES (1, 'Mine', NULL, 'collection'), (2, 'B', NULL, 'collection')");
+        let app = Switching {
+            first: &first,
+            other: &other,
+            after,
+        };
+        let why = refresh(&app, &*ledger).unwrap_err();
+        assert!(why.contains("isn't the one"), "{why}");
+        assert_eq!(first.take_changes().len(), after);
+        assert_eq!(other.take_changes(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_catalog_without_published_photos_is_left_alone() {
+    let (_dir, app, _) = setup();
+    let ledger = FakeLedger::new(Arc::default());
+    let why = refresh(&app, &*ledger).unwrap_err();
+    assert!(why.contains("None of the published photos"), "{why}");
+    assert_eq!(app.take_changes(), [""; 0]);
+}
+
+#[test]
+fn a_common_file_name_is_found_past_the_first_page() {
+    let (_dir, app, ledger) = setup();
+    app.sql(
+        "UPDATE photos SET id = id + 5000;
+         UPDATE photo_uuids SET photo = photo + 5000;
+         WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 1209)
+         INSERT INTO photos SELECT i, 'x' || i || '1.NEF', '', NULL, NULL FROM n;",
+    );
+    assert_eq!(refresh(&app, &*ledger).unwrap().added, 2);
+}
+
+#[test]
+fn an_edit_being_saved_is_waited_for() {
+    struct Saving(AtomicUsize);
+    impl App for Saving {
+        fn catalog(&self) -> Result<PathBuf, String> {
+            unreachable!()
+        }
+        fn ask(&self, _: Value) -> Result<Value, String> {
+            let saved = self.0.fetch_add(1, Ordering::SeqCst) > 0;
+            Ok(json!({"save_state": if saved { "saved" } else { "pending" }}))
+        }
+    }
+    let app = Saving(AtomicUsize::new(0));
+    wait_until_ready(&app, &AtomicBool::new(false)).unwrap();
+    assert_eq!(app.0.load(Ordering::SeqCst), 2);
 }

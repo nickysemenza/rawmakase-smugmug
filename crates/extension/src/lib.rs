@@ -160,6 +160,7 @@ pub(crate) fn extension_with_hooks(
         photo_locks: photo_locks.clone(),
         redactor: redactor.clone(),
         open: Default::default(),
+        latest: None,
     };
     let panel = Arc::new(panel::Inner {
         smugmug,

@@ -62,7 +62,8 @@ pub(crate) fn read(ledger: &Transaction<'_>, rawmakase: &Path) -> Result<Catalog
         photos.push(photo.id);
         view.sample
             .get_or_insert_with(|| (photo.id, photo.filename.clone()));
-        if photo.edited > exported {
+        // Both are whole seconds, so the same one can hide a later edit.
+        if photo.edited.is_some() && photo.edited >= exported {
             view.edited.insert(photo.id);
         }
     }
@@ -108,6 +109,11 @@ fn read_catalog(path: &Path) -> Result<(CatalogView, HashMap<String, Photo>), Le
         view.collections = stmt
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<Result<_, _>>()?;
+        // As the app lists them: one whose set is gone is at the top.
+        let ids: BTreeSet<i64> = view.collections.keys().copied().collect();
+        for (id, (_, parent)) in &mut view.collections {
+            *parent = parent.filter(|p| ids.contains(p) && p != id);
+        }
         let mut stmt = tx.prepare("SELECT collection, photo FROM collection_photos")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {

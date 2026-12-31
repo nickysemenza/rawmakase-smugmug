@@ -2038,7 +2038,7 @@ const VIEW_TABLES: &str = "ALTER TABLE photos ADD COLUMN edited_at TEXT;
      CREATE TABLE collection_photos (collection INTEGER, photo INTEGER);";
 
 #[test]
-fn a_version_3_ledger_is_upgraded_in_place_with_what_it_sent() {
+fn a_version_3_ledger_is_upgraded_in_place() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("ledger.sqlite");
     let store = Store::open(&path).unwrap();
@@ -2047,8 +2047,7 @@ fn a_version_3_ledger_is_upgraded_in_place_with_what_it_sent() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
-        "UPDATE sends SET started = 77;
-         INSERT INTO published_copies (image, photo_uuid, album)
+        "INSERT INTO published_copies (image, photo_uuid, album)
              VALUES ('/api/v2/image/K2', 'u2', '/api/v2/album/A');
          ALTER TABLE published_copies DROP COLUMN exported;
          DROP TABLE galleries;
@@ -2065,7 +2064,8 @@ fn a_version_3_ledger_is_upgraded_in_place_with_what_it_sent() {
         let sql = "SELECT exported FROM published_copies WHERE image = ?1";
         conn.query_row(sql, [image], |r| r.get(0)).unwrap()
     };
-    assert_eq!(exported("/api/v2/image/K1"), Some(77));
+    // When a send started says nothing of when its file was exported.
+    assert_eq!(exported("/api/v2/image/K1"), None);
     assert_eq!(exported("/api/v2/image/K2"), None);
 }
 

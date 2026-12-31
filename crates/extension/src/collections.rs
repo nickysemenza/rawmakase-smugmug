@@ -16,6 +16,8 @@ const EDITED: &str = "Needs republishing";
 const PROTOCOL: u64 = 1;
 /// The app refuses a request of more than 64 KiB.
 const PHOTOS_PER_REQUEST: usize = 1000;
+/// The most photos the app lists at once.
+const PAGE: usize = 500;
 /// The app answers within 3 seconds, if only to say that it couldn't.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPLY: u64 = 64 * 1024 * 1024;
@@ -109,11 +111,19 @@ pub(crate) fn wait_until_ready(app: &dyn App, stop: &AtomicBool) -> Result<(), S
     let since = Instant::now();
     loop {
         let state = app.ask(json!({"cmd": "state"}))?;
-        if state["busy"] != true && state["modal"] != true {
+        // An edit counts once it is in the catalog file.
+        let saving = matches!(
+            state["save_state"].as_str(),
+            Some("pending" | "saving" | "failed")
+        );
+        if state["busy"] != true && state["modal"] != true && !saving {
             return Ok(());
         }
         if since.elapsed() > LONGEST_WAIT {
-            return Err("RAWmakase stayed busy, so nothing was changed. Try again.".into());
+            return Err(
+                "RAWmakase was busy, or an edit wasn't saved, so nothing was changed. Try again."
+                    .into(),
+            );
         }
         if stop.load(Ordering::Relaxed) {
             return Err("Stopped before anything was changed.".into());
@@ -127,12 +137,7 @@ pub(crate) fn wait_until_ready(app: &dyn App, stop: &AtomicBool) -> Result<(), S
 pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, String> {
     let path = app.catalog()?;
     let view = ledger.view(&path).map_err(|e| e.to_string())?;
-    let mut tree = Tree::read(app)?;
-    if !same_catalog(app, &view, &tree)? {
-        return Err(
-            "The open catalog isn't the one that was read, or it just changed. Try again.".into(),
-        );
-    }
+    let mut tree = Tree::read(app, &path, &view)?;
 
     let mut done = Refreshed {
         edited: view.edited.len(),
@@ -145,6 +150,8 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
         .collection(EDITED, root)?
         .ok_or_else(|| format!("There is already a set named {EDITED}; rename it first."))?;
     let none = BTreeSet::new();
+    // Two galleries can share a name, and so a collection.
+    let mut added = BTreeSet::new();
     let listed = view.members.get(&edited).unwrap_or(&none);
     let stale: Vec<i64> = listed.difference(&view.edited).copied().collect();
     let new: Vec<i64> = view.edited.difference(listed).copied().collect();
@@ -167,17 +174,16 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
             Some(set) => tree.collection(name, set)?,
             None => None,
         };
-        let Some(collection) = collection else {
+        let Some(collection) = collection.filter(|c| *c != edited) else {
             done.blocked += 1;
             continue;
         };
         let members = view.members.get(&collection).unwrap_or(&none);
-        let mut seen = BTreeSet::new();
         let new: Vec<i64> = gallery
             .photos
             .iter()
             .copied()
-            .filter(|p| !members.contains(p) && seen.insert(*p))
+            .filter(|p| !members.contains(p) && added.insert((collection, *p)))
             .collect();
         tree.change("add_to_collection", collection, &new)?;
         done.added += new.len();
@@ -185,47 +191,88 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     Ok(done)
 }
 
-/// Ids mean nothing in another catalog, so the file that was read has to be the
-/// one the app has open: same number of photos, same collections, and a
-/// published photo under the same id and name.
-fn same_catalog(app: &dyn App, view: &CatalogView, tree: &Tree<'_>) -> Result<bool, String> {
-    let all = app.ask(json!({"cmd": "photos", "limit": 1}))?;
-    let mut same = all["total"].as_u64() == Some(view.photos as u64)
-        && tree.entries.iter().all(|((parent, _), entry)| {
-            view.collections.get(&entry.id) == Some(&(entry.name.clone(), *parent))
-        });
-    if let Some((id, name)) = &view.sample {
-        let found = app.ask(json!({"cmd": "photos", "query": name, "limit": 500}))?;
-        let photos = found["photos"].as_array();
-        same &= photos.is_some_and(|photos| {
-            let is_it = |p: &Value| p["id"].as_i64() == Some(*id) && p["filename"] == name.as_str();
-            photos.iter().any(is_it)
-        });
-    }
-    Ok(same)
-}
-
+#[derive(PartialEq, Eq)]
 struct Entry {
     id: i64,
     name: String,
     kind: String,
 }
 
+type Entries = HashMap<(Option<i64>, String), Entry>;
+
 /// The app's collections, by parent and name.
 struct Tree<'a> {
     app: &'a dyn App,
-    entries: HashMap<(Option<i64>, String), Entry>,
+    catalog: &'a Path,
+    photos: usize,
+    sample: &'a (i64, String),
+    entries: Entries,
 }
 
 impl<'a> Tree<'a> {
-    fn read(app: &'a dyn App) -> Result<Self, String> {
+    fn read(app: &'a dyn App, catalog: &'a Path, view: &'a CatalogView) -> Result<Self, String> {
+        let sample = view.sample.as_ref().ok_or(
+            "None of the published photos are in the open catalog. Run Check and Import first.",
+        )?;
+        let tree = Self {
+            app,
+            catalog,
+            photos: view.photos,
+            sample,
+            entries: Self::entries(app)?,
+        };
+        let as_read = tree.entries.iter().all(|((parent, _), entry)| {
+            view.collections.get(&entry.id) == Some(&(entry.name.clone(), *parent))
+        });
+        if !as_read {
+            return Err(OTHER_CATALOG.into());
+        }
+        tree.same_catalog()?;
+        Ok(tree)
+    }
+
+    fn entries(app: &dyn App) -> Result<Entries, String> {
         let listed = app.ask(json!({"cmd": "collections"}))?;
         let mut entries = HashMap::new();
         for c in listed["collections"].as_array().ok_or(UNREADABLE)? {
             let (parent, entry) = entry(c).ok_or(UNREADABLE)?;
             entries.insert((parent, entry.name.clone()), entry);
         }
-        Ok(Self { app, entries })
+        Ok(entries)
+    }
+
+    /// Ids mean nothing in another catalog, and the person can open one at any
+    /// moment. The app has no way to tie a change to a catalog, so this is
+    /// asked right before each one: same file, number of photos and
+    /// collections, and a published photo under the same id and name.
+    fn same_catalog(&self) -> Result<(), String> {
+        let same = self.app.catalog()? == self.catalog
+            && Self::entries(self.app)? == self.entries
+            && self.has_sample()?;
+        same.then_some(()).ok_or_else(|| OTHER_CATALOG.into())
+    }
+
+    fn has_sample(&self) -> Result<bool, String> {
+        let (id, name) = self.sample;
+        let all = self.app.ask(json!({"cmd": "photos", "limit": 1}))?;
+        if all["total"].as_u64() != Some(self.photos as u64) {
+            return Ok(false);
+        }
+        // The app finds every name that contains this one, a page at a time.
+        let mut offset = 0;
+        loop {
+            let request = json!({"cmd": "photos", "query": name, "offset": offset, "limit": PAGE});
+            let found = self.app.ask(request)?;
+            let photos = found["photos"].as_array().ok_or(UNREADABLE)?;
+            let is_it = |p: &Value| p["id"].as_i64() == Some(*id) && p["filename"] == name.as_str();
+            if photos.iter().any(is_it) {
+                return Ok(true);
+            }
+            offset += photos.len();
+            if photos.is_empty() || offset as u64 >= found["total"].as_u64().unwrap_or(0) {
+                return Ok(false);
+            }
+        }
     }
 
     fn set(&mut self, name: &str, parent: Option<i64>) -> Result<Option<i64>, String> {
@@ -245,6 +292,10 @@ impl<'a> Tree<'a> {
     ) -> Result<Option<i64>, String> {
         // As the app itself does with a new name.
         let name = name.trim();
+        // The app takes neither.
+        if name.is_empty() || name == "Quick Collection" {
+            return Ok(None);
+        }
         let key = (parent, name.to_string());
         if let Some(there) = self.entries.get(&key) {
             return Ok((there.kind == kind).then_some(there.id));
@@ -253,6 +304,7 @@ impl<'a> Tree<'a> {
         if let Some(parent) = parent {
             request["parent_id"] = parent.into();
         }
+        self.same_catalog()?;
         let made = self.app.ask(request)?;
         let (_, entry) = entry(&made["created"]).ok_or(UNREADABLE)?;
         let id = entry.id;
@@ -263,19 +315,24 @@ impl<'a> Tree<'a> {
     fn change(&self, command: &str, collection: i64, photos: &[i64]) -> Result<(), String> {
         for photos in photos.chunks(PHOTOS_PER_REQUEST) {
             let request = json!({"cmd": command, "collection_id": collection, "photo_ids": photos});
+            self.same_catalog()?;
             self.app.ask(request)?;
         }
         Ok(())
     }
 }
 
+const OTHER_CATALOG: &str =
+    "The open catalog isn't the one that was read, or it just changed. Try again.";
 const UNREADABLE: &str = "RAWmakase's answer couldn't be read.";
 
 fn entry(c: &Value) -> Option<(Option<i64>, Entry)> {
+    // A saved book or slideshow is listed as a collection too.
+    let fixed = c["kind"] == "collection" && c["takes_photos"] == false;
     let entry = Entry {
         id: c["id"].as_i64()?,
         name: c["name"].as_str()?.into(),
-        kind: c["kind"].as_str()?.into(),
+        kind: if fixed { "fixed" } else { c["kind"].as_str()? }.into(),
     };
     Some((c["parent_id"].as_i64(), entry))
 }
