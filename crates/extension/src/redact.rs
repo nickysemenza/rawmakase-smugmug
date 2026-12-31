@@ -1,9 +1,10 @@
 //! The one way out for text: every string the panel or an export result shows
 //! passes through here, so no secret leaves in a gallery name, a file name, a
 //! URL or an error.
-use crate::account;
+use crate::{SETTING_API_KEY, SETTING_API_SECRET, account, setting};
 use rawmakase_extension::RemoteError;
 use rawmakase_extension::protocol::controls::{Control, ControlKind};
+use serde_json::{Map, Value};
 use std::cmp::Reverse;
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,12 +17,13 @@ const MARK: &str = "[redacted]";
 pub(crate) struct Redactor(Mutex<Vec<String>>);
 
 impl Redactor {
-    /// Learns the API secret and the saved access token and its secret.
-    pub(crate) fn learn(&self, data_dir: &Path, api_secret: &str) {
+    /// Learns the API key and its secret, and the saved access token and its
+    /// secret.
+    pub(crate) fn learn(&self, data_dir: &Path, settings: &Map<String, Value>) {
         let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for secret in account::secrets_in(data_dir)
             .into_iter()
-            .chain([api_secret.to_string()])
+            .chain([SETTING_API_KEY, SETTING_API_SECRET].map(|id| setting(settings, id)))
         {
             if !known.contains(&secret) {
                 known.push(secret);

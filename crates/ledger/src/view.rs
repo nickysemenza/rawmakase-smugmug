@@ -65,42 +65,45 @@ pub(crate) fn read_ledger(
     let mut stmt = ledger.prepare(
         "SELECT c.photo_uuid, c.album, c.exported,
                 (SELECT s.gallery FROM sends s
-                 WHERE s.image = c.image AND s.kind = 'upload' AND s.state = 'finished')
+                 WHERE s.image = c.image AND s.kind = 'upload' AND s.state = 'finished'),
+                c.image
          FROM published_copies c ORDER BY c.album, c.image",
     )?;
-    type GalleryAcc = (Option<String>, Vec<i64>, BTreeSet<i64>);
+    type Images = BTreeMap<i64, BTreeSet<String>>;
+    type GalleryAcc = (Option<String>, Images, Images);
     let mut galleries: BTreeMap<String, GalleryAcc> = BTreeMap::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let (uuid, album): (String, String) = (row.get(0)?, row.get(1)?);
         let (exported, uploaded): (Option<i64>, Option<String>) = (row.get(2)?, row.get(3)?);
-        let (name, photos, edited) = galleries
+        let (name, images, edited) = galleries
             .entry(album)
-            .or_insert_with(|| (uploaded.clone(), Vec::new(), BTreeSet::new()));
+            .or_insert_with(|| (uploaded.clone(), Images::new(), Images::new()));
         *name = uploaded.filter(|_| name.is_some());
         let Some(photo) = by_uuid.get(&uuid) else {
             continue;
         };
-        photos.push(photo.id);
+        let image: String = row.get(4)?;
+        images.entry(photo.id).or_default().insert(image.clone());
         view.names
             .entry(photo.id)
             .or_insert_with(|| photo.name.clone());
         view.uuids.entry(photo.id).or_insert_with(|| uuid.clone());
         // Both are whole seconds, so the same one can hide a later edit.
         if photo.edited.is_some() && photo.edited >= exported {
-            edited.insert(photo.id);
+            edited.entry(photo.id).or_default().insert(image);
         }
     }
 
     let mut all_galleries: BTreeMap<String, Gallery> = BTreeMap::new();
-    for (album, (name, photos, edited)) in galleries {
+    for (album, (name, images, edited)) in galleries {
         let path = paths.remove(&album).or(name.map(|n| vec![n]));
         all_galleries.insert(
             album.clone(),
             Gallery {
                 album,
                 path,
-                photos,
+                images,
                 edited,
             },
         );
@@ -111,8 +114,8 @@ pub(crate) fn read_ledger(
             Gallery {
                 album,
                 path: Some(path),
-                photos: Vec::new(),
-                edited: BTreeSet::new(),
+                images: BTreeMap::new(),
+                edited: BTreeMap::new(),
             },
         );
     }
@@ -128,14 +131,14 @@ fn read_remembered(
     id: &CatalogId,
     by_uuid: &HashMap<String, Photo>,
 ) -> Result<Remembered, LedgerError> {
-    let saved: Option<(String, i64, i64, i64)> = ledger
+    let saved: Option<(String, i64, i64, i64, i64)> = ledger
         .query_row(
-            "SELECT path, collections, photos, ready FROM remembered_catalog WHERE id = 1",
+            "SELECT path, collections, photos, ready, known FROM remembered_catalog WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((saved_path, saved_cols, saved_photos, ready)) = saved else {
+    let Some((saved_path, saved_cols, saved_photos, ready, known)) = saved else {
         return Ok(Remembered::default());
     };
     let Some(path_str) = id.path.to_str() else {
@@ -146,10 +149,16 @@ fn read_remembered(
     }
 
     let mut rem = Remembered {
-        seeded: true,
+        known: known != 0,
         ready: ready != 0,
         ..Default::default()
     };
+
+    let mut stmt = ledger.prepare("SELECT name, collection FROM own_lists")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (name, collection) = row?;
+        rem.lists.insert(name, collection);
+    }
 
     let mut stmt = ledger.prepare("SELECT collection, album FROM collection_links")?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
@@ -189,21 +198,26 @@ pub(crate) fn is_member(
     rawmakase: &Path,
     collection: i64,
     photo_uuid: &str,
-) -> Result<bool, LedgerError> {
+) -> Result<(CatalogId, bool), LedgerError> {
     retry_catalog(rawmakase, || {
-        let conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
+        let mut conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
         validate_rawmakase_catalog(&conn)?;
-        conn.query_row(
-            "SELECT EXISTS (
+        let mut read = || {
+            let tx = conn.transaction()?;
+            let id = catalog_id(&tx, rawmakase)?;
+            let member = tx.query_row(
+                "SELECT EXISTS (
                  SELECT 1
                  FROM photo_uuids u
                  JOIN collection_photos cp ON cp.photo = u.photo
                  WHERE u.uuid = ?1 AND cp.collection = ?2
              )",
-            rusqlite::params![photo_uuid, collection],
-            |r| r.get(0),
-        )
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))
+                rusqlite::params![photo_uuid, collection],
+                |r| r.get(0),
+            )?;
+            Ok((id, member))
+        };
+        read().map_err(|e| map_catalog_err(e, "RAWmakase"))
     })
 }
 
@@ -246,31 +260,7 @@ fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
         let tx = conn.transaction()?;
 
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))?;
-        let has_meta: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
-            [],
-            |r| r.get(0),
-        )?;
-        let meta_high = |key: &str| -> rusqlite::Result<Option<i64>> {
-            if !has_meta {
-                return Ok(None);
-            }
-            let val: Option<String> = tx
-                .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-                .optional()?;
-            Ok(val.and_then(|v| v.parse::<i64>().ok()))
-        };
-        let max_collections: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM collections", [], |r| {
-                r.get(0)
-            })?;
-        let max_photos: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM photos", [], |r| r.get(0))?;
-        let id = CatalogId {
-            path: path.to_path_buf(),
-            collections: max_collections.max(meta_high("collection_id_high")?.unwrap_or(0)),
-            photos: max_photos.max(meta_high("photo_id_high")?.unwrap_or(0)),
-        };
+        let id = catalog_id(&tx, path)?;
 
         let mut view = CatalogView {
             photos: count as usize,
@@ -356,6 +346,34 @@ fn read_catalog(path: &Path) -> Result<CatalogRead, LedgerError> {
         Ok(CatalogRead { view, by_uuid })
     };
     read().map_err(|e| map_catalog_err(e, "RAWmakase"))
+}
+
+fn catalog_id(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<CatalogId> {
+    let has_meta: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    let meta_high = |key: &str| -> rusqlite::Result<Option<i64>> {
+        if !has_meta {
+            return Ok(None);
+        }
+        let val: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        Ok(val.and_then(|v| v.parse::<i64>().ok()))
+    };
+    let max_collections: i64 =
+        tx.query_row("SELECT COALESCE(MAX(id), 0) FROM collections", [], |r| {
+            r.get(0)
+        })?;
+    let max_photos: i64 =
+        tx.query_row("SELECT COALESCE(MAX(id), 0) FROM photos", [], |r| r.get(0))?;
+    Ok(CatalogId {
+        path: path.to_path_buf(),
+        collections: max_collections.max(meta_high("collection_id_high")?.unwrap_or(0)),
+        photos: max_photos.max(meta_high("photo_id_high")?.unwrap_or(0)),
+    })
 }
 
 fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {

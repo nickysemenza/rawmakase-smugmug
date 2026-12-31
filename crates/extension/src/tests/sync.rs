@@ -4,10 +4,10 @@ use super::*;
 use crate::collections::refresh;
 
 const NEW: &str = "SmugMug/Needs publishing";
-const NEVER: &str = "SmugMug/Never published";
+pub(super) const NEVER: &str = "SmugMug/Never published";
 
 /// A harness whose app has photos 1 and 2 published in Trip, refreshed once.
-fn synced() -> (Harness, Arc<FakeApp>) {
+pub(super) fn synced() -> (Harness, Arc<FakeApp>) {
     let h = Harness::new();
     let app = Arc::new(FakeApp::new(h.data_dir.path()));
     serve(&app, h.data_dir.path());
@@ -19,13 +19,13 @@ fn synced() -> (Harness, Arc<FakeApp>) {
 }
 
 /// The id of a collection by its name.
-fn put(app: &FakeApp, name: &str, photo: i64) {
+pub(super) fn put(app: &FakeApp, name: &str, photo: i64) {
     app.sql(&format!(
         "INSERT INTO collection_photos SELECT id, {photo} FROM collections WHERE name = '{name}'"
     ));
 }
 
-fn take(app: &FakeApp, name: &str, photo: i64) {
+pub(super) fn take(app: &FakeApp, name: &str, photo: i64) {
     app.sql(&format!(
         "DELETE FROM collection_photos WHERE photo = {photo}
          AND collection = (SELECT id FROM collections WHERE name = '{name}')"
@@ -33,7 +33,7 @@ fn take(app: &FakeApp, name: &str, photo: i64) {
 }
 
 /// A new collection in the SmugMug set, or in the set `parent`.
-fn collection(app: &FakeApp, kind: &str, name: &str, parent: &str) {
+pub(super) fn collection(app: &FakeApp, kind: &str, name: &str, parent: &str) {
     app.sql(&format!(
         "INSERT INTO collections (name, parent, kind)
          SELECT '{name}', id, '{kind}' FROM collections WHERE name = '{parent}'"
@@ -41,7 +41,7 @@ fn collection(app: &FakeApp, kind: &str, name: &str, parent: &str) {
 }
 
 /// Syncs photos by number, as files of their own.
-fn sync(h: &Harness, photos: &[i64]) -> Vec<(Sent, String)> {
+pub(super) fn sync(h: &Harness, photos: &[i64]) -> Vec<(Sent, String)> {
     let count = photos.len() as u32;
     h.begin(count, json!({"action": "Sync galleries"})).unwrap();
     for (index, photo) in photos.iter().enumerate() {
@@ -56,7 +56,7 @@ fn sync(h: &Harness, photos: &[i64]) -> Vec<(Sent, String)> {
     results
 }
 
-fn sends(h: &Harness) -> Vec<String> {
+pub(super) fn sends(h: &Harness) -> Vec<String> {
     let mut sends = h.log.snapshot();
     sends.retain(|e| {
         ["smug.upload", "smug.replace", "smug.create"]
@@ -78,7 +78,7 @@ fn nothing_is_synced_before_a_refresh_has_finished() {
 }
 
 #[test]
-fn photos_that_were_never_published_stay_out_until_taken_off_their_list() {
+fn photos_that_were_never_published_stay_out_until_the_person_says_so() {
     let (_dir, app, ledger) = setup();
     app.sql(
         "INSERT INTO collections VALUES (50, 'SmugMug', NULL, 'set'),
@@ -89,18 +89,27 @@ fn photos_that_were_never_published_stay_out_until_taken_off_their_list() {
     assert_eq!((first.aside, first.publish.len()), (2, 0));
     assert_eq!(app.tree()[NEVER], [3, 4]);
 
-    // Undone right after: nothing the person did, so nothing is released.
-    take(&app, "Never published", 3);
-    take(&app, "Never published", 4);
-    let undone = refresh(&app, &*ledger).unwrap();
-    assert_eq!((undone.aside, undone.publish.len()), (2, 0));
-    refresh(&app, &*ledger).unwrap();
-
-    take(&app, "Never published", 3);
+    // Taking one out may be Undo, so only adding it to the other list counts.
+    for _ in 0..2 {
+        take(&app, "Never published", 3);
+        let undone = refresh(&app, &*ledger).unwrap();
+        assert_eq!((undone.aside, undone.publish.len()), (2, 0));
+        assert_eq!(app.tree()[NEVER], [3, 4]);
+    }
+    put(&app, "Needs publishing", 3);
     let done = refresh(&app, &*ledger).unwrap();
     assert_eq!(done.aside, 1);
     assert_eq!(done.publish["Trip"], ["3.NEF"]);
     assert_eq!((&app.tree()[NEW], &app.tree()[NEVER]), (&vec![3], &vec![4]));
+
+    // And back.
+    put(&app, "Never published", 3);
+    let done = refresh(&app, &*ledger).unwrap();
+    assert_eq!((done.aside, done.publish.len()), (2, 0));
+    assert_eq!(
+        (&app.tree()[NEW], &app.tree()[NEVER]),
+        (&vec![], &vec![3, 4])
+    );
 }
 
 #[test]
@@ -199,6 +208,10 @@ fn a_gallery_of_the_same_name_is_used_only_once_it_is_linked() {
     let button = panel.iter().filter_map(|c| c.id.as_deref());
     let button = button.into_iter().find(|id| id.starts_with("link-"));
     h.host.click(PANEL_ID, button.unwrap()).unwrap();
+    let linked = || h.ledger.view(&app.catalog).unwrap().remembered.links.len() == 2;
+    while !linked() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(sync(&h, &[3])[0].0, Sent::Sent);
     assert_eq!(
         h.ledger.copies_of("u3").unwrap()[0].album,

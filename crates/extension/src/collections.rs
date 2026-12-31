@@ -5,7 +5,8 @@
 use crate::delivery::unix_time;
 use crate::galleries::{self, Found, say, show};
 use crate::plan::{self, Work};
-use contract::{CatalogView, Ledger, SmugMug};
+use crate::redact::Redactor;
+use contract::{CatalogId, CatalogView, Ledger, SmugMug};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -140,9 +141,9 @@ const LAST: &str = "last-refresh.json";
 impl Refreshed {
     /// The app stops this program when idle, so what the panel shows is kept
     /// in a file. It is only for show: one that can't be written is no loss.
-    pub(crate) fn save(&self, data_dir: &Path) {
-        if let Ok(json) = serde_json::to_vec(self) {
-            let _ = std::fs::write(data_dir.join(LAST), json);
+    pub(crate) fn save(&self, data_dir: &Path, redactor: &Redactor) {
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = std::fs::write(data_dir.join(LAST), redactor.text(&json));
         }
     }
 
@@ -178,6 +179,22 @@ pub(crate) fn wait_until_ready(app: &dyn App, stop: &AtomicBool) -> Result<(), S
     }
 }
 
+/// Records what the person changed in the collections since the last look, and
+/// reads the catalog again with it.
+pub(crate) fn observe(
+    ledger: &dyn Ledger,
+    path: &Path,
+    view: CatalogView,
+) -> Result<CatalogView, String> {
+    let told = |e: contract::LedgerError| e.to_string();
+    let (observed, unmarked) = plan::observe(&view);
+    ledger.observe(&view.id, &observed).map_err(told)?;
+    for uuid in unmarked.iter().filter_map(|id| view.uuids.get(id)) {
+        ledger.unmark(uuid).map_err(told)?;
+    }
+    again(&view, ledger.view(path).map_err(told)?)
+}
+
 /// Brings the collections up to date. Running it again finishes what an earlier
 /// run left undone.
 pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, String> {
@@ -188,17 +205,13 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
     Tree::read(app, &path, &view)?;
     // All of this comes first, so that what this run adds is never taken for
     // something the person did.
-    if !view.remembered.seeded {
+    if !view.remembered.known || plan::is_other(&view) {
         let (links, aside) = plan::seed(&view);
         ledger.seed(&view.id, &links, &aside).map_err(told)?;
         view = again(&view, read()?)?;
     }
-    let (observed, unmarked) = plan::observe(&view);
-    ledger.observe(&view.id, &observed).map_err(told)?;
-    for uuid in unmarked.iter().filter_map(|id| view.uuids.get(id)) {
-        ledger.unmark(uuid).map_err(told)?;
-    }
-    let view = again(&view, read()?)?;
+    let view = observe(ledger, &path, view)?;
+    ledger.ready(&view.id, false).map_err(told)?;
     let mut tree = Tree::read(app, &path, &view)?;
 
     let work = plan::work(&view);
@@ -208,58 +221,60 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
         .ok_or_else(|| taken("collection", plan::ROOT))?;
     let edited: BTreeSet<i64> = work.replace.keys().copied().collect();
     let new: BTreeSet<i64> = work.publish.values().flatten().copied().collect();
-    let aside: BTreeSet<i64> = view.remembered.aside.values().flatten().copied().collect();
     for (name, wanted) in [
-        (plan::EDITED, edited),
-        (plan::NEW, new),
-        (plan::NEVER, aside),
+        (plan::EDITED, &edited),
+        (plan::NEW, &new),
+        (plan::NEVER, &work.aside),
     ] {
         if wanted.is_empty() && name == plan::NEVER && plan::own_list(&view, name).is_none() {
             continue;
         }
-        let list = tree
-            .collection(name, root)?
-            .ok_or_else(|| taken("set", name))?;
+        let list = own(&mut tree, &view, ledger, name, root)?;
         let none = BTreeSet::new();
         let listed = view.members.get(&list).unwrap_or(&none);
-        let stale: Vec<i64> = listed.difference(&wanted).copied().collect();
+        let stale: Vec<i64> = listed.difference(wanted).copied().collect();
         let missing: Vec<i64> = wanted.difference(listed).copied().collect();
         tree.change("remove_from_collection", list, &stale)?;
         tree.change("add_to_collection", list, &missing)?;
     }
 
-    let linked: HashMap<&str, i64> = view
-        .remembered
-        .links
-        .iter()
-        .map(|(collection, album)| (album.as_str(), *collection))
-        .collect();
-    let mut taken: BTreeSet<i64> = view.remembered.links.keys().copied().collect();
-    for gallery in view.galleries.iter().filter(|g| !g.photos.is_empty()) {
+    let mut linked: BTreeMap<String, i64> = BTreeMap::new();
+    for (collection, album) in &view.remembered.links {
+        linked.insert(album.clone(), *collection);
+    }
+    for gallery in view.galleries.iter().filter(|g| !g.images.is_empty()) {
         let path = plan::trimmed(gallery.path.as_deref().unwrap_or_default());
-        let collection = match linked.get(gallery.album.as_str()) {
+        let collection = match linked.get(&gallery.album) {
             Some(collection) => *collection,
             None if path.is_empty() => {
                 done.unplaced += 1;
                 continue;
             }
-            None => match place(&mut tree, &view, &taken, root, &path)? {
-                Some(collection) => {
+            None => match place(&mut tree, root, &path)? {
+                // Only one made just now is surely nobody else's.
+                Some(id) if tree.made.contains(&id) && !linked.values().any(|l| *l == id) => {
                     ledger
-                        .link(&view.id, collection, &gallery.album, &path)
+                        .link(&tree.id(&view), id, &gallery.album, &path, None)
                         .map_err(told)?;
-                    taken.insert(collection);
-                    collection
+                    linked.insert(gallery.album.clone(), id);
+                    id
                 }
-                None => {
-                    done.blocked.push(show(&path));
+                found => {
+                    if !done.blocked.contains(&show(&path)) {
+                        done.blocked.push(show(&path));
+                    }
+                    let free = |id: &i64| work.unlinked.contains(id);
+                    let unknown = done.unknown.iter().any(|(_, known)| *known == path);
+                    if let Some(id) = found.filter(free).filter(|_| !unknown) {
+                        done.unknown.push((id, path));
+                    }
                     continue;
                 }
             },
         };
         let none = BTreeSet::new();
         let members = view.members.get(&collection).unwrap_or(&none);
-        let photos: BTreeSet<i64> = gallery.photos.iter().copied().collect();
+        let photos: BTreeSet<i64> = gallery.images.keys().copied().collect();
         let missing: Vec<i64> = photos.difference(members).copied().collect();
         tree.change("add_to_collection", collection, &missing)?;
         if !missing.is_empty() {
@@ -267,9 +282,36 @@ pub(crate) fn refresh(app: &dyn App, ledger: &dyn Ledger) -> Result<Refreshed, S
             done.added.insert(show(name), names(&view, &missing));
         }
     }
-    ledger.ready(&view.id).map_err(told)?;
+    ledger.ready(&tree.id(&view), true).map_err(told)?;
     done.at = unix_time(SystemTime::now());
     Ok(done)
+}
+
+/// The plugin's own list `name`, made if need be. Refuses a collection of that
+/// name that the person may have made, since the list would lose its photos.
+fn own(
+    tree: &mut Tree<'_>,
+    view: &CatalogView,
+    ledger: &dyn Ledger,
+    name: &str,
+    root: i64,
+) -> Result<i64, String> {
+    if let Some(list) = plan::own_list(view, name) {
+        return Ok(list);
+    }
+    let list = tree
+        .collection(name, root)?
+        .ok_or_else(|| taken("set", name))?;
+    // Earlier builds had this list and no record of it.
+    let earlier = name == plan::EDITED && !view.remembered.known;
+    let free = !view.members.contains_key(&list) || earlier;
+    if !free || view.remembered.links.contains_key(&list) {
+        return Err(taken("collection", name));
+    }
+    ledger
+        .own(&tree.id(view), name, list)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
 }
 
 /// The catalog read once more, if it is still the same.
@@ -302,7 +344,12 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         catalog: view.id.path.clone(),
         ..Default::default()
     };
-    for (photo, albums) in &work.replace {
+    for collection in &work.unlinked {
+        let path = work.places[collection].clone();
+        done.blocked.push(show(&path));
+        done.unknown.push((*collection, path));
+    }
+    for (photo, albums) in &work.albums {
         let name = view.names.get(photo).cloned().unwrap_or_default();
         let galleries = albums.iter().map(album_name).collect();
         done.edited.push((name, galleries));
@@ -316,20 +363,26 @@ fn summary(view: &CatalogView, work: &Work) -> Refreshed {
         }
         done.publish.insert(gallery, names(view, photos));
     }
-    let aside: BTreeSet<&i64> = view.remembered.aside.values().flatten().collect();
-    done.aside = aside.len();
+    done.aside = work.aside.len();
     done
 }
 
 /// Looks on SmugMug for galleries that new collections share a name with.
-pub(crate) fn find_unlinked(client: &dyn SmugMug, done: &mut Refreshed, stop: &AtomicBool) {
+pub(crate) fn find_unlinked(
+    client: &dyn SmugMug,
+    ledger: &dyn Ledger,
+    done: &mut Refreshed,
+    stop: &AtomicBool,
+) {
     for (collection, path) in std::mem::take(&mut done.unknown) {
         // A sync looks again before it creates one, so a failure only means
         // that the panel can't offer the link yet.
-        let Ok(Found::There(album, privacy)) = galleries::find(client, &path, stop) else {
+        let Ok(Found::There(album, privacy)) = galleries::find(client, ledger, &path, stop) else {
             continue;
         };
-        done.create.retain(|name| *name != show(&path));
+        let name = show(&path);
+        done.create.retain(|new| *new != name);
+        done.blocked.retain(|blocked| *blocked != name);
         done.unlinked.push(Unlinked {
             catalog: done.catalog.clone(),
             collection,
@@ -341,16 +394,9 @@ pub(crate) fn find_unlinked(client: &dyn SmugMug, done: &mut Refreshed, stop: &A
     }
 }
 
-/// The collection for a gallery that has none, made if need be. `None` if the
-/// name is taken, also by a collection with photos: those may be meant for
-/// another gallery, so only the person can link it.
-fn place(
-    tree: &mut Tree<'_>,
-    view: &CatalogView,
-    linked: &BTreeSet<i64>,
-    root: i64,
-    path: &[String],
-) -> Result<Option<i64>, String> {
+/// The collection at `path`, made if need be. `None` if the name is taken by
+/// something else.
+fn place(tree: &mut Tree<'_>, root: i64, path: &[String]) -> Result<Option<i64>, String> {
     let Some((name, folders)) = path.split_last() else {
         return Ok(None);
     };
@@ -361,12 +407,10 @@ fn place(
             None => return Ok(None),
         }
     }
-    let own = parent == root && [plan::EDITED, plan::NEW, plan::NEVER].contains(&name.as_str());
-    if own {
+    if parent == root && plan::OWN.contains(&name.as_str()) {
         return Ok(None);
     }
-    let found = tree.collection(name, parent)?;
-    Ok(found.filter(|id| !view.members.contains_key(id) && !linked.contains(id)))
+    tree.collection(name, parent)
 }
 
 #[derive(PartialEq, Eq)]
@@ -386,9 +430,21 @@ struct Tree<'a> {
     /// The id and file name of a photo that is published or in a collection.
     sample: (i64, &'a str),
     entries: Entries,
+    /// The collections and sets this run made.
+    made: BTreeSet<i64>,
 }
 
 impl<'a> Tree<'a> {
+    /// The catalog with what this run made in it. Its count goes in the record
+    /// with every new id, so a catalog from before that is told apart.
+    fn id(&self, view: &CatalogView) -> CatalogId {
+        let made = self.made.last().copied().unwrap_or_default();
+        CatalogId {
+            collections: view.id.collections.max(made),
+            ..view.id.clone()
+        }
+    }
+
     fn read(app: &'a dyn App, catalog: &'a Path, view: &'a CatalogView) -> Result<Self, String> {
         // A virtual copy's name isn't its file's alone.
         let is_file = |(_, name): &(&i64, &String)| !name.ends_with(')');
@@ -401,6 +457,7 @@ impl<'a> Tree<'a> {
             photos: view.photos,
             sample: (*sample.0, sample.1),
             entries: Self::entries(app)?,
+            made: BTreeSet::new(),
         };
         let as_read = tree.entries.iter().all(|((parent, _), entry)| {
             let read = view.collections.get(&entry.id);
@@ -491,6 +548,7 @@ impl<'a> Tree<'a> {
         let (_, entry) = entry(&made["created"]).ok_or(UNREADABLE)?;
         let id = entry.id;
         self.entries.insert(key, entry);
+        self.made.insert(id);
         Ok(Some(id))
     }
 

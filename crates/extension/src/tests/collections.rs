@@ -553,7 +553,7 @@ fn the_panel_breaks_the_last_refresh_down_even_after_a_restart() {
         ..Default::default()
     };
     // As the run of this program before left it.
-    done.save(h.data_dir.path());
+    done.save(h.data_dir.path(), &Redactor::default());
     let panel = h.host.open_panel(PANEL_ID).unwrap();
     validate_controls(&panel).unwrap();
     let shown = serde_json::to_string(&panel).unwrap();

@@ -10,7 +10,9 @@ fn main() -> std::io::Result<()> {
         |data_dir| {
             let store = ledger::Store::open(data_dir.join("published.sqlite"))?;
             // A copy that can't be made is no reason not to publish.
-            let _ = store.copy_daily(&data_dir.join("record-copies"), DAILY_COPIES);
+            if let Err(e) = store.copy_daily(&data_dir.join("record-copies"), DAILY_COPIES) {
+                eprintln!("couldn't copy the record: {e}");
+            }
             Ok(Arc::new(store))
         },
         BrowserSignIn,

@@ -183,6 +183,7 @@ pub fn client(data_dir: &Path, api_key: &ApiKey) -> Result<Arc<dyn SmugMug>, Smu
         return Err(SmugError::Auth(String::new()));
     };
     let secrets = vec![
+        api_key.key.clone(),
         api_key.secret.clone(),
         account.token.clone(),
         account.secret.clone(),
@@ -205,7 +206,7 @@ impl SignIn for BrowserSignIn {
     }
 
     fn start(&self, data_dir: &Path, api_key: &ApiKey) -> Result<PendingSignIn, SmugError> {
-        let base_secrets = vec![api_key.secret.clone()];
+        let base_secrets = vec![api_key.key.clone(), api_key.secret.clone()];
         let session = smugmug_client::SignIn::start(api_key.clone())
             .map_err(|e| redact_smug_error(e, &base_secrets))?;
         if session.is_oob() {
@@ -220,6 +221,7 @@ impl SignIn for BrowserSignIn {
                 .wait(stop, PATIENCE)
                 .map_err(|e| redact_smug_error(e, &base_secrets))?;
             let all_secrets = vec![
+                api_key.key.clone(),
                 api_key.secret.clone(),
                 token.token.clone(),
                 token.secret.clone(),

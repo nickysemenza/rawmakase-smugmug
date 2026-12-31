@@ -1,7 +1,9 @@
 //! Finds a collection's gallery on SmugMug by its folders and name, and creates
 //! the ones that are missing. SmugMug lets two galleries share a name, so a
 //! creation is written down first and one that went unanswered isn't repeated.
-use contract::{Album, ChildKind, CreationClaim, Ledger, LedgerError, Privacy, SmugError, SmugMug};
+use contract::{
+    Album, ChildKind, Creation, CreationClaim, Ledger, LedgerError, Privacy, SmugError, SmugMug,
+};
 use std::sync::atomic::AtomicBool;
 
 /// Where a path leads on SmugMug.
@@ -41,9 +43,13 @@ pub(crate) fn say(privacy: Privacy) -> &'static str {
 
 pub(crate) fn find(
     client: &dyn SmugMug,
+    ledger: &dyn Ledger,
     path: &[String],
     stop: &AtomicBool,
 ) -> Result<Found, Problem> {
+    let pending = ledger
+        .unsettled_creations()
+        .map_err(|e| Problem::Person(format!("couldn't read which creations are pending: {e}")))?;
     let mut folder = client.top_folder(stop)?;
     for (depth, name) in path.iter().enumerate() {
         let last = depth + 1 == path.len();
@@ -59,6 +65,11 @@ pub(crate) fn find(
             return Err(Problem::Person(format!(
                 "SmugMug has more than one {here}; rename one there"
             )));
+        }
+        // Whether this is the one that was created, only the person can say.
+        let is_it = |c: &&Creation| c.parent == folder && c.name.trim() == name.trim();
+        if let Some(creation) = pending.iter().find(is_it) {
+            return Err(unsettled(creation));
         }
         match child.what {
             ChildKind::Gallery { album, privacy } if last => {
@@ -83,9 +94,9 @@ pub(crate) fn create(
     ledger: &dyn Ledger,
     path: &[String],
     stop: &AtomicBool,
-    keep: impl FnOnce(&Album) -> Result<(), LedgerError>,
+    keep: impl FnOnce(&Album, i64) -> Result<(), LedgerError>,
 ) -> Result<Album, Problem> {
-    let (mut folder, missing) = match find(client, path, stop)? {
+    let (mut folder, missing) = match find(client, ledger, path, stop)? {
         Found::Missing(folder, missing) => (folder, missing),
         Found::There(_, privacy) => {
             return Err(Problem::Person(format!(
@@ -98,33 +109,68 @@ pub(crate) fn create(
     let Some((name, folders)) = missing.split_last() else {
         return Err(Problem::Person("the collection has no name".into()));
     };
-    for name in folders {
+    let there = path.len() - missing.len();
+    for (depth, name) in (there + 1..).zip(folders) {
+        let place = Place {
+            parent: &folder,
+            name,
+            folder: true,
+            shown: &show(&path[..depth]),
+        };
         let make = || client.create_folder(&folder, name, stop);
-        folder = claimed(ledger, &folder, name, true, make, |_| Ok(()))?;
+        let keep = |_: &String, id| ledger.settle_creation(id, true);
+        folder = claimed(ledger, place, make, keep)?;
     }
-    let make = || client.create_gallery(&folder, name, stop);
-    claimed(ledger, &folder, name, false, make, keep)
+    let place = Place {
+        parent: &folder,
+        name,
+        folder: false,
+        shown: &show(path),
+    };
+    claimed(
+        ledger,
+        place,
+        || client.create_gallery(&folder, name, stop),
+        keep,
+    )
 }
 
-/// Sends one creation. `keep` records what came of it before it is settled, so
-/// a crash in between leaves it pending and not forgotten.
+/// What to create, and where.
+pub(crate) struct Place<'a> {
+    pub(crate) parent: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) folder: bool,
+    pub(crate) shown: &'a str,
+}
+
+pub(crate) fn unsettled(creation: &Creation) -> Problem {
+    let what = if creation.folder { "folder" } else { "gallery" };
+    Problem::Unconfirmed(format!(
+        "SmugMug never confirmed creating the {what} {}; nothing goes there until you settle that in Preferences > Extensions > SmugMug",
+        creation.shown
+    ))
+}
+
+/// Sends one creation. `keep` settles it, together with whatever else is to be
+/// recorded, so a crash can't leave one without the other.
 pub(crate) fn claimed<T>(
     ledger: &dyn Ledger,
-    parent: &str,
-    name: &str,
-    folder: bool,
+    place: Place<'_>,
     make: impl FnOnce() -> Result<T, SmugError>,
-    keep: impl FnOnce(&T) -> Result<(), LedgerError>,
+    keep: impl FnOnce(&T, i64) -> Result<(), LedgerError>,
 ) -> Result<T, Problem> {
-    let what = if folder { "folder" } else { "gallery" };
+    let what = if place.folder { "folder" } else { "gallery" };
+    let shown = place.shown;
     let unrecorded = |e: LedgerError| {
-        Problem::Unconfirmed(format!("the {what} {name} couldn't be written down: {e}"))
+        Problem::Unconfirmed(format!("the {what} {shown} couldn't be written down: {e}"))
     };
-    let creation = match ledger.begin_creation(parent, name, folder) {
+    let claim = ledger.begin_creation(place.parent, place.name, place.folder, shown);
+    let creation = match claim {
         Ok(CreationClaim::Go(creation)) => creation,
-        Ok(CreationClaim::Unsettled(_)) => {
-            return Err(Problem::Unconfirmed(format!(
-                "SmugMug never confirmed creating the {what} {name}; nothing goes there until that is settled"
+        Ok(CreationClaim::Unsettled(creation)) => return Err(unsettled(&creation)),
+        Ok(CreationClaim::Recent) => {
+            return Err(Problem::Person(format!(
+                "the {what} {shown} was created a moment ago, but SmugMug doesn't list it yet; try again later"
             )));
         }
         Err(e) => {
@@ -135,14 +181,11 @@ pub(crate) fn claimed<T>(
     };
     match make() {
         Ok(made) => {
-            keep(&made).map_err(unrecorded)?;
-            ledger
-                .settle_creation(creation.id, true)
-                .map_err(unrecorded)?;
+            keep(&made, creation.id).map_err(unrecorded)?;
             Ok(made)
         }
         Err(SmugError::Uncertain(why)) => Err(Problem::Unconfirmed(format!(
-            "SmugMug didn't confirm creating the {what} {name}: {why}"
+            "SmugMug didn't confirm creating the {what} {shown}: {why}"
         ))),
         Err(declined) => {
             ledger

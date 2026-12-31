@@ -10,6 +10,8 @@ pub(crate) const EDITED: &str = "Needs republishing";
 pub(crate) const NEW: &str = "Needs publishing";
 pub(crate) const NEVER: &str = "Never published";
 
+pub(crate) const OWN: [&str; 3] = [EDITED, NEW, NEVER];
+
 type Photos = BTreeSet<i64>;
 
 /// What is to be sent. Photos and collections are the catalog's ids.
@@ -20,53 +22,71 @@ pub(crate) struct Work {
     pub(crate) places: BTreeMap<i64, Vec<String>>,
     /// New photos, by collection.
     pub(crate) publish: BTreeMap<i64, Photos>,
-    /// The albums to replace each photo in.
+    /// The images to replace, by photo.
     pub(crate) replace: BTreeMap<i64, BTreeSet<String>>,
+    /// Those photos were edited or marked, and are in these albums.
+    pub(crate) albums: BTreeMap<i64, BTreeSet<String>>,
+    /// Photos that would be published but for being set aside.
+    pub(crate) aside: Photos,
+    /// Collections with the name of a gallery in the record that none is linked
+    /// to. Nothing is published from them until the person links one.
+    pub(crate) unlinked: BTreeSet<i64>,
 }
 
 pub(crate) fn work(view: &CatalogView) -> Work {
     let places = places(view);
     let known = &view.remembered;
-    let mut publish = BTreeMap::new();
-    for &collection in places.keys() {
-        let mut photos = unpublished(view, collection, known.links.get(&collection));
+    let linked: BTreeSet<&String> = known.links.values().collect();
+    let unlinked = view.galleries.iter().filter(|g| !linked.contains(&g.album));
+    let names: BTreeSet<_> = unlinked
+        .filter_map(|g| g.path.as_deref().map(trimmed))
+        .collect();
+    let mut work = Work::default();
+    for (&collection, path) in &places {
+        let link = known.links.get(&collection);
+        let mut photos = unpublished(view, collection, link);
         if let Some(aside) = known.aside.get(&collection) {
+            work.aside.extend(&photos & aside);
             photos.retain(|p| !aside.contains(p));
         }
-        if !photos.is_empty() {
-            publish.insert(collection, photos);
+        if link.is_none() && names.contains(path) {
+            work.unlinked.insert(collection);
+        } else if !photos.is_empty() {
+            work.publish.insert(collection, photos);
         }
     }
-    let mut replace: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for gallery in &view.galleries {
-        let marked = gallery.photos.iter().filter(|p| known.marked.contains(p));
-        for photo in gallery.edited.iter().chain(marked) {
-            let albums = replace.entry(*photo).or_default();
-            albums.insert(gallery.album.clone());
+        for (photo, images) in &gallery.images {
+            let behind = match known.marked.contains(photo) {
+                true => Some(images),
+                false => gallery.edited.get(photo),
+            };
+            if let Some(images) = behind {
+                let albums = work.albums.entry(*photo).or_default();
+                albums.insert(gallery.album.clone());
+                let replace = work.replace.entry(*photo).or_default();
+                replace.extend(images.iter().cloned());
+            }
         }
     }
-    Work {
-        places,
-        publish,
-        replace,
-    }
+    work.places = places;
+    work
 }
 
 /// The collection's photos that have no copy in `album`.
 fn unpublished(view: &CatalogView, collection: i64, album: Option<&String>) -> Photos {
     let mut photos = view.members.get(&collection).cloned().unwrap_or_default();
     for gallery in view.galleries.iter().filter(|g| Some(&g.album) == album) {
-        photos.retain(|p| !gallery.photos.contains(p));
+        photos.retain(|p| !gallery.images.contains_key(p));
     }
     photos
 }
 
-/// The collection called `name` directly in the SmugMug set.
+/// The plugin's own list that it once named `name`.
 pub(crate) fn own_list(view: &CatalogView, name: &str) -> Option<i64> {
-    let is_root = |id: &i64| view.collections.get(id).is_some_and(is_root);
-    let found = |c: &CollectionEntry| c.name == name && c.parent.as_ref().is_some_and(is_root);
-    let mut entries = view.collections.iter();
-    entries.find(|(_, c)| found(c)).map(|(id, _)| *id)
+    let list = view.remembered.lists.get(name).copied()?;
+    let there = view.collections.get(&list);
+    there.filter(|c| c.kind == "collection").map(|_| list)
 }
 
 fn is_root(c: &CollectionEntry) -> bool {
@@ -76,7 +96,8 @@ fn is_root(c: &CollectionEntry) -> bool {
 fn places(view: &CatalogView) -> BTreeMap<i64, Vec<String>> {
     let mut places = BTreeMap::new();
     for (id, collection) in &view.collections {
-        if collection.kind != "collection" {
+        let own = view.remembered.lists.values().any(|list| list == id);
+        if collection.kind != "collection" || own {
             continue;
         }
         let mut path = vec![collection.name.clone()];
@@ -85,8 +106,10 @@ fn places(view: &CatalogView) -> BTreeMap<i64, Vec<String>> {
         while let Some(set) = parent.and_then(|id| view.collections.get(&id)) {
             if is_root(set) {
                 path.reverse();
-                let own = path.len() == 1 && [EDITED, NEW, NEVER].contains(&path[0].as_str());
-                if !own {
+                // Not known as one of the lists, but it can't be a gallery's
+                // either, unless it was linked before it got the name.
+                let reserved = path.len() == 1 && OWN.contains(&path[0].as_str());
+                if !reserved || view.remembered.links.contains_key(id) {
                     places.insert(*id, path);
                 }
                 break;
@@ -126,21 +149,36 @@ pub(crate) fn seed(view: &CatalogView) -> (BTreeMap<i64, String>, BTreeMap<i64, 
             Some([album]) => Some(album.to_string()),
             _ => None,
         };
-        let mut photos = unpublished(view, collection, album.as_ref());
-        // Two galleries share the name, so it isn't known which one this is.
-        if let Some(albums) = by_path.get(&path).filter(|_| album.is_none()) {
-            for gallery in &view.galleries {
-                if albums.contains(&gallery.album.as_str()) {
-                    photos.retain(|p| !gallery.photos.contains(p));
-                }
-            }
-        }
+        // If two galleries share the name, it isn't known which one this is, and
+        // all its photos are set aside.
+        let photos = unpublished(view, collection, album.as_ref());
         if !photos.is_empty() {
             aside.insert(collection, photos);
         }
         links.extend(album.map(|album| (collection, album)));
     }
     (links, aside)
+}
+
+/// Whether this is another catalog than the remembered one, although its path
+/// and counts fit: one restored from a backup hands out the same ids again, for
+/// other collections. Then a linked one has another name and none of its
+/// gallery's photos.
+pub(crate) fn is_other(view: &CatalogView) -> bool {
+    let known = &view.remembered;
+    known.links.iter().any(|(id, album)| {
+        let Some(collection) = view.collections.get(id) else {
+            return false;
+        };
+        let gallery = view.galleries.iter().find(|g| g.album == *album);
+        gallery.is_some_and(|g| {
+            let name = g.path.as_ref().and_then(|path| path.last());
+            let renamed = name.is_some_and(|name| name.trim() != collection.name.trim());
+            let members = view.members.get(id);
+            let has = |photo| members.is_some_and(|m| m.contains(photo));
+            renamed && !g.images.is_empty() && !g.images.keys().any(has)
+        })
+    })
 }
 
 /// What the person changed since the last refresh, and the photos whose mark
@@ -159,42 +197,51 @@ pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
         }
     }
 
-    // Taken out of the list by hand, where an earlier refresh had found it.
-    let never = own_list(view, NEVER);
-    let wanted: Photos = (seen(never) - members(never)).into_iter().collect();
-    for (collection, aside) in &known.aside {
-        if now.gone.contains(collection) {
-            continue;
+    let is_aside = |p: &i64| known.aside.values().any(|a| a.contains(p));
+    // The person says so by putting a photo in a list, never by taking it out:
+    // Undo takes out what a refresh put in, and that would look the same. What
+    // the last refresh found there already is no news either.
+    let (new, never) = (own_list(view, NEW), own_list(view, NEVER));
+    let wanted: Photos = members(new)
+        .iter()
+        .filter(|p| is_aside(p) && !seen(new).contains(p))
+        .copied()
+        .collect();
+    let unwanted: Photos = members(never)
+        .iter()
+        .filter(|p| !is_aside(p))
+        .copied()
+        .collect();
+    for (&collection, aside) in &known.aside {
+        let released = aside & &wanted;
+        if !released.is_empty() && !now.gone.contains(&collection) {
+            now.released.insert(collection, released);
         }
-        let there = members(Some(*collection));
-        let released: Photos = aside
-            .iter()
-            .filter(|p| wanted.contains(p) || !there.contains(p))
-            .copied()
-            .collect();
-        if !released.is_empty() {
-            now.released.insert(*collection, released);
+    }
+    let places = places(view);
+    for &collection in places.keys() {
+        let photos = unpublished(view, collection, known.links.get(&collection));
+        let aside = &photos & &unwanted;
+        if !aside.is_empty() {
+            now.aside.insert(collection, aside);
         }
     }
 
     let edited: Photos = view
         .galleries
         .iter()
-        .flat_map(|g| g.edited.iter().copied())
+        .flat_map(|g| g.edited.keys().copied())
         .collect();
     let published: Photos = view
         .galleries
         .iter()
-        .flat_map(|g| g.photos.iter().copied())
+        .flat_map(|g| g.images.keys().copied())
         .collect();
     let list = own_list(view, EDITED);
-    // The list from before this catalog was known holds only edited photos.
-    if known.ready {
-        for photo in members(list) {
-            let by_hand = !known.listed.contains(photo) && !edited.contains(photo);
-            if by_hand && published.contains(photo) {
-                now.marked.insert(*photo);
-            }
+    for photo in members(list) {
+        let by_hand = !known.listed.contains(photo) && !edited.contains(photo);
+        if by_hand && published.contains(photo) {
+            now.marked.insert(*photo);
         }
     }
     let taken_back = seen(list) - members(list);
@@ -205,8 +252,8 @@ pub(crate) fn observe(view: &CatalogView) -> (Observed, Photos) {
     let listed = &(&known.listed | &known.marked) | &now.marked;
     now.listed = &edited | &(&listed & members(list));
 
-    let own = [EDITED, NEW, NEVER].map(|name| own_list(view, name));
-    for id in places(view).into_keys().chain(own.into_iter().flatten()) {
+    let own = OWN.map(|name| own_list(view, name));
+    for id in places.into_keys().chain(own.into_iter().flatten()) {
         if let Some(photos) = view.members.get(&id).filter(|m| !m.is_empty()) {
             now.seen.insert(id, photos.clone());
         }

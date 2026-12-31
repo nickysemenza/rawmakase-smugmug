@@ -146,9 +146,8 @@ pub(crate) fn save_pre_upgrade_copy(
             Ok(()) => {
                 let _ = fs::remove_file(&tmp);
                 guard.disarm();
-                if let Ok(d) = File::open(dir) {
-                    let _ = d.sync_all();
-                }
+                // The upgrade follows, so the copy's name has to last too.
+                File::open(dir)?.sync_all()?;
                 return Ok(target);
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,

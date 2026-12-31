@@ -1,14 +1,15 @@
 //! Preferences panel: SmugMug account sign-in/out, known published photos,
 //! the person's decisions about unconfirmed sends, and dry-run + approved-plan
 //! import of Lightroom galleries.
-use crate::collections::{self, Refreshed};
-use crate::galleries::show;
+use crate::collections::{self, Refreshed, Unlinked};
+use crate::delivery::same_account;
+use crate::galleries::{self, Found, Problem, say, show};
 use crate::locks::{PhotoLocks, ProcessLock};
 use crate::plan;
 use crate::redact::Redactor;
 use crate::{
-    AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SETTING_API_SECRET,
-    SignIn, SmugFactory, read_api_key, setting,
+    AppFactory, BrowserOpener, CompletedSignIn, LedgerFactory, PANEL_ID, SignIn, SmugFactory,
+    read_api_key,
 };
 use contract::{ApiKey, Creation, Ledger, MatchReport, RemoteImage, SendKind, Sending, SmugError};
 use rawmakase_extension::protocol::controls::{
@@ -133,15 +134,29 @@ pub(crate) struct PanelState {
 }
 
 /// What the panel shows of the ledger.
-#[derive(Default)]
 struct Record {
     /// Photos in the ledger; `None` if it couldn't be read.
     published: Option<usize>,
     unsettled: UnsettledState,
-    creations: Vec<Creation>,
+    /// Creations SmugMug never confirmed, or why they couldn't be read.
+    creations: Result<Vec<Creation>, String>,
+}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self::unread("not read yet")
+    }
 }
 
 impl Record {
+    fn unread(why: &str) -> Self {
+        Self {
+            published: None,
+            unsettled: UnsettledState::Unknown(why.into()),
+            creations: Err(why.into()),
+        }
+    }
+
     fn read(ledger: &dyn Ledger) -> Self {
         Self {
             published: ledger.published_photos().ok(),
@@ -149,7 +164,7 @@ impl Record {
                 Ok(list) => UnsettledState::Known(list),
                 Err(e) => UnsettledState::Unknown(e.to_string()),
             },
-            creations: ledger.unsettled_creations().unwrap_or_default(),
+            creations: ledger.unsettled_creations().map_err(|e| e.to_string()),
         }
     }
 
@@ -242,7 +257,7 @@ impl Inner {
         drop(state);
 
         let data_dir = cx.data_dir().to_path_buf();
-        let (dir, secret) = (data_dir.clone(), api_key.secret.clone());
+        let (dir, settings) = (data_dir.clone(), cx.settings().clone());
         let work = move |inner: &Self| {
             let signed_in = || -> Result<CompletedSignIn, SmugError> {
                 let pending = inner.sign_in.start(&data_dir, &api_key)?;
@@ -265,7 +280,7 @@ impl Inner {
                     completed.keep().map(|()| name)
                 })
             });
-            inner.redactor.learn(&dir, &secret);
+            inner.redactor.learn(&dir, &settings);
             match kept {
                 Ok(Ok(name)) => state.signed_in_name = Some(name),
                 Ok(Err(SmugError::Cancelled)) => {}
@@ -466,8 +481,7 @@ impl Inner {
     /// Preferences is closed. With `tell`, the app then says how it went; after
     /// an export that would hide what the app says of the export.
     pub(crate) fn start_refresh(self: &Arc<Self>, cx: &Context, tell: bool) {
-        let secret = setting(cx.settings(), SETTING_API_SECRET);
-        self.redactor.learn(cx.data_dir(), &secret);
+        self.redactor.learn(cx.data_dir(), cx.settings());
         let mut state = self.lock();
         if state.refreshing {
             return;
@@ -486,10 +500,12 @@ impl Inner {
                 (inner.ledger)(&data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
             let mut done = collections::refresh(&*app, &*ledger)?;
             let client = api_key.and_then(|key| (inner.smugmug)(&data_dir, &key).ok());
-            if let Some(client) = client.filter(|_| !done.unknown.is_empty()) {
-                collections::find_unlinked(&*client, &mut done, &inner.quitting);
+            if let Some(client) = client.filter(|_| !done.unknown.is_empty())
+                && same_account(&*client, &*ledger).is_ok()
+            {
+                collections::find_unlinked(&*client, &*ledger, &mut done, &inner.quitting);
             }
-            done.save(&data_dir);
+            done.save(&data_dir, &inner.redactor);
             Ok(done)
         };
         let host = cx.host().clone();
@@ -514,33 +530,96 @@ impl Inner {
         }
     }
 
-    /// Links a collection to the gallery the last refresh found for it.
-    fn link(&self, data_dir: &Path, collection: i64) -> Result<(), String> {
+    /// Links a collection to the gallery the last refresh found for it, if that
+    /// is still as the person saw it.
+    fn start_link(self: &Arc<Self>, cx: &Context, collection: i64) {
         let mut state = self.lock();
-        let Some(Ok(done)) = &mut state.refreshed else {
-            return Ok(());
+        let offer = |state: &PanelState| {
+            let done = state.refreshed.as_ref()?.as_ref().ok()?;
+            let mut offers = done.unlinked.iter();
+            offers.find(|u| u.collection == collection).cloned()
         };
-        let Some(at) = done
-            .unlinked
-            .iter()
-            .position(|u| u.collection == collection)
-        else {
-            return Ok(());
+        let Some(seen) = offer(&state).filter(|_| !state.deciding && !state.refreshing) else {
+            return;
         };
-        let found = done.unlinked[at].clone();
+        state.deciding = true;
+        state.send_status = None;
+        drop(state);
+
+        let (data_dir, dir) = (cx.data_dir().to_path_buf(), cx.data_dir().to_path_buf());
+        let api_key = read_api_key(cx.settings()).map_err(|e| e.message);
+        let was = seen.clone();
+        let work = move |inner: &Self| inner.link(&data_dir, &api_key?, &was);
+        let started = self.spawn(cx, "smugmug-link", work, move |inner, state, outcome| {
+            state.deciding = false;
+            let now = match outcome {
+                Ok(now) => now,
+                Err(why) => {
+                    state.send_status = Some(why);
+                    return true;
+                }
+            };
+            if now.is_some() {
+                let why = "That gallery changed on SmugMug, so nothing was linked. Look at it again below.";
+                state.send_status = Some(why.into());
+            }
+            if let Some(Ok(done)) = &mut state.refreshed {
+                done.unlinked.retain(|u| *u != seen);
+                done.unlinked.extend(now);
+                done.save(&dir, &inner.redactor);
+            }
+            true
+        });
+        if let Err(why) = started {
+            let mut state = self.lock();
+            state.deciding = false;
+            state.send_status = Some(why);
+        }
+    }
+
+    /// Answers the gallery as it is now if it isn't as it was `seen`, and links
+    /// nothing then.
+    fn link(
+        &self,
+        data_dir: &Path,
+        api_key: &ApiKey,
+        seen: &Unlinked,
+    ) -> Result<Option<Unlinked>, String> {
+        const CHANGED: &str = "That collection changed. Refresh and look again.";
         let _process = self.process_lock.acquire(data_dir)?;
         let ledger =
             (self.ledger)(data_dir).map_err(|e| format!("Couldn't open the record: {e}"))?;
-        let view = ledger.view(&found.catalog).map_err(|e| e.to_string())?;
-        if plan::work(&view).places.get(&collection) != Some(&found.path) {
-            return Err("That collection changed. Refresh and look again.".into());
+        let client = (self.smugmug)(data_dir, api_key).map_err(|e| e.to_string())?;
+        same_account(&*client, &*ledger).map_err(|e| e.message)?;
+        let found = galleries::find(&*client, &*ledger, &seen.path, &self.quitting);
+        let (album, privacy) = match found {
+            Ok(Found::There(album, privacy)) => (album, say(privacy)),
+            Ok(Found::Missing(..)) => {
+                return Err("SmugMug has no such gallery any more. Refresh again.".into());
+            }
+            Err(Problem::Smug(e)) => return Err(e.to_string()),
+            Err(Problem::Person(why) | Problem::Unconfirmed(why)) => return Err(why),
+        };
+        if album.uri != seen.album || privacy != seen.privacy {
+            return Ok(Some(Unlinked {
+                album: album.uri,
+                url: album.url,
+                privacy: privacy.into(),
+                ..seen.clone()
+            }));
+        }
+        if (self.app)(data_dir).catalog()? != seen.catalog {
+            return Err(CHANGED.into());
+        }
+        let view = ledger.view(&seen.catalog).map_err(|e| e.to_string())?;
+        let work = plan::work(&view);
+        if !view.remembered.known || work.places.get(&seen.collection) != Some(&seen.path) {
+            return Err(CHANGED.into());
         }
         ledger
-            .link(&view.id, collection, &found.album, &found.path)
+            .link(&view.id, seen.collection, &album.uri, &seen.path, None)
             .map_err(|e| e.to_string())?;
-        done.unlinked.remove(at);
-        done.save(data_dir);
-        Ok(())
+        Ok(None)
     }
 
     fn settle_creation(&self, data_dir: &Path, id: i64, created: bool) -> Result<(), String> {
@@ -636,8 +715,7 @@ impl Inner {
 
 impl AccountPanel {
     fn learn(&self, cx: &Context) {
-        let secret = setting(cx.settings(), SETTING_API_SECRET);
-        self.0.redactor.learn(cx.data_dir(), &secret);
+        self.0.redactor.learn(cx.data_dir(), cx.settings());
     }
 }
 
@@ -646,11 +724,7 @@ impl Panel for AccountPanel {
         self.learn(cx);
         let record = match (self.0.ledger)(cx.data_dir()) {
             Ok(ledger) => Record::read(&*ledger),
-            Err(e) => Record {
-                published: None,
-                unsettled: UnsettledState::Unknown(e.to_string()),
-                creations: Vec::new(),
-            },
+            Err(e) => Record::unread(&e.to_string()),
         };
         let mut state = self.0.lock();
         state.record = record;
@@ -732,7 +806,8 @@ impl Panel for AccountPanel {
                 let id = |verb: &str| control.strip_prefix(verb)?.parse().ok();
                 let data_dir = cx.data_dir();
                 let done = if let Some(collection) = id(LINK) {
-                    self.0.link(data_dir, collection)
+                    self.0.start_link(cx, collection);
+                    return Ok(self.0.render(&self.0.lock()));
                 } else if let Some(creation) = id(CREATED) {
                     self.0.settle_creation(data_dir, creation, true)
                 } else if let Some(creation) = id(NOT_CREATED) {
@@ -843,7 +918,7 @@ fn refreshed_controls(done: &Refreshed, busy: bool) -> Vec<Control> {
     let edited = edited.map(|(photo, galleries)| format!("{photo}: {}", named(galleries)));
     row("To republish", photos(done.edited.len()), edited.collect());
     if done.aside > 0 {
-        let help = "In galleries' collections, but never on SmugMug. To publish one, take it out of Never published.";
+        let help = "In galleries' collections, but never on SmugMug. To publish one, add it to Needs publishing.";
         row(plan::NEVER, photos(done.aside), vec![help.into()]);
     }
     if !done.added.is_empty() {
@@ -1017,14 +1092,21 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
         }
         sync.push(section_control("Unconfirmed sends", unconfirmed));
     }
-    if !state.record.creations.is_empty() {
+    if let Err(why) = &state.record.creations
+        && matches!(state.record.unsettled, UnsettledState::Known(_))
+    {
+        let why = format!("Couldn't read which galleries are unconfirmed: {why}");
+        sync.push(help_control(&why));
+    }
+    let pending = state.record.creations.as_deref().unwrap_or_default();
+    if !pending.is_empty() {
         let mut creations = vec![help_control(
             "SmugMug never confirmed creating these. Look for them on your site first: saying it isn't there creates it once more. If it is there, refresh afterwards and link it.",
         )];
-        for creation in &state.record.creations {
+        for creation in pending {
             let what = if creation.folder { "Folder" } else { "Gallery" };
             let time = format_time(creation.started);
-            creations.push(label_control(what, &format!("{} · {time}", creation.name)));
+            creations.push(label_control(what, &format!("{} · {time}", creation.shown)));
             let id = creation.id;
             creations.push(button_control(
                 &format!("{CREATED}{id}"),
@@ -1046,7 +1128,7 @@ fn build_controls(state: &PanelState) -> Vec<Control> {
     }
 
     match &state.refreshed {
-        Some(Ok(done)) => sync.extend(refreshed_controls(done, state.refreshing)),
+        Some(Ok(done)) => sync.extend(refreshed_controls(done, busy_sending)),
         Some(Err(why)) => sync.push(help_control(why)),
         None => {}
     }

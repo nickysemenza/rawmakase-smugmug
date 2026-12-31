@@ -1,5 +1,6 @@
 mod cases;
 mod collections;
+mod guards;
 mod sync;
 
 use crate::collections::Control as AppControl;
@@ -601,8 +602,12 @@ impl Ledger for FakeLedger {
         self.store.observe(catalog, observed)
     }
 
-    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError> {
-        self.store.ready(catalog)
+    fn own(&self, catalog: &CatalogId, name: &str, collection: i64) -> Result<(), LedgerError> {
+        self.store.own(catalog, name, collection)
+    }
+
+    fn ready(&self, catalog: &CatalogId, finished: bool) -> Result<(), LedgerError> {
+        self.store.ready(catalog, finished)
     }
 
     fn link(
@@ -611,8 +616,9 @@ impl Ledger for FakeLedger {
         collection: i64,
         album: &str,
         path: &[String],
+        creation: Option<i64>,
     ) -> Result<(), LedgerError> {
-        self.store.link(catalog, collection, album, path)
+        self.store.link(catalog, collection, album, path, creation)
     }
 
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError> {
@@ -623,9 +629,11 @@ impl Ledger for FakeLedger {
         &self,
         rawmakase: &Path,
         collection: i64,
+        album: Option<&str>,
         photo_uuid: &str,
     ) -> Result<bool, LedgerError> {
-        self.store.is_member(rawmakase, collection, photo_uuid)
+        self.store
+            .is_member(rawmakase, collection, album, photo_uuid)
     }
 
     fn owner(&self, member: &str) -> Result<String, LedgerError> {
@@ -637,8 +645,9 @@ impl Ledger for FakeLedger {
         parent: &str,
         name: &str,
         folder: bool,
+        shown: &str,
     ) -> Result<CreationClaim, LedgerError> {
-        self.store.begin_creation(parent, name, folder)
+        self.store.begin_creation(parent, name, folder, shown)
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {

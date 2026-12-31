@@ -2379,7 +2379,7 @@ fn an_import_learns_each_gallerys_folders() {
         } else {
             assert_eq!(path[..2], ["Travel", "Asia"]);
             assert!(path.len() == 3 && path[2].starts_with('g'), "{path:?}");
-            assert!(!gallery.photos.is_empty());
+            assert!(!gallery.images.is_empty());
         }
         assert!(gallery.edited.is_empty());
     }
@@ -2459,10 +2459,16 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     );
     assert_eq!(v0.remembered, Remembered::default());
     assert!(store.observe(&v0.id, &Observed::default()).is_err());
-    assert!(store.ready(&v0.id).is_err());
+    assert!(store.ready(&v0.id, true).is_err());
     assert!(
         store
-            .link(&v0.id, 10, "/api/v2/album/A1", &["Gallery One".into()])
+            .link(
+                &v0.id,
+                10,
+                "/api/v2/album/A1",
+                &["Gallery One".into()],
+                None
+            )
             .is_err()
     );
 
@@ -2472,7 +2478,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         (11, "/api/v2/album/SAME".into()),
     ]);
     assert!(store.seed(&v0.id, &dup_links, &BTreeMap::new()).is_err());
-    assert!(!store.view(&rmk).unwrap().remembered.seeded);
+    assert!(!store.view(&rmk).unwrap().remembered.known);
 
     // Seed cleanly.
     let initial_links = BTreeMap::from([
@@ -2483,7 +2489,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     store.seed(&v0.id, &initial_links, &initial_aside).unwrap();
 
     let v1 = store.view(&rmk).unwrap();
-    assert!(v1.remembered.seeded);
+    assert!(!v1.remembered.known, "no refresh has finished");
     assert!(!v1.remembered.ready);
     assert_eq!(v1.remembered.links, initial_links);
     assert_eq!(v1.remembered.aside, initial_aside);
@@ -2515,10 +2521,10 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     };
     for bad in [&wrong_path, &lower_cols, &lower_photos] {
         assert!(store.observe(bad, &Observed::default()).is_err());
-        assert!(store.ready(bad).is_err());
+        assert!(store.ready(bad, true).is_err());
         assert!(
             store
-                .link(bad, 12, "/api/v2/album/A3", &["Gallery Three".into()])
+                .link(bad, 12, "/api/v2/album/A3", &["Gallery Three".into()], None)
                 .is_err()
         );
     }
@@ -2530,6 +2536,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         photos: 31,
     };
     let obs1 = Observed {
+        aside: BTreeMap::new(),
         gone: BTreeSet::new(),
         links: BTreeMap::new(),
         released: BTreeMap::from([(10, BTreeSet::from([1]))]),
@@ -2563,6 +2570,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     // A second observe with marked adds to marks rather than replacing them,
     // and gone wipes links, aside, and seen before links are inserted (freeing A1 for col 12).
     let obs2 = Observed {
+        aside: BTreeMap::new(),
         gone: BTreeSet::from([10]),
         links: BTreeMap::from([(12, "/api/v2/album/A1".into())]),
         released: BTreeMap::new(),
@@ -2605,6 +2613,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         photos: 35,
     };
     let bad_album_taken = Observed {
+        aside: BTreeMap::new(),
         gone: BTreeSet::from([11]),
         links: BTreeMap::from([(13, "/api/v2/album/A1".into())]), // A1 taken by col 12!
         released: BTreeMap::from([(11, BTreeSet::from([3]))]),
@@ -2623,7 +2632,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
 
     // State and recorded counts remain exactly as before the failed observes.
     let v_after_fail = store.view(&rmk).unwrap();
-    assert!(v_after_fail.remembered.seeded);
+    assert_eq!(v_after_fail.remembered.links.len(), 2);
     assert_eq!(v_after_fail.remembered.links, v3.remembered.links);
     assert_eq!(v_after_fail.remembered.aside, v3.remembered.aside);
     assert_eq!(v_after_fail.remembered.seen, v3.remembered.seen);
@@ -2633,12 +2642,12 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
     // link refusals on both sides (collection taken, album taken), then valid link & ready.
     assert!(
         store
-            .link(&cat_adv, 11, "/api/v2/album/OTHER", &["Other".into()])
+            .link(&cat_adv, 11, "/api/v2/album/OTHER", &["Other".into()], None)
             .is_err()
     );
     assert!(
         store
-            .link(&cat_adv, 99, "/api/v2/album/A1", &["Dup".into()])
+            .link(&cat_adv, 99, "/api/v2/album/A1", &["Dup".into()], None)
             .is_err()
     );
     store
@@ -2647,9 +2656,10 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
             13,
             "/api/v2/album/EMPTY",
             &["Trips".into(), "Empty Gallery".into()],
+            None,
         )
         .unwrap();
-    store.ready(&cat_adv).unwrap();
+    store.ready(&cat_adv, true).unwrap();
 
     let v4 = store.view(&rmk).unwrap();
     assert!(v4.remembered.ready);
@@ -2667,7 +2677,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         empty_gallery.path.as_deref(),
         Some(&["Trips".to_string(), "Empty Gallery".to_string()][..])
     );
-    assert!(empty_gallery.photos.is_empty());
+    assert!(empty_gallery.images.is_empty());
     assert!(empty_gallery.edited.is_empty());
 
     // Re-seeding replaces everything remembered and clears ready.
@@ -2675,7 +2685,7 @@ fn remembered_catalog_seed_observe_ready_link_gone_and_refusals() {
         .seed(&cat_adv, &BTreeMap::new(), &BTreeMap::new())
         .unwrap();
     let v5 = store.view(&rmk).unwrap();
-    assert!(v5.remembered.seeded);
+    assert!(!v5.remembered.known);
     assert!(!v5.remembered.ready);
     assert!(v5.remembered.links.is_empty());
     assert!(v5.remembered.aside.is_empty());
@@ -2730,7 +2740,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
         };
         handles.push(thread::spawn(move || {
             store
-                .begin_creation("/api/v2/node/ROOT", "Spring", false)
+                .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring")
                 .unwrap()
         }));
     }
@@ -2752,7 +2762,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
 
     // Same parent & name with a different kind (folder = true) is independent.
     let CreationClaim::Go(folder_creation) = store_a
-        .begin_creation("/api/v2/node/ROOT", "Spring", true)
+        .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring")
         .unwrap()
     else {
         panic!("expected Go for folder with same parent/name as gallery");
@@ -2761,8 +2771,8 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
     // DB partial unique index enforces uniqueness directly.
     let raw = Connection::open(&db_path).unwrap();
     let dup = raw.execute(
-        "INSERT INTO creations (parent, name, folder, started)
-         VALUES ('/api/v2/node/ROOT', 'Spring', 0, 1)",
+        "INSERT INTO creations (parent, name, folder, shown, started)
+         VALUES ('/api/v2/node/ROOT', 'Spring', 0, 'Spring', 1)",
         [],
     );
     assert!(dup.unwrap_err().to_string().contains("UNIQUE constraint"));
@@ -2778,7 +2788,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
     );
     assert_eq!(
         reopened
-            .begin_creation("/api/v2/node/ROOT", "Spring", false)
+            .begin_creation("/api/v2/node/ROOT", "Spring", false, "Spring")
             .unwrap(),
         CreationClaim::Unsettled(gallery_creation.clone())
     );
@@ -2802,7 +2812,7 @@ fn creations_persist_across_reopen_race_cleanly_and_enforce_settling_rules() {
     // After settling, a new creation for the same (parent, folder, name) succeeds.
     assert!(matches!(
         reopened
-            .begin_creation("/api/v2/node/ROOT", "Spring", true)
+            .begin_creation("/api/v2/node/ROOT", "Spring", true, "Spring")
             .unwrap(),
         CreationClaim::Go(_)
     ));
@@ -2970,7 +2980,8 @@ fn view_tracks_per_gallery_edited_virtual_copy_names_kinds_and_uuids() {
         .iter()
         .find(|g| g.album == "/api/v2/album/A2")
         .unwrap();
-    assert_eq!(g1.edited, BTreeSet::from([1]));
+    assert_eq!(g1.edited.keys().collect::<Vec<_>>(), [&1]);
+    assert!(g1.edited[&1].is_subset(&g1.images[&1]));
     assert!(g2.edited.is_empty());
 
     // Names & uuids cover published photos (1) and collection members (2, 3), not unlisted (4).
@@ -3055,10 +3066,17 @@ fn is_member_checks_membership_and_waits_out_busy_catalog() {
     }
 
     let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
-    assert!(store.is_member(&rmk, 5, "u1").unwrap());
-    assert!(!store.is_member(&rmk, 5, "u2").unwrap());
-    assert!(!store.is_member(&rmk, 5, "u-missing").unwrap());
-    assert!(!store.is_member(&rmk, 99, "u1").unwrap());
+    assert!(store.is_member(&rmk, 5, None, "u1").is_err(), "not seeded");
+    let id = store.view(&rmk).unwrap().id;
+    let links = BTreeMap::from([(5, "/api/v2/album/A1".to_string())]);
+    store.seed(&id, &links, &BTreeMap::new()).unwrap();
+    for (album, there) in [("/api/v2/album/A1", true), ("/api/v2/album/A2", false)] {
+        assert_eq!(store.is_member(&rmk, 5, Some(album), "u1").unwrap(), there);
+    }
+    assert!(store.is_member(&rmk, 5, None, "u1").unwrap());
+    assert!(!store.is_member(&rmk, 5, None, "u2").unwrap());
+    assert!(!store.is_member(&rmk, 5, None, "u-missing").unwrap());
+    assert!(!store.is_member(&rmk, 99, None, "u1").unwrap());
 
     // Busy catalog retry matches view.
     let locker = Connection::open(&rmk).unwrap();
@@ -3069,7 +3087,7 @@ fn is_member_checks_membership_and_waits_out_busy_catalog() {
         thread::sleep(std::time::Duration::from_millis(400));
         locker.execute_batch("COMMIT").unwrap();
     });
-    assert!(store.is_member(&rmk, 5, "u2").unwrap());
+    assert!(store.is_member(&rmk, 5, None, "u2").unwrap());
     writer.join().unwrap();
 }
 
@@ -3196,4 +3214,61 @@ fn approved_import_moves_marks_with_remapped_uuids() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(marked_after, vec!["new-1"]);
+}
+
+#[test]
+fn a_link_settles_its_creation_and_a_catalog_from_before_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("published.sqlite")).unwrap();
+    let id = |collections| CatalogId {
+        path: dir.path().join("c.rawmakase"),
+        collections,
+        photos: 9,
+    };
+    store
+        .seed(&id(5), &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    store.own(&id(6), "Needs publishing", 6).unwrap();
+    let go = |folder| match store.begin_creation("/api/v2/node/P", "Lisbon", folder, "Lisbon") {
+        Ok(CreationClaim::Go(creation)) => creation.id,
+        other => panic!("{other:?}"),
+    };
+    let gallery = go(false);
+    let link = |at, collection, album| {
+        store.link(
+            &id(at),
+            collection,
+            album,
+            &["Lisbon".into()],
+            Some(gallery),
+        )
+    };
+    // From before the last collection was made, and already another's.
+    assert!(link(5, 7, "/api/v2/album/L").is_err());
+    assert_eq!(store.unsettled_creations().unwrap().len(), 1);
+    link(7, 7, "/api/v2/album/L").unwrap();
+    assert!(store.unsettled_creations().unwrap().is_empty());
+    assert!(link(7, 8, "/api/v2/album/L").is_err());
+
+    // SmugMug may not list it yet, so it isn't created again.
+    let again = store.begin_creation("/api/v2/node/P", "Lisbon", false, "Lisbon");
+    assert_eq!(again.unwrap(), CreationClaim::Recent);
+    // One that was never made may be tried at once.
+    store.settle_creation(go(true), false).unwrap();
+    go(true);
+
+    // Starting over keeps the lists of the same catalog only.
+    let lists = || {
+        let db = Connection::open(dir.path().join("published.sqlite")).unwrap();
+        db.query_row("SELECT COUNT(*) FROM own_lists", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    store
+        .seed(&id(7), &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(lists(), 1);
+    store
+        .seed(&id(3), &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    assert_eq!(lists(), 0);
 }

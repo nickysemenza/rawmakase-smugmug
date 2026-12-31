@@ -17,7 +17,7 @@ use contract::{
     MatchReport, Observed, PublishedCopy, RemoteImage, SendKind, Sending,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 
 const SCHEMA_VERSION: u32 = 5;
@@ -41,7 +41,12 @@ CREATE TABLE IF NOT EXISTS remembered_catalog (
     path TEXT NOT NULL,
     collections INTEGER NOT NULL,
     photos INTEGER NOT NULL,
+    known INTEGER NOT NULL DEFAULT 0 CHECK (known IN (0, 1)),
     ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS own_lists (
+    name TEXT PRIMARY KEY,
+    collection INTEGER NOT NULL UNIQUE
 );
 CREATE TABLE IF NOT EXISTS collection_links (
     collection INTEGER PRIMARY KEY,
@@ -72,7 +77,9 @@ CREATE TABLE IF NOT EXISTS creations (
     parent TEXT NOT NULL,
     name TEXT NOT NULL,
     folder INTEGER NOT NULL CHECK (folder IN (0, 1)),
+    shown TEXT NOT NULL,
     started INTEGER NOT NULL,
+    settled INTEGER,
     state TEXT NOT NULL DEFAULT 'unsettled'
         CHECK (state IN ('unsettled', 'created', 'abandoned'))
 );
@@ -129,7 +136,9 @@ CREATE INDEX IF NOT EXISTS idx_sends_settled
 const SEND_COLUMNS: &str = "id, photo_uuid, kind, album, image, backup_path, backup_md5, \
      file_name, file_md5, gallery, link, started";
 const COPY_COLUMNS: &str = "c.photo_uuid, c.album, c.image, c.url";
-const CREATION_COLUMNS: &str = "id, parent, name, folder, started";
+const CREATION_COLUMNS: &str = "id, parent, name, folder, shown, started";
+/// How long a gallery that was created may be missing from SmugMug's listings.
+const LISTING_LAG: i64 = 60 * 60;
 
 #[derive(Debug)]
 pub(crate) struct MessageError(String);
@@ -211,7 +220,8 @@ fn creation_from_row(row: &Row<'_>) -> rusqlite::Result<Creation> {
         parent: row.get(1)?,
         name: row.get(2)?,
         folder: row.get::<_, i64>(3)? != 0,
-        started: row.get(4)?,
+        shown: row.get(4)?,
+        started: row.get(5)?,
     })
 }
 
@@ -352,11 +362,43 @@ fn insert_link(tx: &Transaction<'_>, collection: i64, album: &str) -> Result<(),
     if existing.as_deref() == Some(album) {
         return Ok(());
     }
+    if existing.is_some() {
+        return Err(err("that collection stands for another gallery"));
+    }
+    let other: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM collection_links WHERE album = ?1)",
+        [album],
+        |r| r.get(0),
+    )?;
+    if other {
+        return Err(err("another collection stands for that gallery"));
+    }
     tx.execute(
         "INSERT INTO collection_links (collection, album) VALUES (?1, ?2)",
         params![collection, album],
     )?;
     Ok(())
+}
+
+fn settle_creation(tx: &Transaction<'_>, id: i64, created: bool) -> Result<(), LedgerError> {
+    let target = if created { "created" } else { "abandoned" };
+    let was: Option<String> = tx
+        .query_row("SELECT state FROM creations WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match was.as_deref() {
+        None => Err(err(format!("unknown creation id {id}"))),
+        Some(was) if was == target => Ok(()),
+        Some("unsettled") => {
+            tx.execute(
+                "UPDATE creations SET state = ?1, settled = ?2 WHERE id = ?3",
+                params![target, unix_now(), id],
+            )?;
+            Ok(())
+        }
+        Some(was) => Err(err(format!("creation {id} was already {was}"))),
+    }
 }
 
 /// SQLite implementation of [`contract::Ledger`].
@@ -385,14 +427,6 @@ impl Store {
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         check_schema_version(version)?;
 
-        if version > 0 && version < SCHEMA_VERSION {
-            backup::save_pre_upgrade_copy(&conn, path, version)?;
-        }
-
-        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        }
         conn.execute_batch(
             "PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
@@ -403,6 +437,15 @@ impl Store {
             let mut cur: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             check_schema_version(cur)?;
             if cur < SCHEMA_VERSION {
+                if cur > 0 {
+                    // Nobody can write until this commits, so the copy misses
+                    // nothing. It is read apart: SQLite doesn't copy from a
+                    // connection that is writing.
+                    let source =
+                        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                    source.busy_timeout(BUSY_TIMEOUT)?;
+                    backup::save_pre_upgrade_copy(&source, path, cur)?;
+                }
                 if cur == 0 {
                     tx.execute_batch(BASE_SCHEMA_SQL)?;
                     tx.execute_batch(UPGRADE_4_TO_5)?;
@@ -425,6 +468,11 @@ impl Store {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
+        }
+
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
 
         Ok(Self {
@@ -571,8 +619,11 @@ impl Ledger for Store {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let filter = "photo_uuid = ?1 OR image = ?2";
-        if let Some(pending) = unsettled_where(&tx, filter, params![photo_uuid, image])? {
+        let file_md5 = file_md5.to_ascii_lowercase();
+        let filter = "photo_uuid = ?1 OR image = ?2 OR (file_md5 = ?3 AND album =
+             (SELECT album FROM published_copies WHERE image = ?2))";
+        let pending = unsettled_where(&tx, filter, params![photo_uuid, image, file_md5])?;
+        if let Some(pending) = pending {
             return Ok(Claim::Unsettled(pending));
         }
         let recorded: Option<(String, Option<String>)> = tx
@@ -598,7 +649,7 @@ impl Ledger for Store {
                     backup: None,
                 },
                 file_name: file_name.to_owned(),
-                file_md5: file_md5.to_ascii_lowercase(),
+                file_md5,
                 gallery: gallery.map(str::to_owned),
                 link,
                 started: unix_now(),
@@ -678,6 +729,16 @@ impl Ledger for Store {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // An unfinished first refresh is taken up again. Otherwise it is
+        // another catalog, where the ids mean something else.
+        let known: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM remembered_catalog WHERE known = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if known || check_remembered_catalog(&tx, catalog).is_err() {
+            tx.execute("DELETE FROM own_lists", [])?;
+        }
         tx.execute_batch(
             "DELETE FROM collection_links;
              DELETE FROM set_aside;
@@ -687,8 +748,8 @@ impl Ledger for Store {
              DELETE FROM remembered_catalog;",
         )?;
         tx.execute(
-            "INSERT INTO remembered_catalog (id, path, collections, photos, ready)
-             VALUES (1, ?1, ?2, ?3, 0)",
+            "INSERT INTO remembered_catalog (id, path, collections, photos)
+             VALUES (1, ?1, ?2, ?3)",
             params![path, catalog.collections, catalog.photos],
         )?;
         for (col, album) in &canonical_links {
@@ -744,6 +805,14 @@ impl Ledger for Store {
         for (col, album) in &canonical_links {
             insert_link(&tx, *col, album)?;
         }
+        for (&col, photos) in &observed.aside {
+            for &photo in photos {
+                tx.execute(
+                    "INSERT OR IGNORE INTO set_aside (collection, photo) VALUES (?1, ?2)",
+                    params![col, photo],
+                )?;
+            }
+        }
         for (&col, photos) in &observed.released {
             for &photo in photos {
                 tx.execute(
@@ -779,13 +848,32 @@ impl Ledger for Store {
         Ok(())
     }
 
-    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError> {
+    fn ready(&self, catalog: &CatalogId, finished: bool) -> Result<(), LedgerError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_remembered_catalog(&tx, catalog)?;
         tx.execute(
-            "UPDATE remembered_catalog SET collections = ?1, photos = ?2, ready = 1 WHERE id = 1",
+            "UPDATE remembered_catalog
+             SET collections = ?1, photos = ?2, ready = ?3, known = MAX(known, ?3)
+             WHERE id = 1",
+            params![catalog.collections, catalog.photos, finished],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn own(&self, catalog: &CatalogId, name: &str, collection: i64) -> Result<(), LedgerError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_remembered_catalog(&tx, catalog)?;
+        tx.execute(
+            "UPDATE remembered_catalog SET collections = ?1, photos = ?2 WHERE id = 1",
             params![catalog.collections, catalog.photos],
+        )?;
+        tx.execute(
+            "INSERT INTO own_lists (name, collection) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET collection = excluded.collection",
+            params![name, collection],
         )?;
         tx.commit()?;
         Ok(())
@@ -797,6 +885,7 @@ impl Ledger for Store {
         collection: i64,
         album: &str,
         path: &[String],
+        creation: Option<i64>,
     ) -> Result<(), LedgerError> {
         let album = uri::canonical_api_album(album)?;
         let path_json = serde_json::to_string(path)?;
@@ -813,6 +902,9 @@ impl Ledger for Store {
              ON CONFLICT (album) DO UPDATE SET path = excluded.path",
             params![album, path_json],
         )?;
+        if let Some(id) = creation {
+            settle_creation(&tx, id, true)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -827,9 +919,21 @@ impl Ledger for Store {
         &self,
         rawmakase: &Path,
         collection: i64,
+        album: Option<&str>,
         photo_uuid: &str,
     ) -> Result<bool, LedgerError> {
-        view::is_member(rawmakase, collection, photo_uuid)
+        let (catalog, member) = view::is_member(rawmakase, collection, photo_uuid)?;
+        let conn = self.lock_conn()?;
+        check_remembered_catalog(&conn, &catalog)?;
+        let Some(album) = album else {
+            return Ok(member);
+        };
+        let linked: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM collection_links WHERE collection = ?1 AND album = ?2)",
+            params![collection, uri::canonical_api_album(album)?],
+            |r| r.get(0),
+        )?;
+        Ok(member && linked)
     }
 
     fn owner(&self, member: &str) -> Result<String, LedgerError> {
@@ -854,6 +958,7 @@ impl Ledger for Store {
         parent: &str,
         name: &str,
         folder: bool,
+        shown: &str,
     ) -> Result<CreationClaim, LedgerError> {
         let folder_flag = i64::from(folder);
         let mut conn = self.lock_conn()?;
@@ -874,10 +979,20 @@ impl Ledger for Store {
         }
 
         let started = unix_now();
+        let recent: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM creations
+                 WHERE state = 'created' AND parent = ?1 AND folder = ?2 AND name = ?3
+                   AND settled > ?4)",
+            params![parent, folder_flag, name, started - LISTING_LAG],
+            |r| r.get(0),
+        )?;
+        if recent {
+            return Ok(CreationClaim::Recent);
+        }
         tx.execute(
-            "INSERT INTO creations (parent, name, folder, started)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![parent, name, folder_flag, started],
+            "INSERT INTO creations (parent, name, folder, shown, started)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![parent, name, folder_flag, shown, started],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -886,32 +1001,15 @@ impl Ledger for Store {
             parent: parent.to_owned(),
             name: name.to_owned(),
             folder,
+            shown: shown.to_owned(),
             started,
         }))
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
-        let target = if created { "created" } else { "abandoned" };
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let was: Option<String> = tx
-            .query_row("SELECT state FROM creations WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(was) = was else {
-            return Err(err(format!("unknown creation id {id}")));
-        };
-        if was == target {
-            return Ok(());
-        }
-        if was != "unsettled" {
-            return Err(err(format!("creation {id} was already {was}")));
-        }
-        tx.execute(
-            "UPDATE creations SET state = ?1 WHERE id = ?2",
-            params![target, id],
-        )?;
+        settle_creation(&tx, id, created)?;
         tx.commit()?;
         Ok(())
     }

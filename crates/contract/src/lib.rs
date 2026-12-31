@@ -281,10 +281,10 @@ pub struct Gallery {
     /// Its folders and its own name, as Lightroom showed them; only the name
     /// for a gallery this plugin alone published to. `None` if neither is known.
     pub path: Option<Vec<String>>,
-    /// The catalog's ids of the photos recorded there.
-    pub photos: Vec<i64>,
-    /// Those edited since what SmugMug has was exported.
-    pub edited: BTreeSet<i64>,
+    /// The images recorded there, by the catalog's id of their photo.
+    pub images: BTreeMap<i64, BTreeSet<String>>,
+    /// Those whose photo was edited since what SmugMug has was exported.
+    pub edited: BTreeMap<i64, BTreeSet<String>>,
 }
 
 /// A catalog file as it was read. Its app hands out ids in order and never
@@ -311,10 +311,12 @@ pub struct CollectionEntry {
 /// the catalog's ids, and empty for a catalog it doesn't know.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remembered {
-    /// Set by `seed`: the photos that were never published are set aside.
-    pub seeded: bool,
-    /// Set by `ready`: a refresh has finished, so a sync may send.
+    /// A refresh has finished at least once. Until then `seed` starts over.
+    pub known: bool,
+    /// The last refresh finished, so a sync may send.
     pub ready: bool,
+    /// The plugin's own lists, by the names it gave them.
+    pub lists: BTreeMap<String, i64>,
     /// The gallery each collection stands for. One to one.
     pub links: BTreeMap<i64, String>,
     /// Photos left out of syncs, by the collection they are in.
@@ -337,6 +339,8 @@ pub struct Observed {
     pub gone: BTreeSet<i64>,
     /// New links. Either side already linked otherwise is an error.
     pub links: BTreeMap<i64, String>,
+    /// More photos to set aside.
+    pub aside: BTreeMap<i64, BTreeSet<i64>>,
     /// Photos no longer set aside.
     pub released: BTreeMap<i64, BTreeSet<i64>>,
     pub marked: BTreeSet<i64>,
@@ -354,6 +358,8 @@ pub struct Creation {
     pub parent: String,
     pub name: String,
     pub folder: bool,
+    /// Its folders and name, for the person to recognize it by.
+    pub shown: String,
     /// Seconds since 1970.
     pub started: i64,
 }
@@ -363,6 +369,9 @@ pub enum CreationClaim {
     Go(Creation),
     /// The same one went out before and its outcome isn't known.
     Unsettled(Creation),
+    /// The same one was created within the last hour. If SmugMug doesn't list
+    /// it, its listing is behind.
+    Recent,
 }
 
 /// What a RAWmakase catalog file says about the published photos.
@@ -409,7 +418,8 @@ pub trait Ledger: Send + Sync {
         listed: i64,
     ) -> Result<Claim, LedgerError>;
     /// Claims the replacement of an image that must still be this photo's.
-    /// `Unsettled` if any send for the photo or the image is unsettled.
+    /// `Unsettled` if any send for the photo or the image, or of these bytes to
+    /// the image's album, is unsettled.
     fn begin_replacement(
         &self,
         photo_uuid: &str,
@@ -438,7 +448,8 @@ pub trait Ledger: Send + Sync {
     /// back.
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
     /// Starts remembering a catalog, in place of whatever was remembered:
-    /// `links`, and the photos to set aside by collection.
+    /// `links`, and the photos to set aside by collection. Only the plugin's
+    /// lists stay, if it is the same catalog and no refresh of it finished.
     fn seed(
         &self,
         catalog: &CatalogId,
@@ -448,23 +459,31 @@ pub trait Ledger: Send + Sync {
     /// The rest are errors unless `catalog` is the one that was seeded and its
     /// counts haven't gone back. They record its new counts.
     fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError>;
-    /// A refresh of `catalog` finished.
-    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError>;
-    /// Links a collection to a gallery and records the gallery's path.
+    /// Whether the last refresh of `catalog` finished: `false` before it
+    /// changes any collection, `true` once all are changed.
+    fn ready(&self, catalog: &CatalogId, finished: bool) -> Result<(), LedgerError>;
+    /// Remembers the plugin's own list `name`, whatever it is called later.
+    fn own(&self, catalog: &CatalogId, name: &str, collection: i64) -> Result<(), LedgerError>;
+    /// Links a collection to a gallery and records the gallery's path. With
+    /// `creation`, that is settled together with it.
     fn link(
         &self,
         catalog: &CatalogId,
         collection: i64,
         album: &str,
         path: &[String],
+        creation: Option<i64>,
     ) -> Result<(), LedgerError>;
     /// The photo went out again to all its galleries.
     fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError>;
-    /// Whether the photo is in the collection right now, by the catalog file.
+    /// Whether the photo is in the collection right now, by the catalog file,
+    /// and the collection stands for `album`, if given. An error if the catalog isn't the
+    /// one that is remembered, or its counts went back.
     fn is_member(
         &self,
         rawmakase: &Path,
         collection: i64,
+        album: Option<&str>,
         photo_uuid: &str,
     ) -> Result<bool, LedgerError>;
     /// The SmugMug member whose galleries these are; the first answer stays.
@@ -476,6 +495,7 @@ pub trait Ledger: Send + Sync {
         parent: &str,
         name: &str,
         folder: bool,
+        shown: &str,
     ) -> Result<CreationClaim, LedgerError>;
     /// It was created, or never was and may be tried again. By SmugMug's direct
     /// reply or the person's word.
