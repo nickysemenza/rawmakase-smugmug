@@ -1,6 +1,6 @@
 use crate::collections::Refreshed;
 use crate::plan;
-use contract::{Creation, Ledger, MatchReport, RemoteImage, Sending};
+use contract::{ApiKey, Creation, Ledger, MatchReport, RemoteImage, Sending};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,9 +57,8 @@ pub(crate) struct PanelState {
     pub(super) send_status: Option<String>,
 
     pub(super) refreshing: bool,
-    /// An export sent something while a refresh was running, which may have
-    /// read the record before that.
-    pub(super) refresh_again: bool,
+    /// Another refresh was asked for while one was running.
+    pub(super) refresh_again: Option<PendingRefresh>,
     /// How many of the galleries to link are on earlier pages.
     pub(super) links_from: usize,
     pub(super) refreshed: Option<Result<Refreshed, String>>,
@@ -147,6 +146,11 @@ impl Record {
     pub(super) fn all_settled(&self) -> bool {
         matches!(&self.unsettled, UnsettledState::Known(list) if list.is_empty())
     }
+}
+
+pub(super) struct PendingRefresh {
+    pub(super) api_key: Option<ApiKey>,
+    pub(super) tell: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

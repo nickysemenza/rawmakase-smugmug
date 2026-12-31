@@ -897,6 +897,63 @@ fn a_send_during_a_refresh_brings_another() {
 }
 
 #[test]
+fn clicking_refresh_during_an_auto_refresh_notifies_with_the_later_change() {
+    let (h, app) = synced();
+    put(&app, "Trip", 3);
+    collection(&app, "collection", "Meadow", "SmugMug");
+    put(&app, "Meadow", 4);
+    refresh(&*app, &*h.ledger).unwrap();
+    h.host.open_panel(PANEL_ID).unwrap();
+
+    // Hold `folders` so the post-export automatic refresh pauses in `find_unlinked`
+    // after it has already read the catalog and updated collections.
+    let hold = h.smug.folders.lock().unwrap();
+    let result = sync(&h, &[3]);
+    assert_eq!(result[0].0, Sent::Sent);
+    let start = Instant::now();
+    while app.tree()[NEW] != vec![4] || !h.ledger.view(&app.catalog).unwrap().remembered.ready {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+
+    // While the automatic refresh is still running, edit photo 1 and click Refresh.
+    app.sql("UPDATE photos SET edited_at = '2027-01-01 00:00:00' WHERE id = 1");
+    h.host.click(PANEL_ID, "refresh").unwrap();
+    drop(hold);
+
+    let done = h.host.wait_for(|r| {
+        latest_panel_update(r)
+            .and_then(|c| find_control(&c, "refresh").map(|b| !b.disabled))
+            .unwrap_or(false)
+    });
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut recorded = done;
+    let notify_texts = |r: &[Recorded]| -> Vec<String> {
+        r.iter()
+            .filter_map(|e| match e {
+                Recorded::Request { method, params, .. } if method == "notify" => {
+                    Some(params.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    while notify_texts(&recorded).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        recorded = h.host.recorded();
+    }
+    let notes = notify_texts(&recorded);
+    assert_eq!(notes.len(), 1, "expected one notify, got {notes:?}");
+    assert!(
+        notes[0].contains("1 photo to publish") && notes[0].contains("1 photo to republish"),
+        "notification did not reflect the refresh from the click: {}",
+        notes[0]
+    );
+    assert_eq!(app.tree()[EDITED], vec![1]);
+    h.host.finish().unwrap();
+}
+
+#[test]
 fn revision_interleaving_refuses_stale_observe_and_retries_without_clobbering() {
     let (h, app) = synced();
     put(&app, "Trip", 3);
