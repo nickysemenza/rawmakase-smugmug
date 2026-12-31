@@ -27,6 +27,32 @@ pub struct Album {
     pub url: String,
 }
 
+/// What a folder on the member's site holds. Smart galleries, pages and other
+/// kinds are `Other`: they take no photos, but they do take the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    /// `/api/v2/node/<id>`
+    pub node: String,
+    pub name: String,
+    pub what: ChildKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildKind {
+    Folder,
+    Gallery { album: Album, privacy: Privacy },
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privacy {
+    Public,
+    Unlisted,
+    Private,
+    /// SmugMug didn't say, or said something else.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteImage {
     /// `/api/v2/image/<key>`, without the `-<serial>` SmugMug may append.
@@ -84,10 +110,28 @@ pub trait SmugMug: Send + Sync {
     fn whoami(&self) -> Result<String, SmugError>;
     /// Every album, all pages.
     fn albums(&self, stop: &AtomicBool) -> Result<Vec<Album>, SmugError>;
-    /// Creates an album at the top of the member's site. `Ok` only once SmugMug
-    /// has confirmed it is unlisted. After the request went out, any failure
+    /// The node of the member's top folder, `/api/v2/node/<id>`.
+    fn top_folder(&self, stop: &AtomicBool) -> Result<String, SmugError>;
+    /// Everything in the folder `node`, all pages. An error unless the listing
+    /// is known to be complete.
+    fn children(&self, node: &str, stop: &AtomicBool) -> Result<Vec<Child>, SmugError>;
+    /// Creates a gallery in the folder `parent`. `Ok` only once SmugMug has
+    /// confirmed it is unlisted. After the request went out, any failure
     /// SmugMug didn't answer as a refusal is `Uncertain`.
-    fn create_album(&self, name: &str, stop: &AtomicBool) -> Result<Album, SmugError>;
+    fn create_gallery(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<Album, SmugError>;
+    /// Creates an unlisted folder in the folder `parent` and answers its node.
+    /// Fails as `create_gallery` does.
+    fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+        stop: &AtomicBool,
+    ) -> Result<String, SmugError>;
     /// Adds `file` to an album as a new image. Sent at most once.
     fn upload(&self, album: &str, file: &Path, stop: &AtomicBool)
     -> Result<RemoteImage, SmugError>;
@@ -115,8 +159,10 @@ pub trait SmugMug: Send + Sync {
     /// What SmugMug holds for this image now. That says nothing about what an
     /// earlier send did: the owner may have changed the image since.
     fn held(&self, image: &str, stop: &AtomicBool) -> Result<Held, SmugError>;
-    /// Lists the non-video photos in `album` whose album-image URI names
-    /// `album` and the same image key, with their MD5 and processing state.
+    /// Lists the non-video photos in `album`, with their MD5 and processing
+    /// state. An error unless the listing is known to be complete: every page
+    /// followed on, the count is what SmugMug said, no image came twice, and
+    /// every entry named `album` and its own image key.
     fn album_images(&self, album: &str, stop: &AtomicBool) -> Result<Vec<FoundImage>, SmugError>;
     /// The album's non-video photos whose album-image URI names `album` and
     /// the same image key and whose original has this MD5. A match may be older
@@ -180,8 +226,14 @@ pub struct Sending {
 pub enum SendKind {
     /// A new image for the album.
     Upload,
-    /// A new file for this image, whose original was saved first.
-    Replace { image: String, backup: Saved },
+    /// A new file for this image.
+    Replace {
+        image: String,
+        /// MD5 of what SmugMug held just before, lowercase hex.
+        before: String,
+        /// Where that file was saved. Only sends from before version 0.2 did.
+        backup: Option<PathBuf>,
+    },
 }
 
 /// Whether a send may go out.
@@ -229,6 +281,86 @@ pub struct Gallery {
     pub path: Option<Vec<String>>,
     /// The catalog's ids of the photos recorded there.
     pub photos: Vec<i64>,
+    /// Those edited since what SmugMug has was exported.
+    pub edited: BTreeSet<i64>,
+}
+
+/// A catalog file as it was read. Its app hands out ids in order and never
+/// again, so counts below an earlier reading's mean it was restored or swapped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogId {
+    pub path: PathBuf,
+    /// The highest collection id handed out.
+    pub collections: i64,
+    /// The highest photo id handed out.
+    pub photos: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionEntry {
+    pub name: String,
+    /// The set it is in.
+    pub parent: Option<i64>,
+    /// `set`, `collection`, `smart` or whatever else the catalog says.
+    pub kind: String,
+}
+
+/// What the record remembers about one catalog's collections. All of it is by
+/// the catalog's ids, and empty for a catalog it doesn't know.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remembered {
+    /// Set by `seed`: the photos that were never published are set aside.
+    pub seeded: bool,
+    /// Set by `ready`: a refresh has finished, so a sync may send.
+    pub ready: bool,
+    /// The gallery each collection stands for. One to one.
+    pub links: BTreeMap<i64, String>,
+    /// Photos left out of syncs, by the collection they are in.
+    pub aside: BTreeMap<i64, BTreeSet<i64>>,
+    /// Photos an earlier refresh found in a collection when it began. What a
+    /// refresh adds isn't here until a later one finds it, so undoing the
+    /// refresh doesn't look like the person took photos out.
+    pub seen: BTreeMap<i64, BTreeSet<i64>>,
+    /// Photos the last refresh listed as edited.
+    pub listed: BTreeSet<i64>,
+    /// Photos the person wants published again, edited or not.
+    pub marked: BTreeSet<i64>,
+}
+
+/// What a refresh found when it began, recorded together. Photos and
+/// collections are the catalog's ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// Collections that are gone, with all that was remembered about them.
+    pub gone: BTreeSet<i64>,
+    /// New links. Either side already linked otherwise is an error.
+    pub links: BTreeMap<i64, String>,
+    /// Photos no longer set aside.
+    pub released: BTreeMap<i64, BTreeSet<i64>>,
+    pub marked: BTreeSet<i64>,
+    /// Takes the place of all that was seen before.
+    pub seen: BTreeMap<i64, BTreeSet<i64>>,
+    /// Takes the place of what was listed before.
+    pub listed: BTreeSet<i64>,
+}
+
+/// A folder or gallery to create, written down before the request goes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Creation {
+    pub id: i64,
+    /// The node of the folder it goes in.
+    pub parent: String,
+    pub name: String,
+    pub folder: bool,
+    /// Seconds since 1970.
+    pub started: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreationClaim {
+    Go(Creation),
+    /// The same one went out before and its outcome isn't known.
+    Unsettled(Creation),
 }
 
 /// What a RAWmakase catalog file says about the published photos.
@@ -236,15 +368,18 @@ pub struct Gallery {
 pub struct CatalogView {
     /// How many photos the catalog has, published or not.
     pub photos: usize,
-    /// The published photos' file names, by id.
+    /// File names of the photos in `uuids`, by id. A virtual copy's ends with
+    /// its copy name in brackets.
     pub names: BTreeMap<i64, String>,
     pub galleries: Vec<Gallery>,
-    /// Published photos edited since what SmugMug has was exported.
-    pub edited: BTreeSet<i64>,
-    /// Every collection's name and the set it is in, by id.
-    pub collections: BTreeMap<i64, (String, Option<i64>)>,
+    /// Every collection, by id.
+    pub collections: BTreeMap<i64, CollectionEntry>,
     /// The photos in each collection that has any.
     pub members: BTreeMap<i64, BTreeSet<i64>>,
+    /// The UUID of each photo that is in a collection or published.
+    pub uuids: BTreeMap<i64, String>,
+    pub id: CatalogId,
+    pub remembered: Remembered,
 }
 
 pub type LedgerError = Box<dyn std::error::Error + Send + Sync>;
@@ -277,7 +412,7 @@ pub trait Ledger: Send + Sync {
         photo_uuid: &str,
         image: &str,
         gallery: Option<&str>,
-        backup: &Saved,
+        before: &str,
         file_name: &str,
         file_md5: &str,
     ) -> Result<Claim, LedgerError>;
@@ -295,8 +430,55 @@ pub trait Ledger: Send + Sync {
     /// SmugMug holds the photo as it was at `at` (seconds since 1970) in
     /// `image`. An edit saved after that isn't published yet.
     fn note_exported(&self, photo_uuid: &str, image: &str, at: i64) -> Result<(), LedgerError>;
-    /// Reads a RAWmakase catalog file, which may be open in the app.
+    /// Reads a RAWmakase catalog file, which may be open in the app. What was
+    /// remembered is left out if the file is another one or its counts went
+    /// back.
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError>;
+    /// Starts remembering a catalog, in place of whatever was remembered:
+    /// `links`, and the photos to set aside by collection.
+    fn seed(
+        &self,
+        catalog: &CatalogId,
+        links: &BTreeMap<i64, String>,
+        aside: &BTreeMap<i64, BTreeSet<i64>>,
+    ) -> Result<(), LedgerError>;
+    /// The rest are errors unless `catalog` is the one that was seeded and its
+    /// counts haven't gone back. They record its new counts.
+    fn observe(&self, catalog: &CatalogId, observed: &Observed) -> Result<(), LedgerError>;
+    /// A refresh of `catalog` finished.
+    fn ready(&self, catalog: &CatalogId) -> Result<(), LedgerError>;
+    /// Links a collection to a gallery and records the gallery's path.
+    fn link(
+        &self,
+        catalog: &CatalogId,
+        collection: i64,
+        album: &str,
+        path: &[String],
+    ) -> Result<(), LedgerError>;
+    /// The photo went out again to all its galleries.
+    fn unmark(&self, photo_uuid: &str) -> Result<(), LedgerError>;
+    /// Whether the photo is in the collection right now, by the catalog file.
+    fn is_member(
+        &self,
+        rawmakase: &Path,
+        collection: i64,
+        photo_uuid: &str,
+    ) -> Result<bool, LedgerError>;
+    /// The SmugMug member whose galleries these are; the first answer stays.
+    fn owner(&self, member: &str) -> Result<String, LedgerError>;
+    /// Claims a creation. `Unsettled` if one of the same kind, name and parent
+    /// is, whichever export or run it came from.
+    fn begin_creation(
+        &self,
+        parent: &str,
+        name: &str,
+        folder: bool,
+    ) -> Result<CreationClaim, LedgerError>;
+    /// It was created, or never was and may be tried again. By SmugMug's direct
+    /// reply or the person's word.
+    fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError>;
+    /// Oldest first.
+    fn unsettled_creations(&self) -> Result<Vec<Creation>, LedgerError>;
     /// Matches a Lightroom catalog's SmugMug copies to a RAWmakase catalog's
     /// photos. Writes to neither. Records nothing unless `approved` is the
     /// `plan` of an earlier report, still the same, and no send is unsettled.
