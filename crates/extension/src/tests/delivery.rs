@@ -1806,3 +1806,40 @@ fn transient_record_read_error_fails_only_that_file_not_as_sign_in() {
     assert_eq!(calls4.load(Ordering::SeqCst), 2);
     h4.host.finish().unwrap();
 }
+
+#[test]
+fn add_to_gallery_matches_urls_with_any_scheme_case() {
+    let h = Harness::new();
+    h.smug.set_albums(vec![Album {
+        uri: "/api/v2/album/M1".into(),
+        name: "Meadow".into(),
+        url: "https://example.smugmug.com/2025/Meadow".into(),
+    }]);
+
+    for (i, pasted) in [
+        "Https://example.smugmug.com/2025/Meadow",
+        "hTtPs://EXAMPLE.smugmug.com/2025/Meadow/",
+        "Http://example.smugmug.com/2025/Meadow",
+        "HTTP://example.smugmug.com/2025/Meadow",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let delivery = format!("case-{i}");
+        h.host
+            .request(begin_req(&delivery, h.export_dir.path(), 0, add_to(pasted)))
+            .unwrap_or_else(|e| panic!("failed to match {pasted}: {e:?}"));
+        let ended = h.host.request(end_req(&delivery, 0, false)).unwrap();
+        let ended: ExportEnded = serde_json::from_value(ended).unwrap();
+        assert!(ended.files.is_empty());
+    }
+
+    // Path case still matters, and non-HTTP schemes are not matched.
+    let err = h
+        .begin(1, add_to("Https://example.smugmug.com/2025/meadow"))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.contains("no gallery found at"), "{err:?}");
+    assert_eq!(h.smug.create_calls.load(Ordering::SeqCst), 0);
+    h.host.finish().unwrap();
+}

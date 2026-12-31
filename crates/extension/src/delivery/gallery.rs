@@ -221,9 +221,13 @@ fn ambiguous_error(gallery: &str, matches: &[&Album]) -> RemoteError {
     )
 }
 
+fn strip_scheme(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")).then_some(rest)
+}
+
 fn looks_like_url(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    strip_scheme(s).is_some()
 }
 
 fn urls_match(album_url: &str, input: &str) -> bool {
@@ -234,10 +238,7 @@ fn urls_match(album_url: &str, input: &str) -> bool {
 
 fn normalize_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
-    let rest = ["https://", "HTTPS://", "http://", "HTTP://"]
-        .into_iter()
-        .find_map(|p| trimmed.strip_prefix(p))
-        .unwrap_or(trimmed);
+    let rest = strip_scheme(trimmed).unwrap_or(trimmed);
     match rest.split_once('/') {
         Some((host, path)) => format!("{}/{}", host.to_ascii_lowercase(), path),
         None => rest.to_ascii_lowercase(),
