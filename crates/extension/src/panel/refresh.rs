@@ -1,6 +1,6 @@
 use super::Inner;
 use super::controls::plural;
-use super::state::{PendingRefresh, Record};
+use super::state::{PendingRefresh, Record, SyncWork};
 use crate::collections::{self, Refreshed};
 use crate::delivery::same_account;
 use crate::read_api_key;
@@ -34,6 +34,9 @@ impl Inner {
         state.refreshing = true;
         state.refresh_again = None;
         state.refreshed = None;
+        if matches!(state.sync_error, Some((SyncWork::Link, _))) {
+            state.sync_error = None;
+        }
         drop(state);
         let data_dir = cx.data_dir().to_path_buf();
         self.run_refresh(cx.host(), data_dir, api_key, tell);

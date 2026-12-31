@@ -3,7 +3,7 @@ use super::controls::{
 };
 use super::refresh::skipped;
 use super::settle::image_key;
-use super::state::{CatalogDoubts, Look, PanelState, UnsettledState};
+use super::state::{CatalogDoubts, Look, PanelState, SyncWork, UnsettledState};
 use super::{
     CREATED, CTRL_MORE_LINKS, CTRL_REFRESH, DROP_LINK, KEEP_LINK, KEEP_LIST, LINK, MAX_SHOWN_LINKS,
     NOT_CREATED, RETIRE_LIST, SEND, VERB_ABANDON, VERB_LOOK, VERB_RECORD, VERB_REPLACED,
@@ -39,30 +39,44 @@ pub(super) fn controls(state: &PanelState) -> Vec<Control> {
     }
     let pending = state.record.creations.as_deref().unwrap_or_default();
     if !pending.is_empty() {
-        sync.push(unconfirmed_galleries(pending, busy));
+        sync.push(unconfirmed_galleries(state, pending, busy));
     }
-    if state.record.all_settled()
-        && let Some(status) = &state.send_status
-    {
-        sync.push(help(status));
-    }
-    if let Some(doubts) = &state.doubts
-        && (!doubts.lists.is_empty() || !doubts.links.is_empty())
-    {
-        sync.push(doubts_section(doubts, busy));
+    let has_doubts = state
+        .doubts
+        .as_ref()
+        .is_some_and(|d| !d.lists.is_empty() || !d.links.is_empty());
+    if has_doubts || matches!(state.sync_error, Some((SyncWork::Doubt, _))) {
+        sync.push(doubts_section(state, busy));
     }
     match &state.refreshed {
-        Some(Ok(done)) => sync.extend(refreshed_controls(done, state.links_from, busy)),
-        Some(Err(why)) => sync.push(help(why)),
-        None => {}
+        Some(Ok(done)) => sync.extend(refreshed_controls(state, done, busy)),
+        Some(Err(why)) => {
+            push_work(state, SyncWork::Link, &mut sync);
+            sync.push(help(why));
+        }
+        None => push_work(state, SyncWork::Link, &mut sync),
     }
     sync.push(button(CTRL_REFRESH, "Refresh", state.refreshing));
+    if state.refreshing {
+        sync.push(progress());
+    }
     sync.push(help(if state.refreshing {
         "Close Preferences and it goes ahead."
     } else {
         "Lists what changed in the Library's collections under SmugMug. Then select Needs publishing and Needs republishing there, and export with Sync galleries."
     }));
     sync
+}
+
+fn push_work(state: &PanelState, which: SyncWork, out: &mut Vec<Control>) {
+    if state.deciding == Some(which) {
+        out.push(progress());
+    }
+    if let Some((w, why)) = &state.sync_error
+        && *w == which
+    {
+        out.push(help(why));
+    }
 }
 
 fn unconfirmed_sends(state: &PanelState) -> Control {
@@ -88,19 +102,14 @@ fn unconfirmed_sends(state: &PanelState) -> Control {
                 send_controls(
                     sending,
                     state.looks.get(&sending.id),
-                    state.deciding,
+                    state.deciding.is_some(),
                     &mut out,
                 );
             }
             push_more_help(&mut out, n, MAX_SHOWN_UNSETTLED);
         }
     }
-    if state.deciding {
-        out.push(progress());
-    }
-    if let Some(status) = &state.send_status {
-        out.push(help(status));
-    }
+    push_work(state, SyncWork::Send, &mut out);
     section("Unconfirmed sends", out)
 }
 
@@ -160,7 +169,7 @@ fn send_controls(sending: &Sending, look: Option<&Look>, busy: bool, out: &mut V
     }
 }
 
-fn unconfirmed_galleries(pending: &[Creation], busy: bool) -> Control {
+fn unconfirmed_galleries(state: &PanelState, pending: &[Creation], busy: bool) -> Control {
     let mut out = vec![help(
         "SmugMug never confirmed creating these. Look for them on your site first: after you say it isn't there, the next export creates it once more. If it is there, refresh afterwards and link it.",
     )];
@@ -177,10 +186,13 @@ fn unconfirmed_galleries(pending: &[Creation], busy: bool) -> Control {
         ));
     }
     push_more_help(&mut out, pending.len(), MAX_SHOWN_CREATIONS);
+    push_work(state, SyncWork::Creation, &mut out);
     section("Unconfirmed galleries", out)
 }
 
-fn doubts_section(doubts: &CatalogDoubts, busy: bool) -> Control {
+fn doubts_section(state: &PanelState, busy: bool) -> Control {
+    let empty = CatalogDoubts::default();
+    let doubts = state.doubts.as_ref().unwrap_or(&empty);
     let mut items = Vec::new();
     for d in doubts.lists.iter().take(MAX_SHOWN_DOUBTS) {
         items.push(label("List", &plan::list_doubt_text(d)));
@@ -226,12 +238,13 @@ fn doubts_section(doubts: &CatalogDoubts, busy: bool) -> Control {
     }
     let total = doubts.lists.len() + doubts.links.len();
     push_more_help(&mut items, total, MAX_SHOWN_DOUBTS);
+    push_work(state, SyncWork::Doubt, &mut items);
     section("Collections to confirm", items)
 }
 
 /// What waits for an export, and what the last refresh did. The app gives the
 /// labels on the left little room, so gallery names go on the right.
-fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Control> {
+fn refreshed_controls(state: &PanelState, done: &Refreshed, busy: bool) -> Vec<Control> {
     let mut out = Vec::new();
     let mut row = |title: &str, total: String, lines: Vec<String>| {
         let more = lines.len().saturating_sub(MAX_ROWS);
@@ -297,7 +310,8 @@ fn refreshed_controls(done: &Refreshed, links_from: usize, busy: bool) -> Vec<Co
     if !skipped.is_empty() {
         row("Skipped", skipped.join("\n"), done.blocked.clone());
     }
-    unlinked_controls(&done.unlinked, links_from, busy, &mut out);
+    unlinked_controls(&done.unlinked, state.links_from, busy, &mut out);
+    push_work(state, SyncWork::Link, &mut out);
     if done.at > 0 {
         out.push(label("Refreshed", &format_time(done.at)));
     }

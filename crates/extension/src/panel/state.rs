@@ -28,6 +28,7 @@ pub(super) enum Choice {
     SendAgain,
 }
 
+#[derive(Default)]
 pub(super) struct CatalogDoubts {
     pub(super) catalog: PathBuf,
     pub(super) lists: Vec<plan::ListDoubt>,
@@ -37,6 +38,14 @@ pub(super) struct CatalogDoubts {
 pub(super) enum DoubtAction {
     List { seen: plan::ListDoubt, keep: bool },
     Link { seen: plan::LinkDoubt, keep: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncWork {
+    Send,
+    Creation,
+    Doubt,
+    Link,
 }
 
 #[derive(Default)]
@@ -53,8 +62,8 @@ pub(crate) struct PanelState {
     pub(super) record: Record,
     /// By send id. A send is decided only after a look at it.
     pub(super) looks: BTreeMap<i64, Look>,
-    pub(super) deciding: bool,
-    pub(super) send_status: Option<String>,
+    pub(super) deciding: Option<SyncWork>,
+    pub(super) sync_error: Option<(SyncWork, String)>,
 
     pub(super) refreshing: bool,
     /// Another refresh was asked for while one was running.
@@ -89,7 +98,7 @@ impl PanelState {
     }
 
     pub(super) fn busy_sending(&self) -> bool {
-        self.deciding || self.refreshing
+        self.deciding.is_some() || self.refreshing
     }
 
     pub(super) fn current_check(&self) -> Option<&CheckedPair> {
@@ -103,8 +112,10 @@ impl PanelState {
     /// nothing running and no send unsettled.
     pub(super) fn approved_plan(&self) -> Option<&str> {
         let report = self.current_check()?.report.as_ref().ok()?;
-        let ready =
-            self.job.is_none() && !self.deciding && self.record.all_settled() && report.matched > 0;
+        let ready = self.job.is_none()
+            && self.deciding.is_none()
+            && self.record.all_settled()
+            && report.matched > 0;
         ready.then_some(&report.plan)
     }
 }

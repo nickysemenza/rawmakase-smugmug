@@ -437,6 +437,7 @@ struct FakeLedger {
     import_calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
     before_observe: Mutex<Option<BeforeObserveFn>>,
     stale_observe_hits: AtomicUsize,
+    pause: Mutex<()>,
 }
 
 fn failure(ordered: &Mutex<Option<String>>) -> Result<(), LedgerError> {
@@ -487,6 +488,7 @@ impl FakeLedger {
             import_calls: Mutex::default(),
             before_observe: Mutex::default(),
             stale_observe_hits: AtomicUsize::default(),
+            pause: Mutex::default(),
         })
     }
 
@@ -754,6 +756,7 @@ impl Ledger for FakeLedger {
         collection: i64,
         new_name: Option<&str>,
     ) -> Result<i64, LedgerError> {
+        drop(self.pause.lock().unwrap_or_else(|e| e.into_inner()));
         self.store
             .resolve_list(catalog, revision, fingerprint, collection, new_name)
     }
@@ -767,6 +770,7 @@ impl Ledger for FakeLedger {
         new_name: Option<&str>,
         hold: &BTreeSet<i64>,
     ) -> Result<i64, LedgerError> {
+        drop(self.pause.lock().unwrap_or_else(|e| e.into_inner()));
         self.store
             .resolve_link(catalog, revision, fingerprint, collection, new_name, hold)
     }
@@ -797,6 +801,7 @@ impl Ledger for FakeLedger {
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
+        drop(self.pause.lock().unwrap_or_else(|e| e.into_inner()));
         self.store.settle_creation(id, created)
     }
 

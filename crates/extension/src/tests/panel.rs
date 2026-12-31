@@ -1,7 +1,7 @@
 //! Manifest, Preferences panel, sign-in races, import UI, unconfirmed sends/creations UI,
 //! panel account ownership checks, and panel secret redaction.
 use super::collections::TRIP;
-use super::sync::{collection, put, synced};
+use super::sync::{collection, put, synced, take};
 use super::*;
 use crate::collections::{Refreshed, Unlinked, find_unlinked, refresh};
 use std::sync::mpsc;
@@ -915,4 +915,279 @@ fn panel_settling_a_send_checks_the_signed_in_account() {
         );
         h.host.finish().unwrap();
     }
+}
+
+fn section_controls<'a>(controls: &'a [Control], title: &str) -> Option<&'a [Control]> {
+    controls.iter().find_map(|c| match &c.kind {
+        ControlKind::Section {
+            title: t, controls, ..
+        } if t == title => Some(controls.as_slice()),
+        _ => None,
+    })
+}
+
+fn has_direct_progress(controls: &[Control]) -> bool {
+    controls
+        .iter()
+        .any(|c| matches!(c.kind, ControlKind::Progress { .. }))
+}
+
+fn sync_top_level(controls: &[Control]) -> Vec<Control> {
+    controls
+        .iter()
+        .filter(|c| {
+            c.visible_when
+                .as_ref()
+                .is_some_and(|w| w.control == "page" && w.equals == "sync")
+                && !matches!(c.kind, ControlKind::Section { .. })
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn sync_page_shows_spinner_and_error_in_the_clicked_section() {
+    let (h, app) = synced();
+    // Create all Sync page sections at once:
+    // 1. An unconfirmed send.
+    let send_id = h
+        .ledger
+        .pending_upload("u3", TRIP, "photo.jpg", &md5_bytes(b"photo.jpg"))
+        .id;
+    // 2. An unconfirmed gallery creation.
+    h.ledger
+        .begin_creation(TOP, "Meadow", false, "Meadow", "nicky", None)
+        .unwrap();
+    let creation_id = h.ledger.unsettled_creations().unwrap()[0].id;
+    // 3. A collection doubt (rename Trip and remove its photos so its link is in doubt).
+    app.sql("UPDATE collections SET name = 'Renamed' WHERE name = 'Trip'");
+    take(&app, "Renamed", 1);
+    take(&app, "Renamed", 2);
+    // 4. An unlinked gallery with the same name as a SmugMug gallery.
+    collection(&app, "collection", "Canyon", "SmugMug");
+    put(&app, "Canyon", 4);
+    let mut canyon = album_at("/api/v2/album/Canyon");
+    canyon.name = "Canyon".into();
+    canyon.url = "https://example.smugmug.com/Canyon".into();
+    h.smug.add_child(
+        TOP,
+        "Canyon",
+        ChildKind::Gallery {
+            album: canyon,
+            privacy: Privacy::Public,
+        },
+    );
+    let mut done = refresh(&*app, &*h.ledger).unwrap();
+    find_unlinked(&*h.smug, &*h.ledger, &mut done, &AtomicBool::new(false));
+    let link_id = done.unlinked[0].collection;
+    done.save(h.data_dir.path(), &redactor());
+
+    let initial = h.host.open_panel(PANEL_ID).unwrap();
+    validate_controls(&initial).unwrap();
+    assert!(has_section(&initial, "Unconfirmed sends"));
+    assert!(has_section(&initial, "Unconfirmed galleries"));
+    assert!(has_section(&initial, "Collections to confirm"));
+    assert!(find_control(&initial, &format!("link-{link_id}")).is_some());
+
+    // 1. Unconfirmed galleries: spinner and error belong to Unconfirmed galleries, not Unconfirmed sends.
+    let guard = h.ledger.pause.lock().unwrap();
+    let seen = count_panel_updates(&h.host.recorded());
+    let in_flight = h
+        .host
+        .click(PANEL_ID, &format!("not-created-{creation_id}"))
+        .unwrap();
+    validate_controls(&in_flight).unwrap();
+    assert!(
+        has_direct_progress(section_controls(&in_flight, "Unconfirmed galleries").unwrap()),
+        "expected spinner in Unconfirmed galleries"
+    );
+    assert!(
+        !has_direct_progress(section_controls(&in_flight, "Unconfirmed sends").unwrap()),
+        "Unconfirmed sends must not show spinner for Unconfirmed galleries"
+    );
+    // Let it fail on account check (offline) and verify error placement.
+    drop(guard);
+    h.host.wait_for(|r| count_panel_updates(r) > seen);
+    // Re-create pending creation so we can also test error placement.
+    h.ledger
+        .begin_creation(TOP, "Meadow", false, "Meadow", "nicky", None)
+        .unwrap();
+    let creation_id = h.ledger.unsettled_creations().unwrap()[0].id;
+    h.host.open_panel(PANEL_ID).unwrap();
+    h.smug.offline.store(true, Ordering::SeqCst);
+    let after_err = h.click_and_wait(&format!("not-created-{creation_id}"));
+    let gal_text = texts(section_controls(&after_err, "Unconfirmed galleries").unwrap());
+    let send_text = texts(section_controls(&after_err, "Unconfirmed sends").unwrap());
+    assert!(
+        gal_text.contains("offline"),
+        "expected creation error in Unconfirmed galleries: {gal_text}"
+    );
+    assert!(
+        !send_text.contains("offline"),
+        "creation error leaked into Unconfirmed sends: {send_text}"
+    );
+    h.smug.offline.store(false, Ordering::SeqCst);
+
+    // 2. Collections to confirm: spinner and error belong to Collections to confirm, not Unconfirmed sends.
+    let mut buttons = Vec::new();
+    collect_buttons(&after_err, &mut buttons);
+    let doubt_btn = buttons
+        .iter()
+        .find(|(id, _)| id.starts_with("keep-link-"))
+        .unwrap()
+        .0
+        .clone();
+    let guard = h.ledger.pause.lock().unwrap();
+    let seen = count_panel_updates(&h.host.recorded());
+    let in_flight = h.host.click(PANEL_ID, &doubt_btn).unwrap();
+    validate_controls(&in_flight).unwrap();
+    assert!(
+        has_direct_progress(section_controls(&in_flight, "Collections to confirm").unwrap()),
+        "expected spinner in Collections to confirm"
+    );
+    assert!(
+        !has_direct_progress(section_controls(&in_flight, "Unconfirmed sends").unwrap()),
+        "Unconfirmed sends must not show spinner for Collections to confirm"
+    );
+    drop(guard);
+    h.host.wait_for(|r| count_panel_updates(r) > seen);
+
+    // Trigger a doubt error by holding the process lock while clicking another doubt button.
+    app.sql("UPDATE collections SET name = 'RenamedAgain' WHERE name = 'Renamed'");
+    let reopened = h.host.open_panel(PANEL_ID).unwrap();
+    let mut buttons = Vec::new();
+    collect_buttons(&reopened, &mut buttons);
+    let doubt_btn = buttons
+        .iter()
+        .find(|(id, _)| id.starts_with("keep-link-"))
+        .unwrap()
+        .0
+        .clone();
+    let lock_path = h.data_dir.path().join("smugmug.lock");
+    let other_proc = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    other_proc.try_lock().unwrap();
+    let after_err = h.click_and_wait(&doubt_btn);
+    let doubt_text = texts(section_controls(&after_err, "Collections to confirm").unwrap());
+    let send_text = texts(section_controls(&after_err, "Unconfirmed sends").unwrap());
+    assert!(
+        doubt_text.to_ascii_lowercase().contains("another")
+            || doubt_text.to_ascii_lowercase().contains("in use")
+            || doubt_text.to_ascii_lowercase().contains("lock"),
+        "expected doubt error in Collections to confirm: {doubt_text}"
+    );
+    assert!(
+        !send_text.to_ascii_lowercase().contains("another")
+            && !send_text.to_ascii_lowercase().contains("in use"),
+        "doubt error leaked into Unconfirmed sends: {send_text}"
+    );
+    other_proc.unlock().unwrap();
+    drop(other_proc);
+
+    // 3. Link to this gallery: spinner and error belong to the Sync top-level area, not Unconfirmed sends.
+    let hold = h.smug.folders.lock().unwrap();
+    let seen = count_panel_updates(&h.host.recorded());
+    let in_flight = h.host.click(PANEL_ID, &format!("link-{link_id}")).unwrap();
+    validate_controls(&in_flight).unwrap();
+    assert!(
+        has_direct_progress(&sync_top_level(&in_flight)),
+        "expected spinner for Link to this gallery"
+    );
+    assert!(
+        !has_direct_progress(section_controls(&in_flight, "Unconfirmed sends").unwrap()),
+        "Unconfirmed sends must not show spinner for Link to this gallery"
+    );
+    drop(hold);
+    h.host.wait_for(|r| count_panel_updates(r) > seen);
+
+    // Put Canyon back in unlinked and make linking fail offline.
+    done.save(h.data_dir.path(), &redactor());
+    // Clear refreshed cache in panel by running a fresh open on a second panel state? Instead, fail link directly:
+    // Re-add another unlinked gallery error case by failing offline before link finishes.
+    let (h2, app2) = synced();
+    h2.ledger
+        .pending_upload("u3", TRIP, "photo.jpg", &md5_bytes(b"photo.jpg"));
+    collection(&app2, "collection", "Canyon", "SmugMug");
+    put(&app2, "Canyon", 4);
+    let mut canyon2 = album_at("/api/v2/album/Canyon");
+    canyon2.name = "Canyon".into();
+    canyon2.url = "https://example.smugmug.com/Canyon".into();
+    h2.smug.add_child(
+        TOP,
+        "Canyon",
+        ChildKind::Gallery {
+            album: canyon2,
+            privacy: Privacy::Public,
+        },
+    );
+    let mut done2 = refresh(&*app2, &*h2.ledger).unwrap();
+    find_unlinked(&*h2.smug, &*h2.ledger, &mut done2, &AtomicBool::new(false));
+    let link_id2 = done2.unlinked[0].collection;
+    done2.save(h2.data_dir.path(), &redactor());
+    h2.host.open_panel(PANEL_ID).unwrap();
+    h2.smug.offline.store(true, Ordering::SeqCst);
+    let after_err = h2.click_and_wait(&format!("link-{link_id2}"));
+    let top_text = texts(&sync_top_level(&after_err));
+    let send_text = texts(section_controls(&after_err, "Unconfirmed sends").unwrap());
+    assert!(
+        top_text.contains("offline"),
+        "expected link error near Link to this gallery: {top_text}"
+    );
+    assert!(
+        !send_text.contains("offline"),
+        "link error leaked into Unconfirmed sends: {send_text}"
+    );
+    h2.host.finish().unwrap();
+
+    // 4. Refresh: button grays out with a spinner outside Unconfirmed sends.
+    let hold = h.smug.folders.lock().unwrap();
+    let seen = count_panel_updates(&h.host.recorded());
+    let in_flight = h.host.click(PANEL_ID, "refresh").unwrap();
+    validate_controls(&in_flight).unwrap();
+    assert!(find_control(&in_flight, "refresh").unwrap().disabled);
+    assert!(
+        has_direct_progress(&sync_top_level(&in_flight)),
+        "expected spinner while Refresh is running"
+    );
+    assert!(
+        !has_direct_progress(section_controls(&in_flight, "Unconfirmed sends").unwrap()),
+        "Unconfirmed sends must not show spinner for Refresh"
+    );
+    drop(hold);
+    h.host.wait_for(|r| count_panel_updates(r) > seen);
+
+    // 5. Unconfirmed sends: spinner shows inside Unconfirmed sends, not in other sections.
+    let gate = Arc::new(Mutex::new(()));
+    let gate_c = gate.clone();
+    h.smug.on_find(move |_, _, _| {
+        drop(gate_c.lock().unwrap());
+        Ok(Vec::new())
+    });
+    let hold_find = gate.lock().unwrap();
+    let seen = count_panel_updates(&h.host.recorded());
+    let in_flight = h
+        .host
+        .click(PANEL_ID, &format!("look-send-{send_id}"))
+        .unwrap();
+    validate_controls(&in_flight).unwrap();
+    assert!(
+        has_direct_progress(section_controls(&in_flight, "Unconfirmed sends").unwrap()),
+        "expected spinner in Unconfirmed sends"
+    );
+    assert!(
+        !has_direct_progress(section_controls(&in_flight, "Unconfirmed galleries").unwrap()),
+        "Unconfirmed galleries must not show spinner for Unconfirmed sends"
+    );
+    assert!(
+        !has_direct_progress(&sync_top_level(&in_flight)),
+        "top-level Sync must not show spinner for Unconfirmed sends"
+    );
+    drop(hold_find);
+    h.host.wait_for(|r| count_panel_updates(r) > seen);
+    h.host.finish().unwrap();
 }

@@ -23,7 +23,7 @@ use contract::Ledger;
 use rawmakase_extension::protocol::controls::Control;
 use rawmakase_extension::{Context, ErrorCode, Host, Panel, RemoteError};
 use serde_json::Value;
-use state::{ImportJob, PanelState, Record};
+use state::{ImportJob, PanelState, Record, SyncWork};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,31 +128,32 @@ impl Inner {
             .map_err(|e| format!("Couldn't start: {e}"))
     }
 
-    /// Runs a Sync-page decision job under `deciding`, clearing `send_status`
-    /// first and recording any failure there.
+    /// Runs a Sync-page decision job under `deciding`, clearing `sync_error`
+    /// first and recording any failure against `which`.
     fn spawn_decision<T: Send + 'static>(
         self: &Arc<Self>,
         mut state: MutexGuard<'_, PanelState>,
         host: &Host,
+        which: SyncWork,
         name: &str,
         work: impl FnOnce(&Self) -> Result<T, String> + Send + 'static,
         finish: impl FnOnce(&Self, &mut PanelState, Result<T, String>) -> Result<(), String>
         + Send
         + 'static,
     ) {
-        state.deciding = true;
-        state.send_status = None;
+        state.deciding = Some(which);
+        state.sync_error = None;
         drop(state);
         if let Err(why) = self.spawn(host, name, work, move |inner, state, outcome| {
-            state.deciding = false;
+            state.deciding = None;
             if let Err(why) = finish(inner, state, outcome) {
-                state.send_status = Some(why);
+                state.sync_error = Some((which, why));
             }
             true
         }) {
             let mut state = self.lock();
-            state.deciding = false;
-            state.send_status = Some(why);
+            state.deciding = None;
+            state.sync_error = Some((which, why));
         }
     }
 }

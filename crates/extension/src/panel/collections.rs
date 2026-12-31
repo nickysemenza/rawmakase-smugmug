@@ -1,5 +1,5 @@
 use super::Inner;
-use super::state::{CatalogDoubts, DoubtAction};
+use super::state::{CatalogDoubts, DoubtAction, SyncWork};
 use crate::collections::{self, Unlinked};
 use crate::delivery::same_account;
 use crate::galleries::{self, Found, Problem, say};
@@ -32,15 +32,17 @@ impl Inner {
         self.spawn_decision(
             state,
             cx.host(),
+            SyncWork::Link,
             "smugmug-link",
             move |inner| inner.link(&data_dir, &api_key?, &was),
             move |inner, state, outcome| {
                 let now = outcome?;
                 if now.is_some() {
-                    state.send_status = Some(
-                        "That gallery changed on SmugMug, so nothing was linked. Look at it again below."
+                    state.sync_error = Some((
+                        SyncWork::Link,
+                        "That gallery changed on SmugMug, so nothing was linked. Look at it again."
                             .into(),
-                    );
+                    ));
                 }
                 if let Some(Ok(done)) = &mut state.refreshed {
                     done.unlinked.retain(|u| *u != seen);
@@ -152,6 +154,7 @@ impl Inner {
         self.spawn_decision(
             state,
             cx.host(),
+            SyncWork::Doubt,
             "smugmug-doubt",
             move |inner| inner.resolve_doubt(&data_dir, &catalog, &action),
             move |inner, state, outcome| {

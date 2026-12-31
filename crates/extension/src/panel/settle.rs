@@ -1,5 +1,5 @@
 use super::controls::plural;
-use super::state::{Choice, Look, Record};
+use super::state::{Choice, Look, Record, SyncWork};
 use super::{Inner, SEND, VERB_ABANDON, VERB_LOOK, VERB_RECORD, VERB_REPLACED};
 use crate::delivery::not_theirs;
 use crate::read_api_key;
@@ -34,7 +34,7 @@ impl Inner {
 
     pub(super) fn start_choice(self: &Arc<Self>, cx: &Context, id: i64, choice: Choice) {
         let state = self.lock();
-        if state.deciding {
+        if state.deciding.is_some() {
             return;
         }
         let data_dir = cx.data_dir().to_path_buf();
@@ -42,6 +42,7 @@ impl Inner {
         self.spawn_decision(
             state,
             cx.host(),
+            SyncWork::Send,
             "smugmug-send",
             move |inner| inner.choose(&data_dir, api_key, id, choice),
             move |_, state, outcome| {
@@ -200,7 +201,7 @@ impl Inner {
 
     pub(super) fn start_settle(self: &Arc<Self>, cx: &Context, id: i64, created: bool) {
         let state = self.lock();
-        if state.deciding {
+        if state.busy_sending() {
             return;
         }
         let data_dir = cx.data_dir().to_path_buf();
@@ -208,6 +209,7 @@ impl Inner {
         self.spawn_decision(
             state,
             cx.host(),
+            SyncWork::Creation,
             "smugmug-creation",
             move |inner| inner.settle_creation(&data_dir, &api_key, id, created),
             |_, state, outcome| {
