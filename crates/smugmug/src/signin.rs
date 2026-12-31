@@ -1,5 +1,6 @@
 use crate::client::{READ_LIMIT, limited};
-use crate::{Endpoints, USER_AGENT, build_runtime, map_error, run_cancellable};
+use crate::errors::map_error;
+use crate::{Endpoints, USER_AGENT, build_runtime, run_cancellable};
 use contract::{AccessToken, ApiKey, SmugError};
 use percent_encoding::percent_decode_str;
 use smugmug_api::v2::{
