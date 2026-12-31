@@ -1,9 +1,30 @@
 //! Shared owner, catalog identity, and sync-gate checks.
 
 use contract::{CatalogId, Gate, LedgerError, StaleCatalog, StaleRevision, WrongOwner};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::{Store, err, path_str, view};
+
+pub(crate) struct ClaimCheck<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) gate: Option<&'a Gate>,
+}
+
+pub(crate) struct CatalogCheck<'a> {
+    pub(crate) catalog: &'a CatalogId,
+    pub(crate) revision: i64,
+    pub(crate) fingerprint: Option<&'a str>,
+}
+
+impl<'a> CatalogCheck<'a> {
+    pub(crate) fn new(catalog: &'a CatalogId, revision: i64, fingerprint: Option<&'a str>) -> Self {
+        Self {
+            catalog,
+            revision,
+            fingerprint,
+        }
+    }
+}
 
 /// Verifies `catalog` is the currently seeded catalog, neither count went
 /// backwards, and its remembered revision matches `revision`.
@@ -63,8 +84,8 @@ pub(crate) fn check_gate(tx: &Transaction<'_>, gate: Option<&Gate>) -> Result<()
 }
 
 pub(crate) fn read_owner(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let sql = "SELECT member FROM owner WHERE id = 1";
-    conn.query_row(sql, [], |r| r.get(0)).optional()
+    conn.query_row("SELECT member FROM owner WHERE id = 1", [], |r| r.get(0))
+        .optional()
 }
 
 pub(crate) fn check_owner(conn: &Connection, member: &str) -> Result<(), LedgerError> {
@@ -91,20 +112,15 @@ pub(crate) fn ensure_owner(tx: &Transaction<'_>, member: &str) -> Result<(), Led
     Ok(())
 }
 
-pub(crate) fn owner(store: &Store) -> Result<Option<String>, LedgerError> {
-    Ok(read_owner(&*store.lock_conn()?)?)
-}
-
 pub(crate) fn claim_owner(store: &Store, member: &str) -> Result<String, LedgerError> {
-    let mut conn = store.lock_conn()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(stored) = read_owner(&tx)? {
-        return Ok(stored);
-    }
-    if member.is_empty() {
-        return Err(err("owner member name cannot be empty"));
-    }
-    tx.execute("INSERT INTO owner (id, member) VALUES (1, ?1)", [member])?;
-    tx.commit()?;
-    Ok(member.to_owned())
+    store.immediate(|tx| {
+        if let Some(stored) = read_owner(tx)? {
+            return Ok(stored);
+        }
+        if member.is_empty() {
+            return Err(err("owner member name cannot be empty"));
+        }
+        tx.execute("INSERT INTO owner (id, member) VALUES (1, ?1)", [member])?;
+        Ok(member.to_owned())
+    })
 }

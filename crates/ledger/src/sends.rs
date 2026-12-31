@@ -3,36 +3,20 @@
 use std::path::PathBuf;
 
 use contract::{
-    Album, Claim, Gate, LedgerError, PublishedCopy, RemoteImage, SendKind, Sending, safe_url,
+    Album, Claim, LedgerError, PublishedCopy, RemoteImage, SendKind, Sending, safe_url,
 };
-use rusqlite::{OptionalExtension, Params, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
 
-use crate::checks::{check_gate, check_owner, ensure_owner};
+use crate::checks::{ClaimCheck, check_gate, check_owner, ensure_owner};
 use crate::{LISTING_LAG, Store, err, unix_now, uri};
 
 const SEND_COLUMNS: &str = "id, photo_uuid, kind, album, image, backup_path, backup_md5, \
      file_name, file_md5, gallery, link, started";
 const COPY_COLUMNS: &str = "c.photo_uuid, c.album, c.image, c.url";
 
-pub(crate) struct Upload<'a> {
-    pub(crate) photo_uuid: &'a str,
-    pub(crate) album: &'a Album,
-    pub(crate) file_name: &'a str,
-    pub(crate) file_md5: &'a str,
-    pub(crate) listed: i64,
-    pub(crate) owner: &'a str,
-    pub(crate) gate: Option<&'a Gate>,
-}
-
-pub(crate) struct Replacement<'a> {
-    pub(crate) photo_uuid: &'a str,
-    pub(crate) image: &'a str,
-    pub(crate) gallery: Option<&'a str>,
-    pub(crate) before: &'a str,
-    pub(crate) file_name: &'a str,
-    pub(crate) file_md5: &'a str,
-    pub(crate) owner: &'a str,
-    pub(crate) gate: Option<&'a Gate>,
+pub(crate) struct SentFile<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) md5: &'a str,
 }
 
 fn sending_from_row(row: &Row<'_>) -> rusqlite::Result<Sending> {
@@ -126,8 +110,7 @@ fn lately_there(
     .optional()
 }
 
-/// Writes a send down; its `id` is given here.
-fn insert_send(tx: Transaction<'_>, mut sending: Sending) -> Result<Claim, LedgerError> {
+fn insert_send(tx: &Transaction<'_>, mut sending: Sending) -> Result<Claim, LedgerError> {
     let (kind, image, backup_path, backup_md5) = match &sending.what {
         SendKind::Upload => ("upload", None, None, None),
         SendKind::Replace {
@@ -163,7 +146,6 @@ fn insert_send(tx: Transaction<'_>, mut sending: Sending) -> Result<Claim, Ledge
         ],
     )?;
     sending.id = tx.last_insert_rowid();
-    tx.commit()?;
     Ok(Claim::Go(sending))
 }
 
@@ -206,17 +188,16 @@ fn settle(
     Ok(true)
 }
 
-fn settle_alone(
+pub(crate) fn settle_alone(
     store: &Store,
     id: i64,
     kind: Option<&str>,
     state: &str,
 ) -> Result<(), LedgerError> {
-    let mut conn = store.lock_conn()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    settle(&tx, id, kind, state, None)?;
-    tx.commit()?;
-    Ok(())
+    store.immediate(|tx| {
+        settle(tx, id, kind, state, None)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn copies_of(
@@ -228,8 +209,9 @@ pub(crate) fn copies_of(
         "SELECT {COPY_COLUMNS} FROM published_copies c
          WHERE c.photo_uuid = ?1 ORDER BY c.album, c.image"
     ))?;
-    let copies = stmt.query_map([photo_uuid], copy_from_row)?;
-    Ok(copies.collect::<Result<_, _>>()?)
+    Ok(stmt
+        .query_map([photo_uuid], copy_from_row)?
+        .collect::<Result<_, _>>()?)
 }
 
 pub(crate) fn copy_of_image(
@@ -259,106 +241,118 @@ pub(crate) fn published_photos(store: &Store) -> Result<usize, LedgerError> {
 
 pub(crate) fn mark(store: &Store) -> Result<i64, LedgerError> {
     let conn = store.lock_conn()?;
-    let sql = "SELECT COALESCE(MAX(settled), 0) FROM sends";
-    Ok(conn.query_row(sql, [], |r| r.get(0))?)
-}
-
-pub(crate) fn begin_upload(store: &Store, req: Upload<'_>) -> Result<Claim, LedgerError> {
-    let album_uri = uri::canonical_api_album(&req.album.uri)?;
-    let file_md5 = req.file_md5.to_ascii_lowercase();
-    let mut conn = store.lock_conn()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_owner(&tx, req.owner)?;
-    check_gate(&tx, req.gate)?;
-
-    let filter = "photo_uuid = ?1 OR (album = ?2 AND file_md5 = ?3)";
-    let pending = unsettled_where(&tx, filter, params![req.photo_uuid, album_uri, file_md5])?;
-    if let Some(pending) = pending {
-        return Ok(Claim::Unsettled(pending));
-    }
-    let in_album: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM published_copies WHERE photo_uuid = ?1 AND album = ?2)",
-        params![req.photo_uuid, album_uri],
-        |r| r.get(0),
-    )?;
-    if in_album {
-        return Ok(Claim::Changed);
-    }
-    if let Some(copy) = lately_there(&tx, &album_uri, &file_md5, req.listed, "", None)? {
-        return Ok(Claim::AlreadyThere(copy));
-    }
-
-    ensure_owner(&tx, req.owner)?;
-    insert_send(
-        tx,
-        Sending {
-            id: 0,
-            photo_uuid: req.photo_uuid.to_owned(),
-            album: album_uri,
-            what: SendKind::Upload,
-            file_name: req.file_name.to_owned(),
-            file_md5,
-            gallery: Some(req.album.name.clone()),
-            link: safe_url(&req.album.url).map(str::to_owned),
-            started: unix_now(),
-        },
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(settled), 0) FROM sends", [], |r| {
+            r.get(0)
+        })?,
     )
 }
 
-pub(crate) fn begin_replacement(store: &Store, req: Replacement<'_>) -> Result<Claim, LedgerError> {
-    let image = uri::canonical_api_image(req.image)?;
-    let mut conn = store.lock_conn()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_owner(&tx, req.owner)?;
-    check_gate(&tx, req.gate)?;
+pub(crate) fn begin_upload(
+    store: &Store,
+    photo_uuid: &str,
+    album: &Album,
+    file: SentFile<'_>,
+    listed: i64,
+    check: ClaimCheck<'_>,
+) -> Result<Claim, LedgerError> {
+    let album_uri = uri::canonical_api_album(&album.uri)?;
+    let file_md5 = file.md5.to_ascii_lowercase();
+    store.immediate(|tx| {
+        check_owner(tx, check.owner)?;
+        check_gate(tx, check.gate)?;
 
-    let file_md5 = req.file_md5.to_ascii_lowercase();
-    let filter = "photo_uuid = ?1 OR image = ?2 OR (file_md5 = ?3 AND album =
-         (SELECT album FROM published_copies WHERE image = ?2))";
-    let pending = unsettled_where(&tx, filter, params![req.photo_uuid, image, file_md5])?;
-    if let Some(pending) = pending {
-        return Ok(Claim::Unsettled(pending));
-    }
-    let recorded: Option<(String, Option<String>)> = tx
-        .query_row(
-            "SELECT album, url FROM published_copies WHERE image = ?1 AND photo_uuid = ?2",
-            [&image, req.photo_uuid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((album, link)) = recorded else {
-        return Ok(Claim::Changed);
-    };
-    if let Some(copy) = lately_there(
-        &tx,
-        &album,
-        &file_md5,
-        i64::MAX,
-        &image,
-        Some(req.photo_uuid),
-    )? {
-        return Ok(Claim::AlreadyThere(copy));
-    }
+        let filter = "photo_uuid = ?1 OR (album = ?2 AND file_md5 = ?3)";
+        if let Some(pending) =
+            unsettled_where(tx, filter, params![photo_uuid, album_uri, file_md5])?
+        {
+            return Ok(Claim::Unsettled(pending));
+        }
+        let in_album: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM published_copies WHERE photo_uuid = ?1 AND album = ?2)",
+            params![photo_uuid, album_uri],
+            |r| r.get(0),
+        )?;
+        if in_album {
+            return Ok(Claim::Changed);
+        }
+        if let Some(copy) = lately_there(tx, &album_uri, &file_md5, listed, "", None)? {
+            return Ok(Claim::AlreadyThere(copy));
+        }
 
-    ensure_owner(&tx, req.owner)?;
-    insert_send(
-        tx,
-        Sending {
-            id: 0,
-            photo_uuid: req.photo_uuid.to_owned(),
-            album,
-            what: SendKind::Replace {
-                image,
-                before: req.before.to_ascii_lowercase(),
-                backup: None,
+        ensure_owner(tx, check.owner)?;
+        insert_send(
+            tx,
+            Sending {
+                id: 0,
+                photo_uuid: photo_uuid.to_owned(),
+                album: album_uri,
+                what: SendKind::Upload,
+                file_name: file.name.to_owned(),
+                file_md5,
+                gallery: Some(album.name.clone()),
+                link: safe_url(&album.url).map(str::to_owned),
+                started: unix_now(),
             },
-            file_name: req.file_name.to_owned(),
-            file_md5,
-            gallery: req.gallery.map(str::to_owned),
-            link: link.as_deref().and_then(safe_url).map(str::to_owned),
-            started: unix_now(),
-        },
-    )
+        )
+    })
+}
+
+pub(crate) fn begin_replacement(
+    store: &Store,
+    photo_uuid: &str,
+    image: &str,
+    gallery: Option<&str>,
+    before: &str,
+    file: SentFile<'_>,
+    check: ClaimCheck<'_>,
+) -> Result<Claim, LedgerError> {
+    let image = uri::canonical_api_image(image)?;
+    let file_md5 = file.md5.to_ascii_lowercase();
+    store.immediate(|tx| {
+        check_owner(tx, check.owner)?;
+        check_gate(tx, check.gate)?;
+
+        let filter = "photo_uuid = ?1 OR image = ?2 OR (file_md5 = ?3 AND album =
+             (SELECT album FROM published_copies WHERE image = ?2))";
+        if let Some(pending) = unsettled_where(tx, filter, params![photo_uuid, image, file_md5])? {
+            return Ok(Claim::Unsettled(pending));
+        }
+        let recorded: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT album, url FROM published_copies WHERE image = ?1 AND photo_uuid = ?2",
+                [&image, photo_uuid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((album, link)) = recorded else {
+            return Ok(Claim::Changed);
+        };
+        if let Some(copy) = lately_there(tx, &album, &file_md5, i64::MAX, &image, Some(photo_uuid))?
+        {
+            return Ok(Claim::AlreadyThere(copy));
+        }
+
+        ensure_owner(tx, check.owner)?;
+        insert_send(
+            tx,
+            Sending {
+                id: 0,
+                photo_uuid: photo_uuid.to_owned(),
+                album,
+                what: SendKind::Replace {
+                    image,
+                    before: before.to_ascii_lowercase(),
+                    backup: None,
+                },
+                file_name: file.name.to_owned(),
+                file_md5,
+                gallery: gallery.map(str::to_owned),
+                link: link.as_deref().and_then(safe_url).map(str::to_owned),
+                started: unix_now(),
+            },
+        )
+    })
 }
 
 pub(crate) fn finish_upload(
@@ -368,33 +362,24 @@ pub(crate) fn finish_upload(
 ) -> Result<(), LedgerError> {
     let image_uri = uri::canonical_api_image(&image.uri)?;
     let url = image.url.as_deref().and_then(safe_url);
-    let mut conn = store.lock_conn()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !settle(&tx, id, Some("upload"), "finished", Some(&image_uri))? {
-        return Ok(());
-    }
-    let recorded = tx.execute(
-        "INSERT INTO published_copies (image, photo_uuid, album, url)
-         SELECT ?1, photo_uuid, album, ?2 FROM sends WHERE id = ?3
-         ON CONFLICT (image) DO UPDATE SET url = COALESCE(excluded.url, url)
-         WHERE photo_uuid = excluded.photo_uuid AND album = excluded.album",
-        params![image_uri, url, id],
-    )?;
-    if recorded == 0 {
-        return Err(err(format!(
-            "image {image_uri} is already recorded for a different photo or album"
-        )));
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) fn finish_replacement(store: &Store, id: i64) -> Result<(), LedgerError> {
-    settle_alone(store, id, Some("replace"), "finished")
-}
-
-pub(crate) fn abandon(store: &Store, id: i64) -> Result<(), LedgerError> {
-    settle_alone(store, id, None, "abandoned")
+    store.immediate(|tx| {
+        if !settle(tx, id, Some("upload"), "finished", Some(&image_uri))? {
+            return Ok(());
+        }
+        let recorded = tx.execute(
+            "INSERT INTO published_copies (image, photo_uuid, album, url)
+             SELECT ?1, photo_uuid, album, ?2 FROM sends WHERE id = ?3
+             ON CONFLICT (image) DO UPDATE SET url = COALESCE(excluded.url, url)
+             WHERE photo_uuid = excluded.photo_uuid AND album = excluded.album",
+            params![image_uri, url, id],
+        )?;
+        if recorded == 0 {
+            return Err(err(format!(
+                "image {image_uri} is already recorded for a different photo or album"
+            )));
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn unsettled(store: &Store) -> Result<Vec<Sending>, LedgerError> {
@@ -402,8 +387,9 @@ pub(crate) fn unsettled(store: &Store) -> Result<Vec<Sending>, LedgerError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {SEND_COLUMNS} FROM sends WHERE state = 'unsettled' ORDER BY id"
     ))?;
-    let sends = stmt.query_map([], sending_from_row)?;
-    Ok(sends.collect::<Result<_, _>>()?)
+    Ok(stmt
+        .query_map([], sending_from_row)?
+        .collect::<Result<_, _>>()?)
 }
 
 pub(crate) fn note_exported(

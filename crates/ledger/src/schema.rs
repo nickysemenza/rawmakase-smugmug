@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use contract::LedgerError;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::{backup, err};
 
@@ -14,8 +14,8 @@ const OLDEST_UPGRADED: u32 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // `published_copies.exported` is when the photo SmugMug holds was exported, in
-// seconds since 1970; NULL if that isn't known, as for Lightroom's own. `galleries.path` is a
-// JSON array of the folders and the gallery's name.
+// seconds since 1970; NULL if that isn't known, as for Lightroom's own.
+// `galleries.path` is a JSON array of the folders and the gallery's name.
 const UPGRADE_3_TO_4: &str = "
 ALTER TABLE published_copies ADD COLUMN exported INTEGER;
 CREATE TABLE galleries (album TEXT PRIMARY KEY, path TEXT NOT NULL);
@@ -161,6 +161,55 @@ fn check_schema_version(version: u32) -> Result<(), LedgerError> {
     Ok(())
 }
 
+fn apply_upgrade(tx: &Transaction<'_>, path: &Path, mut cur: u32) -> Result<(), LedgerError> {
+    if cur > 0 {
+        // Nobody can write until this commits, so the copy misses nothing. It
+        // is read apart: SQLite doesn't copy from a connection that is writing.
+        let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        source.busy_timeout(BUSY_TIMEOUT)?;
+        backup::save_pre_upgrade_copy(&source, path, cur)?;
+    }
+
+    let opened = cur;
+    if cur == 0 {
+        tx.execute_batch(BASE_SCHEMA_SQL)?;
+        tx.execute_batch(V5_TABLES_SQL)?;
+        tx.execute_batch(V6_TABLES_SQL)?;
+        cur = SCHEMA_VERSION;
+    } else {
+        if cur == 3 {
+            tx.execute_batch(UPGRADE_3_TO_4)?;
+            cur = 4;
+        }
+        if cur == 4 {
+            tx.execute_batch(V5_TABLES_SQL)?;
+            tx.execute_batch(UPGRADE_4_TO_5_ALTERS)?;
+            if opened == 4 {
+                tx.execute("INSERT INTO legacy VALUES (1)", [])?;
+            }
+            cur = 5;
+        }
+        if cur == 5 {
+            tx.execute_batch(V6_TABLES_SQL)?;
+            if opened == 5 {
+                tx.execute(
+                    "INSERT INTO old_holds SELECT 1 WHERE EXISTS (SELECT 1 FROM held)",
+                    [],
+                )?;
+            }
+            cur = 6;
+        }
+    }
+
+    if cur != SCHEMA_VERSION {
+        return Err(err(format!(
+            "no migration path from ledger schema version {cur} to {SCHEMA_VERSION}"
+        )));
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
 pub(crate) fn open(path: &Path) -> Result<Connection, LedgerError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -183,53 +232,10 @@ pub(crate) fn open(path: &Path) -> Result<Connection, LedgerError> {
 
     if version < SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut cur: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let cur: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         check_schema_version(cur)?;
         if cur < SCHEMA_VERSION {
-            if cur > 0 {
-                // Nobody can write until this commits, so the copy misses
-                // nothing. It is read apart: SQLite doesn't copy from a
-                // connection that is writing.
-                let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                source.busy_timeout(BUSY_TIMEOUT)?;
-                backup::save_pre_upgrade_copy(&source, path, cur)?;
-            }
-            let opened = cur;
-            if cur == 0 {
-                tx.execute_batch(BASE_SCHEMA_SQL)?;
-                tx.execute_batch(V5_TABLES_SQL)?;
-                tx.execute_batch(V6_TABLES_SQL)?;
-                cur = SCHEMA_VERSION;
-            } else {
-                if cur == 3 {
-                    tx.execute_batch(UPGRADE_3_TO_4)?;
-                    cur = 4;
-                }
-                if cur == 4 {
-                    tx.execute_batch(V5_TABLES_SQL)?;
-                    tx.execute_batch(UPGRADE_4_TO_5_ALTERS)?;
-                    if opened == 4 {
-                        tx.execute("INSERT INTO legacy VALUES (1)", [])?;
-                    }
-                    cur = 5;
-                }
-                if cur == 5 {
-                    tx.execute_batch(V6_TABLES_SQL)?;
-                    if opened == 5 {
-                        tx.execute(
-                            "INSERT INTO old_holds SELECT 1 WHERE EXISTS (SELECT 1 FROM held)",
-                            [],
-                        )?;
-                    }
-                    cur = 6;
-                }
-            }
-            if cur != SCHEMA_VERSION {
-                return Err(err(format!(
-                    "no migration path from ledger schema version {cur} to {SCHEMA_VERSION}"
-                )));
-            }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            apply_upgrade(&tx, path, cur)?;
         }
         tx.commit()?;
     }

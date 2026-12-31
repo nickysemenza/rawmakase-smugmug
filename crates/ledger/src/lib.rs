@@ -18,11 +18,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use checks::{CatalogCheck, ClaimCheck};
 use contract::{
     Album, CatalogId, CatalogView, Claim, Creation, CreationClaim, Gaps, Gate, Ledger, LedgerError,
     MatchReport, Observed, OwnList, Placed, PublishedCopy, RemoteImage, Sending,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// How long something sent or created may be missing from SmugMug's listings.
 pub(crate) const LISTING_LAG: i64 = 60 * 60;
@@ -88,6 +89,17 @@ impl Store {
             .lock()
             .map_err(|_| err("ledger connection lock poisoned"))
     }
+
+    pub(crate) fn immediate<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, LedgerError>,
+    ) -> Result<T, LedgerError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
 }
 
 impl Ledger for Store {
@@ -119,15 +131,14 @@ impl Ledger for Store {
     ) -> Result<Claim, LedgerError> {
         sends::begin_upload(
             self,
-            sends::Upload {
-                photo_uuid,
-                album,
-                file_name,
-                file_md5,
-                listed,
-                owner,
-                gate,
+            photo_uuid,
+            album,
+            sends::SentFile {
+                name: file_name,
+                md5: file_md5,
             },
+            listed,
+            ClaimCheck { owner, gate },
         )
     }
 
@@ -144,16 +155,15 @@ impl Ledger for Store {
     ) -> Result<Claim, LedgerError> {
         sends::begin_replacement(
             self,
-            sends::Replacement {
-                photo_uuid,
-                image,
-                gallery,
-                before,
-                file_name,
-                file_md5,
-                owner,
-                gate,
+            photo_uuid,
+            image,
+            gallery,
+            before,
+            sends::SentFile {
+                name: file_name,
+                md5: file_md5,
             },
+            ClaimCheck { owner, gate },
         )
     }
 
@@ -162,11 +172,11 @@ impl Ledger for Store {
     }
 
     fn finish_replacement(&self, id: i64) -> Result<(), LedgerError> {
-        sends::finish_replacement(self, id)
+        sends::settle_alone(self, id, Some("replace"), "finished")
     }
 
     fn abandon(&self, id: i64) -> Result<(), LedgerError> {
-        sends::abandon(self, id)
+        sends::settle_alone(self, id, None, "abandoned")
     }
 
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError> {
@@ -178,10 +188,7 @@ impl Ledger for Store {
     }
 
     fn view(&self, rawmakase: &Path) -> Result<CatalogView, LedgerError> {
-        let catalog = view::read_catalog_with_retry(rawmakase)?;
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-        view::read_ledger(&tx, catalog)
+        view::read(self, rawmakase)
     }
 
     fn seed(
@@ -198,10 +205,8 @@ impl Ledger for Store {
     ) -> Result<i64, LedgerError> {
         remembered::seed(
             self,
-            remembered::Seed {
-                catalog,
-                revision,
-                fingerprint,
+            CatalogCheck::new(catalog, revision, fingerprint),
+            remembered::SeedData {
                 links,
                 link_names,
                 held,
@@ -219,7 +224,11 @@ impl Ledger for Store {
         fingerprint: Option<&str>,
         observed: &Observed,
     ) -> Result<i64, LedgerError> {
-        remembered::observe(self, catalog, revision, fingerprint, observed)
+        remembered::observe(
+            self,
+            CatalogCheck::new(catalog, revision, fingerprint),
+            observed,
+        )
     }
 
     fn ready(
@@ -264,16 +273,12 @@ impl Ledger for Store {
     ) -> Result<i64, LedgerError> {
         remembered::link(
             self,
-            remembered::Link {
-                catalog,
-                revision,
-                fingerprint,
-                collection,
-                album,
-                path,
-                creation,
-                owner,
-            },
+            CatalogCheck::new(catalog, revision, fingerprint),
+            collection,
+            album,
+            path,
+            creation,
+            owner,
         )
     }
 
@@ -285,7 +290,12 @@ impl Ledger for Store {
         collection: i64,
         new_name: Option<&str>,
     ) -> Result<i64, LedgerError> {
-        remembered::resolve_list(self, catalog, revision, fingerprint, collection, new_name)
+        remembered::resolve_list(
+            self,
+            CatalogCheck::new(catalog, revision, fingerprint),
+            collection,
+            new_name,
+        )
     }
 
     fn resolve_link(
@@ -299,9 +309,7 @@ impl Ledger for Store {
     ) -> Result<i64, LedgerError> {
         remembered::resolve_link(
             self,
-            catalog,
-            revision,
-            fingerprint,
+            CatalogCheck::new(catalog, revision, fingerprint),
             collection,
             new_name,
             hold,
@@ -313,7 +321,7 @@ impl Ledger for Store {
     }
 
     fn owner(&self) -> Result<Option<String>, LedgerError> {
-        checks::owner(self)
+        Ok(checks::read_owner(&*self.lock_conn()?)?)
     }
 
     fn claim_owner(&self, member: &str) -> Result<String, LedgerError> {
@@ -329,11 +337,18 @@ impl Ledger for Store {
         owner: &str,
         gate: Option<&Gate>,
     ) -> Result<CreationClaim, LedgerError> {
-        creations::begin_creation(self, parent, name, folder, shown, owner, gate)
+        creations::begin_creation(
+            self,
+            parent,
+            name,
+            folder,
+            shown,
+            ClaimCheck { owner, gate },
+        )
     }
 
     fn settle_creation(&self, id: i64, created: bool) -> Result<(), LedgerError> {
-        creations::settle_creation(self, id, created)
+        self.immediate(|tx| creations::settle_in_tx(tx, id, created))
     }
 
     fn unsettled_creations(&self) -> Result<Vec<Creation>, LedgerError> {

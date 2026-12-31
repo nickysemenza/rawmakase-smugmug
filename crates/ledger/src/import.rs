@@ -1,31 +1,28 @@
+//! Matching a Lightroom Classic catalog's SmugMug galleries to a RAWmakase catalog.
+
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use contract::{LedgerError, MatchReport, PublishedCopy};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-
-use crate::catalog::{
-    map_catalog_err, open_catalog_readonly, validate_lightroom_catalog, validate_rawmakase_catalog,
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
 };
+
+use crate::catalog::{LockMode, map_err, open_readonly, validate_lightroom, validate_rawmakase};
 use crate::plan_hash::PlanHash;
 use crate::uri::{LrImageId, canonical_lightroom_album, classify_lightroom_image};
 use crate::{Store, err};
 
 const MAX_PROBLEMS: usize = 50;
 
+#[derive(Default)]
 struct ProblemList {
     items: Vec<String>,
     omitted: usize,
 }
 
 impl ProblemList {
-    fn new() -> Self {
-        Self {
-            items: Vec::new(),
-            omitted: 0,
-        }
-    }
-
     fn push(&mut self, msg: String) {
         if self.items.len() < MAX_PROBLEMS {
             self.items.push(msg);
@@ -74,11 +71,27 @@ struct LedgerCopy {
     album: String,
 }
 
+struct ExistingCopies {
+    by_image: BTreeMap<String, LedgerCopy>,
+    by_uuid: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ImageRemap {
     image: String,
     old_uuid: String,
     new_uuid: String,
+}
+
+struct MatchedRows {
+    candidates: Vec<PublishedCopy>,
+    conflicted_images: BTreeSet<String>,
+}
+
+struct RemapPlan {
+    image_remaps: Vec<ImageRemap>,
+    remapped_images: BTreeMap<String, String>,
+    conflicted_old_uuids: BTreeSet<String>,
 }
 
 struct ImportPlan {
@@ -89,51 +102,147 @@ struct ImportPlan {
     galleries: BTreeMap<String, Vec<String>>,
 }
 
+struct RmkCatalog<'a> {
+    photo_stmt: Statement<'a>,
+    photo_cache: HashMap<i64, Option<RmkPhoto>>,
+    uuid_stmt: Statement<'a>,
+    uuid_cache: HashMap<String, bool>,
+}
+
+impl<'a> RmkCatalog<'a> {
+    fn new(tx: &'a Transaction<'_>) -> Result<Self, LedgerError> {
+        let to_err = |e| map_err(e, "RAWmakase", LockMode::Wait);
+        Ok(Self {
+            photo_stmt: tx
+                .prepare(
+                    "SELECT p.filename, p.original_path, p.master_id, u.uuid
+                     FROM photos p LEFT JOIN photo_uuids u ON u.photo = p.id
+                     WHERE p.id = ?1",
+                )
+                .map_err(to_err)?,
+            photo_cache: HashMap::new(),
+            uuid_stmt: tx
+                .prepare("SELECT 1 FROM photo_uuids WHERE uuid = ?1")
+                .map_err(to_err)?,
+            uuid_cache: HashMap::new(),
+        })
+    }
+
+    fn photo(&mut self, photo_id: i64) -> Result<Option<&RmkPhoto>, LedgerError> {
+        let entry = match self.photo_cache.entry(photo_id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let fetched = self
+                    .photo_stmt
+                    .query_row([photo_id], |r| {
+                        Ok(RmkPhoto {
+                            filename: r.get(0)?,
+                            original_path: r.get(1)?,
+                            master_id: r.get(2)?,
+                            uuid: r.get(3)?,
+                        })
+                    })
+                    .optional()
+                    .map_err(|e| map_err(e, "RAWmakase", LockMode::Wait))?;
+                e.insert(fetched)
+            }
+        };
+        Ok(entry.as_ref())
+    }
+
+    fn has_uuid(&mut self, uuid: &str) -> Result<bool, LedgerError> {
+        if let Some(&present) = self.uuid_cache.get(uuid) {
+            return Ok(present);
+        }
+        let present = self
+            .uuid_stmt
+            .query_row([uuid], |_| Ok(()))
+            .optional()
+            .map_err(|e| map_err(e, "RAWmakase", LockMode::Wait))?
+            .is_some();
+        self.uuid_cache.insert(uuid.to_owned(), present);
+        Ok(present)
+    }
+}
+
 pub(crate) fn run(
     store: &Store,
     lightroom: &Path,
     rawmakase: &Path,
     approved: Option<&str>,
 ) -> Result<MatchReport, LedgerError> {
-    let mut conn = store.lock_conn()?;
     if let Some(expected_plan) = approved {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let unsettled: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sends WHERE state = 'unsettled'",
-            [],
-            |r| r.get(0),
-        )?;
-        if unsettled > 0 {
-            return Err(err(format!(
-                "cannot apply import while {unsettled} send(s) are unsettled; settle or abandon them first"
-            )));
-        }
+        store.immediate(|tx| {
+            let unsettled: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sends WHERE state = 'unsettled'",
+                [],
+                |r| r.get(0),
+            )?;
+            if unsettled > 0 {
+                return Err(err(format!(
+                    "cannot apply import while {unsettled} send(s) are unsettled; settle or abandon them first"
+                )));
+            }
 
-        // Recompute everything inside the write transaction so neither the
-        // catalogs nor the ledger can drift between preview and apply.
-        let computed = compute_plan(&tx, lightroom, rawmakase)?;
-        if computed.report.plan != expected_plan {
-            return Err(err(format!(
-                "import plan changed since preview (expected {expected_plan}, got {}); run preview again before applying",
-                computed.report.plan
-            )));
-        }
+            // Recompute everything inside the write transaction so neither the
+            // catalogs nor the ledger can drift between preview and apply.
+            let computed = compute_plan(tx, lightroom, rawmakase)?;
+            if computed.report.plan != expected_plan {
+                return Err(err(format!(
+                    "import plan changed since preview (expected {expected_plan}, got {}); run preview again before applying",
+                    computed.report.plan
+                )));
+            }
 
-        apply_plan(&tx, &computed)?;
-        tx.commit()?;
-        Ok(computed.report)
+            apply_plan(tx, &computed)?;
+            Ok(computed.report)
+        })
     } else {
+        let mut conn = store.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let computed = compute_plan(&tx, lightroom, rawmakase)?;
-        Ok(computed.report)
+        Ok(compute_plan(&tx, lightroom, rawmakase)?.report)
     }
+}
+
+fn move_remapped_photo_state(
+    tx: &Transaction<'_>,
+    moved_uuids: &BTreeMap<&str, &str>,
+) -> rusqlite::Result<()> {
+    let tables = [
+        (
+            "INSERT OR IGNORE INTO marked (photo_uuid) SELECT ?1 FROM marked WHERE photo_uuid = ?2",
+            "DELETE FROM marked WHERE photo_uuid = ?1",
+        ),
+        (
+            "INSERT OR IGNORE INTO held (photo_uuid) SELECT ?1 FROM held WHERE photo_uuid = ?2",
+            "DELETE FROM held WHERE photo_uuid = ?1",
+        ),
+        (
+            "INSERT OR IGNORE INTO gaps (photo_uuid, album) SELECT ?1, album FROM gaps WHERE photo_uuid = ?2",
+            "DELETE FROM gaps WHERE photo_uuid = ?1",
+        ),
+    ];
+    let mut moved_state = false;
+    for (old_uuid, new_uuid) in moved_uuids {
+        for (insert_sql, delete_sql) in tables {
+            tx.prepare_cached(insert_sql)?
+                .execute(params![new_uuid, old_uuid])?;
+            moved_state |= tx.prepare_cached(delete_sql)?.execute([old_uuid])? > 0;
+        }
+    }
+    if moved_state {
+        tx.execute(
+            "UPDATE remembered_catalog SET revision = revision + 1 WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError> {
     if !plan.image_remaps.is_empty() {
         let mut remap_stmt = tx.prepare(
-            "UPDATE published_copies
-             SET photo_uuid = ?1
+            "UPDATE published_copies SET photo_uuid = ?1
              WHERE image = ?2 AND photo_uuid = ?3",
         )?;
         let mut moved_uuids: BTreeMap<&str, &str> = BTreeMap::new();
@@ -148,36 +257,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
             }
             moved_uuids.insert(&remap.old_uuid, &remap.new_uuid);
         }
-        let mut mark_insert = tx.prepare(
-            "INSERT OR IGNORE INTO marked (photo_uuid)
-             SELECT ?1 FROM marked WHERE photo_uuid = ?2",
-        )?;
-        let mut mark_delete = tx.prepare("DELETE FROM marked WHERE photo_uuid = ?1")?;
-        let mut hold_insert = tx.prepare(
-            "INSERT OR IGNORE INTO held (photo_uuid)
-             SELECT ?1 FROM held WHERE photo_uuid = ?2",
-        )?;
-        let mut hold_delete = tx.prepare("DELETE FROM held WHERE photo_uuid = ?1")?;
-        let mut gap_insert = tx.prepare(
-            "INSERT OR IGNORE INTO gaps (photo_uuid, album)
-             SELECT ?1, album FROM gaps WHERE photo_uuid = ?2",
-        )?;
-        let mut gap_delete = tx.prepare("DELETE FROM gaps WHERE photo_uuid = ?1")?;
-        let mut moved_state = false;
-        for (old_uuid, new_uuid) in moved_uuids {
-            mark_insert.execute(params![new_uuid, old_uuid])?;
-            moved_state |= mark_delete.execute([old_uuid])? > 0;
-            hold_insert.execute(params![new_uuid, old_uuid])?;
-            moved_state |= hold_delete.execute([old_uuid])? > 0;
-            gap_insert.execute(params![new_uuid, old_uuid])?;
-            moved_state |= gap_delete.execute([old_uuid])? > 0;
-        }
-        if moved_state {
-            tx.execute(
-                "UPDATE remembered_catalog SET revision = revision + 1 WHERE id = 1",
-                [],
-            )?;
-        }
+        move_remapped_photo_state(tx, &moved_uuids)?;
     }
 
     if !plan.inserts.is_empty() {
@@ -189,6 +269,7 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
             insert_stmt.execute(params![copy.image, copy.photo_uuid, copy.album, copy.url])?;
         }
     }
+
     let mut gallery_stmt = tx.prepare(
         "INSERT INTO galleries (album, path) VALUES (?1, ?2)
          ON CONFLICT (album) DO UPDATE SET path = excluded.path",
@@ -199,34 +280,23 @@ fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError
     Ok(())
 }
 
-fn compute_plan(
-    ledger_tx: &Transaction<'_>,
-    lightroom: &Path,
-    rawmakase: &Path,
-) -> Result<ImportPlan, LedgerError> {
-    let lr_conn = open_catalog_readonly(lightroom, "Lightroom")?;
-    validate_lightroom_catalog(&lr_conn)?;
-
-    let galleries = read_gallery_paths(&lr_conn).map_err(|e| map_catalog_err(e, "Lightroom"))?;
-
-    let mut rmk_conn = open_catalog_readonly(rawmakase, "RAWmakase")?;
-    validate_rawmakase_catalog(&rmk_conn)?;
-
-    let lr_rows = read_lightroom_rows(&lr_conn).map_err(|e| map_catalog_err(e, "Lightroom"))?;
-
-    let mut report = MatchReport::default();
-    let mut problems = ProblemList::new();
-
-    // Group Lightroom SmugMug rows by canonical image URI before matching or
-    // applying anything so conflicting claims record none of them.
+/// Groups Lightroom SmugMug rows by canonical image URI before matching or
+/// applying anything so conflicting claims record none of them.
+fn group_lightroom_rows(
+    lr_rows: Vec<LrRemoteRow>,
+    report: &mut MatchReport,
+    problems: &mut ProblemList,
+) -> BTreeMap<String, Vec<LrRemoteRow>> {
     let mut by_image: BTreeMap<String, Vec<LrRemoteRow>> = BTreeMap::new();
     for row in lr_rows {
-        let Some(remote_id) = row.remote_id.as_deref().map(str::trim) else {
+        let Some(remote_id) = row
+            .remote_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        if remote_id.is_empty() {
-            continue;
-        }
         match classify_lightroom_image(remote_id) {
             LrImageId::SmugMug(image_uri) => {
                 report.published += 1;
@@ -244,237 +314,215 @@ fn compute_plan(
             }
         }
     }
+    by_image
+}
 
-    let rmk_tx = rmk_conn
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-    let mut rmk_stmt = rmk_tx
-        .prepare(
-            "SELECT p.filename, p.original_path, p.master_id, u.uuid
-             FROM photos p
-             LEFT JOIN photo_uuids u ON u.photo = p.id
-             WHERE p.id = ?1",
-        )
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
+#[derive(Default)]
+struct MatchCounts {
+    id_found: usize,
+    missing_in_rmk: usize,
+    path_or_name_mismatched: usize,
+}
 
-    let mut rmk_cache: HashMap<i64, Option<RmkPhoto>> = HashMap::new();
-    let mut candidates: Vec<PublishedCopy> = Vec::new();
-    let mut conflicted_images: BTreeSet<String> = BTreeSet::new();
-    let mut id_found: usize = 0;
-    let mut missing_in_rmk: usize = 0;
-    let mut path_or_name_mismatched: usize = 0;
+struct LrCandidate {
+    photo_id: i64,
+    album: String,
+    filename: String,
+    original_path: String,
+    master_image: Option<i64>,
+    url: Option<String>,
+}
+
+fn extract_lightroom_candidate(
+    image_uri: &str,
+    group: &[LrRemoteRow],
+) -> Result<LrCandidate, String> {
+    let row = &group[0];
+    let first_photo = row.photo_id;
+    let album_of = |r: &LrRemoteRow| {
+        r.remote_collection_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(canonical_lightroom_album)
+    };
+    let first_album = album_of(row);
+    if group
+        .iter()
+        .skip(1)
+        .any(|r| r.photo_id != first_photo || album_of(r) != first_album)
+    {
+        return Err(format!(
+            "image {image_uri}: claimed by multiple Lightroom rows for different photos or albums; skipped"
+        ));
+    }
+    let Some(album) = first_album else {
+        return Err(format!(
+            "image {image_uri} (photo {first_photo}): missing or malformed SmugMug album URI"
+        ));
+    };
+    let Some(filename) = lightroom_filename(row) else {
+        return Err(format!(
+            "image {image_uri} (photo {first_photo}): missing file name in Lightroom catalog"
+        ));
+    };
+    let Some(original_path) = lightroom_original_path(row, &filename) else {
+        return Err(format!(
+            "image {image_uri} (photo {first_photo}, {filename}): missing folder path in Lightroom catalog"
+        ));
+    };
+    let url = group
+        .iter()
+        .find_map(|r| r.url.as_deref().and_then(contract::safe_url))
+        .map(str::to_owned);
+    Ok(LrCandidate {
+        photo_id: first_photo,
+        album,
+        filename,
+        original_path,
+        master_image: row.master_image,
+        url,
+    })
+}
+
+fn match_image_group(
+    image_uri: String,
+    group: &[LrRemoteRow],
+    rmk: &mut RmkCatalog<'_>,
+    counts: &mut MatchCounts,
+) -> Result<Result<PublishedCopy, String>, LedgerError> {
+    let lr = match extract_lightroom_candidate(&image_uri, group) {
+        Ok(lr) => lr,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let Some(rmk_photo) = rmk.photo(lr.photo_id)? else {
+        counts.missing_in_rmk += 1;
+        return Ok(Err(format!(
+            "image {image_uri} (photo {}, {}): photo not found in RAWmakase catalog",
+            lr.photo_id, lr.filename
+        )));
+    };
+    counts.id_found += 1;
+
+    if lr.filename != rmk_photo.filename {
+        counts.path_or_name_mismatched += 1;
+        return Ok(Err(format!(
+            "image {image_uri} (photo {}): file name mismatch (Lightroom {:?}, RAWmakase {:?})",
+            lr.photo_id, lr.filename, rmk_photo.filename
+        )));
+    }
+    if lr.original_path != rmk_photo.original_path {
+        counts.path_or_name_mismatched += 1;
+        return Ok(Err(format!(
+            "image {image_uri} (photo {}): original path mismatch (Lightroom {:?}, RAWmakase {:?})",
+            lr.photo_id, lr.original_path, rmk_photo.original_path
+        )));
+    }
+    if lr.master_image != rmk_photo.master_id {
+        return Ok(Err(format!(
+            "image {image_uri} (photo {}, {}): master/virtual-copy mismatch (Lightroom {:?}, RAWmakase {:?})",
+            lr.photo_id, lr.filename, lr.master_image, rmk_photo.master_id
+        )));
+    }
+    let Some(uuid) = rmk_photo
+        .uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Err(format!(
+            "image {image_uri} (photo {}, {}): missing UUID in RAWmakase photo_uuids",
+            lr.photo_id, lr.filename
+        )));
+    };
+    Ok(Ok(PublishedCopy {
+        photo_uuid: uuid.to_owned(),
+        album: lr.album,
+        image: image_uri,
+        url: lr.url,
+    }))
+}
+
+fn match_lightroom_rows(
+    rmk: &mut RmkCatalog<'_>,
+    by_image: BTreeMap<String, Vec<LrRemoteRow>>,
+    published: usize,
+    problems: &mut ProblemList,
+) -> Result<MatchedRows, LedgerError> {
+    let mut candidates = Vec::new();
+    let mut conflicted_images = BTreeSet::new();
+    let mut counts = MatchCounts::default();
 
     for (image_uri, group) in by_image {
-        let first_photo = group[0].photo_id;
-        let first_album = group[0]
-            .remote_collection_id
-            .as_deref()
-            .map(str::trim)
-            .and_then(canonical_lightroom_album);
-
-        let conflicts = group.iter().skip(1).any(|r| {
-            let album = r
-                .remote_collection_id
-                .as_deref()
-                .map(str::trim)
-                .and_then(canonical_lightroom_album);
-            r.photo_id != first_photo || album != first_album
-        });
-        if conflicts {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri}: claimed by multiple Lightroom rows for different photos or albums; skipped"
-            ));
-            continue;
-        }
-
-        let Some(album_uri) = first_album else {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}): missing or malformed SmugMug album URI"
-            ));
-            continue;
-        };
-
-        let url = group
-            .iter()
-            .find_map(|r| r.url.as_deref().and_then(contract::safe_url))
-            .map(str::to_owned);
-        let row = &group[0];
-
-        let Some(lr_filename) = lightroom_filename(row) else {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}): missing file name in Lightroom catalog"
-            ));
-            continue;
-        };
-        let Some(lr_original_path) = lightroom_original_path(row, &lr_filename) else {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}, {lr_filename}): missing folder path in Lightroom catalog"
-            ));
-            continue;
-        };
-
-        let rmk_entry = match rmk_cache.entry(first_photo) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let fetched = rmk_stmt
-                    .query_row([first_photo], |r| {
-                        Ok(RmkPhoto {
-                            filename: r.get(0)?,
-                            original_path: r.get(1)?,
-                            master_id: r.get(2)?,
-                            uuid: r.get(3)?,
-                        })
-                    })
-                    .optional()
-                    .map_err(|err| map_catalog_err(err, "RAWmakase"))?;
-                e.insert(fetched)
+        match match_image_group(image_uri.clone(), &group, rmk, &mut counts)? {
+            Ok(copy) => candidates.push(copy),
+            Err(problem) => {
+                conflicted_images.insert(image_uri);
+                problems.push(problem);
             }
-        };
-
-        let Some(rmk_photo) = rmk_entry.as_ref() else {
-            missing_in_rmk += 1;
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}, {lr_filename}): photo not found in RAWmakase catalog"
-            ));
-            continue;
-        };
-
-        id_found += 1;
-
-        if lr_filename != rmk_photo.filename {
-            path_or_name_mismatched += 1;
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}): file name mismatch (Lightroom {:?}, RAWmakase {:?})",
-                lr_filename, rmk_photo.filename
-            ));
-            continue;
         }
-
-        if lr_original_path != rmk_photo.original_path {
-            path_or_name_mismatched += 1;
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}): original path mismatch (Lightroom {:?}, RAWmakase {:?})",
-                lr_original_path, rmk_photo.original_path
-            ));
-            continue;
-        }
-
-        if row.master_image != rmk_photo.master_id {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}, {lr_filename}): master/virtual-copy mismatch (Lightroom {:?}, RAWmakase {:?})",
-                row.master_image, rmk_photo.master_id
-            ));
-            continue;
-        }
-
-        let Some(photo_uuid) = rmk_photo
-            .uuid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            conflicted_images.insert(image_uri.clone());
-            problems.push(format!(
-                "image {image_uri} (photo {first_photo}, {lr_filename}): missing UUID in RAWmakase photo_uuids"
-            ));
-            continue;
-        };
-
-        candidates.push(PublishedCopy {
-            photo_uuid: photo_uuid.to_owned(),
-            album: album_uri,
-            image: image_uri,
-            url,
-        });
     }
 
     // Reject catalogs that don't belong together before planning or writing.
-    let looked_up = id_found + missing_in_rmk;
-    let mismatch_majority = id_found > 0 && path_or_name_mismatched * 2 > id_found;
-    let all_missing = looked_up >= 2 && id_found == 0;
-    if mismatch_majority || all_missing {
+    let looked_up = counts.id_found + counts.missing_in_rmk;
+    let mismatch_majority =
+        counts.id_found > 0 && counts.path_or_name_mismatched * 2 > counts.id_found;
+    if mismatch_majority || (looked_up >= 2 && counts.id_found == 0) {
         return Err(err(format!(
             "Lightroom and RAWmakase catalogs do not appear to belong together \
-             ({path_or_name_mismatched} of {id_found} matched IDs differed in file name or original path; \
-             {} of {} SmugMug copies matched)",
+             ({} of {} matched IDs differed in file name or original path; \
+             {} of {published} SmugMug copies matched)",
+            counts.path_or_name_mismatched,
+            counts.id_found,
             candidates.len(),
-            report.published
         )));
     }
+    Ok(MatchedRows {
+        candidates,
+        conflicted_images,
+    })
+}
 
-    // Load current ledger state.
-    let mut existing: BTreeMap<String, LedgerCopy> = BTreeMap::new();
-    let mut existing_by_uuid: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    {
-        let mut stmt =
-            ledger_tx.prepare("SELECT image, photo_uuid, album FROM published_copies")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (image, photo_uuid, album) = row?;
-            existing_by_uuid
-                .entry(photo_uuid.clone())
-                .or_default()
-                .push(image.clone());
-            existing.insert(image, LedgerCopy { photo_uuid, album });
-        }
+fn read_existing_copies(ledger_tx: &Transaction<'_>) -> rusqlite::Result<ExistingCopies> {
+    let mut by_image = BTreeMap::new();
+    let mut by_uuid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut stmt = ledger_tx.prepare("SELECT image, photo_uuid, album FROM published_copies")?;
+    for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+        let (image, photo_uuid, album): (String, String, String) = row?;
+        by_uuid
+            .entry(photo_uuid.clone())
+            .or_default()
+            .push(image.clone());
+        by_image.insert(image, LedgerCopy { photo_uuid, album });
     }
-    for images in existing_by_uuid.values_mut() {
+    for images in by_uuid.values_mut() {
         images.sort();
     }
+    Ok(ExistingCopies { by_image, by_uuid })
+}
 
-    // Cache lookup of whether a recorded photo_uuid exists in this RAWmakase catalog.
-    let mut uuid_exists_stmt = rmk_tx
-        .prepare("SELECT 1 FROM photo_uuids WHERE uuid = ?1")
-        .map_err(|e| map_catalog_err(e, "RAWmakase"))?;
-    let mut uuid_in_rmk_cache: HashMap<String, bool> = HashMap::new();
-    let mut uuid_in_rmk = |uuid: &str| -> Result<bool, LedgerError> {
-        if let Some(&present) = uuid_in_rmk_cache.get(uuid) {
-            return Ok(present);
-        }
-        let present = uuid_exists_stmt
-            .query_row([uuid], |_| Ok(()))
-            .optional()
-            .map_err(|e| map_catalog_err(e, "RAWmakase"))?
-            .is_some();
-        uuid_in_rmk_cache.insert(uuid.to_owned(), present);
-        Ok(present)
-    };
-
-    // Pass 1: gather UUID remapping evidence. Any conflict on ANY copy of an
-    // old UUID disqualifies the entire old UUID so none of its copies move.
+/// Gathers UUID remapping evidence. Any conflict on any copy of an old UUID
+/// disqualifies the entire old UUID so none of its copies move.
+fn plan_uuid_remaps(
+    matched: &MatchedRows,
+    existing: &ExistingCopies,
+    rmk: &mut RmkCatalog<'_>,
+) -> Result<RemapPlan, LedgerError> {
     let mut old_to_new: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut new_to_old: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut conflicted_old_uuids: BTreeSet<String> = BTreeSet::new();
 
-    for image in &conflicted_images {
-        if let Some(prev) = existing.get(image) {
+    for image in &matched.conflicted_images {
+        if let Some(prev) = existing.by_image.get(image) {
             conflicted_old_uuids.insert(prev.photo_uuid.clone());
         }
     }
-
-    for copy in &candidates {
-        let Some(prev) = existing.get(&copy.image) else {
+    for copy in &matched.candidates {
+        let Some(prev) = existing.by_image.get(&copy.image) else {
             continue;
         };
-        if prev.album != copy.album {
-            conflicted_old_uuids.insert(prev.photo_uuid.clone());
-            continue;
-        }
-        if prev.photo_uuid != copy.photo_uuid && uuid_in_rmk(&prev.photo_uuid)? {
+        if prev.album != copy.album
+            || (prev.photo_uuid != copy.photo_uuid && rmk.has_uuid(&prev.photo_uuid)?)
+        {
             conflicted_old_uuids.insert(prev.photo_uuid.clone());
             continue;
         }
@@ -488,129 +536,167 @@ fn compute_plan(
             .insert(prev.photo_uuid.clone());
     }
 
-    let mut clean_remaps: BTreeMap<String, String> = BTreeMap::new();
-    for (old_uuid, targets) in &old_to_new {
-        if conflicted_old_uuids.contains(old_uuid) {
-            continue;
-        }
-        if targets.len() == 1 {
-            let new_uuid = targets.iter().next().expect("non-empty set");
-            if old_uuid != new_uuid && new_to_old.get(new_uuid).is_some_and(|srcs| srcs.len() == 1)
-            {
-                clean_remaps.insert(old_uuid.clone(), new_uuid.clone());
-            }
-        }
-    }
-
     // Enumerate exact per-image remaps from clean old->new pairs so apply_plan
     // updates only the approved image rows, never "every copy of old_uuid".
-    let mut image_remaps: Vec<ImageRemap> = Vec::new();
-    let mut remapped_images: BTreeMap<String, String> = BTreeMap::new();
-    for (old_uuid, new_uuid) in &clean_remaps {
-        if let Some(images) = existing_by_uuid.get(old_uuid) {
-            for image in images {
-                image_remaps.push(ImageRemap {
-                    image: image.clone(),
-                    old_uuid: old_uuid.clone(),
-                    new_uuid: new_uuid.clone(),
-                });
-                remapped_images.insert(image.clone(), new_uuid.clone());
-            }
+    let mut image_remaps = Vec::new();
+    let mut remapped_images = BTreeMap::new();
+    for (old_uuid, targets) in &old_to_new {
+        if conflicted_old_uuids.contains(old_uuid) || targets.len() != 1 {
+            continue;
+        }
+        let new_uuid = targets.iter().next().expect("non-empty set");
+        if old_uuid == new_uuid || !new_to_old.get(new_uuid).is_some_and(|s| s.len() == 1) {
+            continue;
+        }
+        for image in existing.by_uuid.get(old_uuid).into_iter().flatten() {
+            image_remaps.push(ImageRemap {
+                image: image.clone(),
+                old_uuid: old_uuid.clone(),
+                new_uuid: new_uuid.clone(),
+            });
+            remapped_images.insert(image.clone(), new_uuid.clone());
         }
     }
     image_remaps.sort();
 
-    // Pass 2: reconcile each candidate against the ledger and per-image remaps.
-    let mut inserts: Vec<PublishedCopy> = Vec::new();
-    let mut matched_photos: HashSet<String> = HashSet::new();
-    let mut matched_galleries: HashSet<String> = HashSet::new();
+    Ok(RemapPlan {
+        image_remaps,
+        remapped_images,
+        conflicted_old_uuids,
+    })
+}
+
+fn reconcile_candidates(
+    candidates: Vec<PublishedCopy>,
+    existing: &ExistingCopies,
+    remaps: &RemapPlan,
+    rmk: &mut RmkCatalog<'_>,
+    report: &mut MatchReport,
+    problems: &mut ProblemList,
+) -> Result<Vec<PublishedCopy>, LedgerError> {
+    let mut inserts = Vec::new();
+    let mut matched_photos = HashSet::new();
+    let mut matched_galleries = HashSet::new();
+    let mut count_match = |copy: &PublishedCopy, report: &mut MatchReport| {
+        report.matched += 1;
+        matched_photos.insert(copy.photo_uuid.clone());
+        matched_galleries.insert(copy.album.clone());
+    };
 
     for copy in candidates {
-        match existing.get(&copy.image) {
-            Some(prev) if prev.album != copy.album => {
-                report.already_known += 1;
-                problems.push(format!(
-                    "image {}: already recorded in album {}, Lightroom has {}; left unchanged",
-                    copy.image, prev.album, copy.album
-                ));
-            }
-            Some(prev) if prev.photo_uuid == copy.photo_uuid => {
-                report.already_known += 1;
-                report.matched += 1;
-                matched_photos.insert(copy.photo_uuid.clone());
-                matched_galleries.insert(copy.album.clone());
-            }
-            Some(prev) => {
-                if remapped_images.get(&copy.image).map(String::as_str)
-                    == Some(copy.photo_uuid.as_str())
-                {
-                    report.matched += 1;
-                    matched_photos.insert(copy.photo_uuid.clone());
-                    matched_galleries.insert(copy.album.clone());
-                } else if uuid_in_rmk(&prev.photo_uuid)? {
-                    report.already_known += 1;
-                    problems.push(format!(
-                        "image {}: already recorded for another photo ({}) present in this RAWmakase catalog; left unchanged",
-                        copy.image, prev.photo_uuid
-                    ));
-                } else if conflicted_old_uuids.contains(&prev.photo_uuid) {
-                    report.already_known += 1;
-                    problems.push(format!(
-                        "image {}: cannot remap {} -> {} because another copy of {} is in conflict; left unchanged",
-                        copy.image, prev.photo_uuid, copy.photo_uuid, prev.photo_uuid
-                    ));
-                } else {
-                    report.already_known += 1;
-                    problems.push(format!(
-                        "image {}: ambiguous UUID remapping ({} -> {}); left unchanged",
-                        copy.image, prev.photo_uuid, copy.photo_uuid
-                    ));
-                }
-            }
-            None => {
-                report.matched += 1;
-                matched_photos.insert(copy.photo_uuid.clone());
-                matched_galleries.insert(copy.album.clone());
-                inserts.push(copy);
-            }
-        }
-    }
-
-    // Compute recorded photos after the import whose UUID is not in this RAWmakase catalog.
-    let mut post_import_uuids: BTreeSet<String> = BTreeSet::new();
-    for (image, prev) in &existing {
-        if let Some(new_uuid) = remapped_images.get(image) {
-            post_import_uuids.insert(new_uuid.clone());
+        let Some(prev) = existing.by_image.get(&copy.image) else {
+            count_match(&copy, report);
+            inserts.push(copy);
+            continue;
+        };
+        if prev.album != copy.album {
+            report.already_known += 1;
+            problems.push(format!(
+                "image {}: already recorded in album {}, Lightroom has {}; left unchanged",
+                copy.image, prev.album, copy.album
+            ));
+        } else if prev.photo_uuid == copy.photo_uuid {
+            report.already_known += 1;
+            count_match(&copy, report);
+        } else if remaps.remapped_images.get(&copy.image).map(String::as_str)
+            == Some(copy.photo_uuid.as_str())
+        {
+            count_match(&copy, report);
         } else {
-            post_import_uuids.insert(prev.photo_uuid.clone());
+            report.already_known += 1;
+            let problem = if rmk.has_uuid(&prev.photo_uuid)? {
+                format!(
+                    "image {}: already recorded for another photo ({}) present in this RAWmakase catalog; left unchanged",
+                    copy.image, prev.photo_uuid
+                )
+            } else if remaps.conflicted_old_uuids.contains(&prev.photo_uuid) {
+                format!(
+                    "image {}: cannot remap {} -> {} because another copy of {} is in conflict; left unchanged",
+                    copy.image, prev.photo_uuid, copy.photo_uuid, prev.photo_uuid
+                )
+            } else {
+                format!(
+                    "image {}: ambiguous UUID remapping ({} -> {}); left unchanged",
+                    copy.image, prev.photo_uuid, copy.photo_uuid
+                )
+            };
+            problems.push(problem);
         }
     }
-    for copy in &inserts {
-        post_import_uuids.insert(copy.photo_uuid.clone());
-    }
-
-    let mut missing_uuids: Vec<String> = Vec::new();
-    for uuid in &post_import_uuids {
-        if !uuid_in_rmk(uuid)? {
-            missing_uuids.push(uuid.clone());
-        }
-    }
-    report.missing = missing_uuids.len();
-
-    drop(uuid_exists_stmt);
-    drop(rmk_stmt);
-    drop(rmk_tx);
-    drop(rmk_conn);
-    drop(lr_conn);
 
     report.photos = matched_photos.len();
     report.galleries = matched_galleries.len();
+    Ok(inserts)
+}
+
+fn count_missing_uuids(
+    existing: &ExistingCopies,
+    remapped_images: &BTreeMap<String, String>,
+    inserts: &[PublishedCopy],
+    rmk: &mut RmkCatalog<'_>,
+) -> Result<usize, LedgerError> {
+    let mut post_import: BTreeSet<&str> = BTreeSet::new();
+    for (image, prev) in &existing.by_image {
+        let uuid = remapped_images
+            .get(image)
+            .map(String::as_str)
+            .unwrap_or(&prev.photo_uuid);
+        post_import.insert(uuid);
+    }
+    for copy in inserts {
+        post_import.insert(&copy.photo_uuid);
+    }
+    let mut missing = 0;
+    for uuid in post_import {
+        if !rmk.has_uuid(uuid)? {
+            missing += 1;
+        }
+    }
+    Ok(missing)
+}
+
+fn compute_plan(
+    ledger_tx: &Transaction<'_>,
+    lightroom: &Path,
+    rawmakase: &Path,
+) -> Result<ImportPlan, LedgerError> {
+    let lr_conn = open_readonly(lightroom, "Lightroom", LockMode::Wait)?;
+    validate_lightroom(&lr_conn)?;
+    let galleries =
+        read_gallery_paths(&lr_conn).map_err(|e| map_err(e, "Lightroom", LockMode::Wait))?;
+
+    let mut rmk_conn = open_readonly(rawmakase, "RAWmakase", LockMode::Wait)?;
+    validate_rawmakase(&rmk_conn, LockMode::Wait)?;
+
+    let lr_rows =
+        read_lightroom_rows(&lr_conn).map_err(|e| map_err(e, "Lightroom", LockMode::Wait))?;
+    let mut report = MatchReport::default();
+    let mut problems = ProblemList::default();
+    let by_image = group_lightroom_rows(lr_rows, &mut report, &mut problems);
+
+    let rmk_tx = rmk_conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| map_err(e, "RAWmakase", LockMode::Wait))?;
+    let mut rmk = RmkCatalog::new(&rmk_tx)?;
+    let matched = match_lightroom_rows(&mut rmk, by_image, report.published, &mut problems)?;
+    let existing = read_existing_copies(ledger_tx)?;
+    let remaps = plan_uuid_remaps(&matched, &existing, &mut rmk)?;
+    let inserts = reconcile_candidates(
+        matched.candidates,
+        &existing,
+        &remaps,
+        &mut rmk,
+        &mut report,
+        &mut problems,
+    )?;
+    report.missing = count_missing_uuids(&existing, &remaps.remapped_images, &inserts, &mut rmk)?;
+
     report.problems = problems.finish();
-    report.plan = compute_plan_hash(&inserts, &image_remaps);
+    report.plan = compute_plan_hash(&inserts, &remaps.image_remaps);
 
     Ok(ImportPlan {
         report,
-        image_remaps,
+        image_remaps: remaps.image_remaps,
         inserts,
         galleries,
     })
@@ -619,15 +705,7 @@ fn compute_plan(
 /// Digests the exact mutations `apply_plan` will execute: inserts and per-image remaps.
 fn compute_plan_hash(inserts: &[PublishedCopy], image_remaps: &[ImageRemap]) -> String {
     let mut sorted_inserts: Vec<&PublishedCopy> = inserts.iter().collect();
-    sorted_inserts.sort_by(|a, b| {
-        (&a.image, &a.photo_uuid, &a.album, &a.url).cmp(&(
-            &b.image,
-            &b.photo_uuid,
-            &b.album,
-            &b.url,
-        ))
-    });
-
+    sorted_inserts.sort_by_key(|c| (&c.image, &c.photo_uuid, &c.album, &c.url));
     let mut sorted_remaps: Vec<&ImageRemap> = image_remaps.iter().collect();
     sorted_remaps.sort();
 
@@ -676,7 +754,7 @@ fn read_lightroom_rows(conn: &Connection) -> rusqlite::Result<Vec<LrRemoteRow>> 
          LEFT JOIN AgLibraryRootFolder r ON r.id_local = d.rootFolder
          ORDER BY rp.id_local",
     )?;
-    let rows = stmt.query_map([], |row| {
+    stmt.query_map([], |row| {
         Ok(LrRemoteRow {
             photo_id: row.get(0)?,
             remote_id: row.get(1)?,
@@ -690,38 +768,22 @@ fn read_lightroom_rows(conn: &Connection) -> rusqlite::Result<Vec<LrRemoteRow>> 
             path_from_root: row.get(9)?,
             absolute_path: row.get(10)?,
         })
-    })?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    })?
+    .collect()
 }
 
 fn lightroom_filename(row: &LrRemoteRow) -> Option<String> {
     if !row.has_image_row {
         return None;
     }
-    if let Some(idx) = row
-        .idx_filename
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    fn trim(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    if let Some(idx) = trim(&row.idx_filename) {
         return Some(idx.to_owned());
     }
-    let base = row
-        .base_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    match row
-        .extension
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let base = trim(&row.base_name)?;
+    match trim(&row.extension) {
         Some(ext) => Some(format!("{base}.{ext}")),
         None => Some(base.to_owned()),
     }

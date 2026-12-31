@@ -1,17 +1,17 @@
 //! Verified SQLite copies taken before upgrades and once per UTC day.
 
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use contract::LedgerError;
 use rusqlite::Connection;
 use rusqlite::backup::Backup;
 
-use crate::err;
+use crate::catalog::sidecar_path;
+use crate::{err, unix_now};
 
 const BACKUP_PAGES_PER_STEP: i32 = 100;
 const BACKUP_PAUSE: Duration = Duration::from_millis(5);
@@ -40,12 +40,6 @@ impl Drop for TempGuard {
             remove_with_sidecars(&self.path);
         }
     }
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = OsString::from(path.as_os_str());
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 fn remove_with_sidecars(path: &Path) {
@@ -162,11 +156,7 @@ pub(crate) fn save_pre_upgrade_copy(
 
 /// Today's UTC daily backup file name: `published-YYYY-MM-DD.sqlite`.
 pub(crate) fn today_daily_name() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (year, month, day) = utc_ymd(secs);
+    let (year, month, day) = utc_ymd(unix_now());
     format!("published-{year:04}-{month:02}-{day:02}.sqlite")
 }
 

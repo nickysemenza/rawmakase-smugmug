@@ -15,27 +15,15 @@ use crate::err;
 const CATALOG_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
-pub(crate) fn open_catalog_readonly(
-    path: &Path,
-    app_name: &str,
-) -> Result<Connection, LedgerError> {
-    open_catalog_readonly_inner(path, app_name, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Wait,
+    /// Return `CatalogBusy` immediately instead of waiting on SQLite locks or
+    /// active sidecar journals (for checks inside ledger write transactions).
+    NoWait,
 }
 
-/// Opens a catalog read-only without waiting on SQLite locks; returns
-/// `CatalogBusy` immediately if a writer holds the catalog or its journal.
-pub(crate) fn open_catalog_readonly_nowait(
-    path: &Path,
-    app_name: &str,
-) -> Result<Connection, LedgerError> {
-    open_catalog_readonly_inner(path, app_name, true)
-}
-
-fn open_catalog_readonly_inner(
-    path: &Path,
-    app_name: &str,
-    nowait: bool,
-) -> Result<Connection, LedgerError> {
+fn check_sqlite_header(path: &Path, app_name: &str) -> Result<bool, LedgerError> {
     let meta = fs::metadata(path).map_err(|e| {
         err(format!(
             "cannot open {app_name} catalog {}: {e}",
@@ -68,11 +56,12 @@ fn open_catalog_readonly_inner(
             path.display()
         )));
     }
-    let is_wal_header = header[18] == 2 || header[19] == 2;
+    Ok(header[18] == 2 || header[19] == 2)
+}
 
-    let journal_path = sidecar_path(path, "-journal");
-    if file_is_nonempty(&journal_path) {
-        if nowait {
+fn check_sidecars(path: &Path, app_name: &str, mode: LockMode) -> Result<bool, LedgerError> {
+    if file_is_nonempty(&sidecar_path(path, "-journal")) {
+        if mode == LockMode::NoWait {
             return Err(Box::new(CatalogBusy));
         }
         return Err(err(format!(
@@ -81,13 +70,9 @@ fn open_catalog_readonly_inner(
         )));
     }
 
-    let wal_path = sidecar_path(path, "-wal");
-    let shm_path = sidecar_path(path, "-shm");
-    let wal_nonempty = file_is_nonempty(&wal_path);
-    let shm_exists = shm_path.exists();
-
-    if wal_nonempty && !shm_exists {
-        if nowait {
+    let wal_nonempty = file_is_nonempty(&sidecar_path(path, "-wal"));
+    if wal_nonempty && !sidecar_path(path, "-shm").exists() {
+        if mode == LockMode::NoWait {
             return Err(Box::new(CatalogBusy));
         }
         return Err(err(format!(
@@ -95,27 +80,33 @@ fn open_catalog_readonly_inner(
              exists without a WAL index; close {app_name} and try again"
         )));
     }
+    Ok(wal_nonempty)
+}
 
-    let immutable = is_wal_header && !wal_nonempty;
-    let uri = sqlite_readonly_uri(path, immutable)?;
+pub(crate) fn open_readonly(
+    path: &Path,
+    app_name: &str,
+    mode: LockMode,
+) -> Result<Connection, LedgerError> {
+    let is_wal_header = check_sqlite_header(path, app_name)?;
+    let wal_nonempty = check_sidecars(path, app_name, mode)?;
+    let uri = sqlite_readonly_uri(path, is_wal_header && !wal_nonempty)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    let map_err = |e| map_catalog_err_mode(e, app_name, nowait);
-    let conn = Connection::open_with_flags(&uri, flags).map_err(map_err)?;
-    conn.busy_timeout(if nowait {
-        Duration::ZERO
-    } else {
-        CATALOG_BUSY_TIMEOUT
-    })
-    .map_err(map_err)?;
+    let to_err = |e| map_err(e, app_name, mode);
+    let conn = Connection::open_with_flags(&uri, flags).map_err(to_err)?;
+    let timeout = match mode {
+        LockMode::NoWait => Duration::ZERO,
+        LockMode::Wait => CATALOG_BUSY_TIMEOUT,
+    };
+    conn.busy_timeout(timeout).map_err(to_err)?;
     conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(map_err)?;
-
+        .map_err(to_err)?;
     let _: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-        .map_err(map_err)?;
+        .map_err(to_err)?;
 
     Ok(conn)
 }
@@ -158,17 +149,9 @@ fn file_is_nonempty(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
-pub(crate) fn map_catalog_err(e: rusqlite::Error, app_name: &str) -> LedgerError {
-    map_catalog_err_mode(e, app_name, false)
-}
-
-pub(crate) fn map_catalog_err_mode(
-    e: rusqlite::Error,
-    app_name: &str,
-    nowait: bool,
-) -> LedgerError {
+pub(crate) fn map_err(e: rusqlite::Error, app_name: &str, mode: LockMode) -> LedgerError {
     if let rusqlite::Error::SqliteFailure(ffi_err, _) = &e {
-        if nowait
+        if mode == LockMode::NoWait
             && matches!(
                 ffi_err.code,
                 ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
@@ -195,23 +178,20 @@ pub(crate) fn map_catalog_err_mode(
 fn table_names(
     conn: &Connection,
     app_name: &str,
-    nowait: bool,
+    mode: LockMode,
 ) -> Result<HashSet<String>, LedgerError> {
+    let to_err = |e| map_err(e, app_name, mode);
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
-        .map_err(|e| map_catalog_err_mode(e, app_name, nowait))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| map_catalog_err_mode(e, app_name, nowait))?;
-    let mut names = HashSet::new();
-    for row in rows {
-        names.insert(row.map_err(|e| map_catalog_err_mode(e, app_name, nowait))?);
-    }
-    Ok(names)
+        .map_err(to_err)?;
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map_err(to_err)?
+        .collect::<Result<_, _>>()
+        .map_err(to_err)
 }
 
-pub(crate) fn validate_lightroom_catalog(conn: &Connection) -> Result<(), LedgerError> {
-    let tables = table_names(conn, "Lightroom", false)?;
+pub(crate) fn validate_lightroom(conn: &Connection) -> Result<(), LedgerError> {
+    let tables = table_names(conn, "Lightroom", LockMode::Wait)?;
     let required = [
         "AgRemotePhoto",
         "AgLibraryPublishedCollection",
@@ -240,15 +220,8 @@ pub(crate) fn validate_lightroom_catalog(conn: &Connection) -> Result<(), Ledger
     )))
 }
 
-pub(crate) fn validate_rawmakase_catalog(conn: &Connection) -> Result<(), LedgerError> {
-    validate_rawmakase_catalog_mode(conn, false)
-}
-
-pub(crate) fn validate_rawmakase_catalog_mode(
-    conn: &Connection,
-    nowait: bool,
-) -> Result<(), LedgerError> {
-    let tables = table_names(conn, "RAWmakase", nowait)?;
+pub(crate) fn validate_rawmakase(conn: &Connection, mode: LockMode) -> Result<(), LedgerError> {
+    let tables = table_names(conn, "RAWmakase", mode)?;
     let has_photos = tables.contains("photos");
     let has_uuids = tables.contains("photo_uuids");
     if has_photos && has_uuids {
