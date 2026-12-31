@@ -1,9 +1,13 @@
-//! Settling an unsettled send against SmugMug, shared by delivery and panel.
-use contract::{Ledger, SendKind, Sending, SmugError, SmugMug};
+//! Settling an unsettled send against SmugMug using positive evidence only.
+//!
+//! Uploads are never abandoned automatically, however old; replacements are
+//! abandoned automatically only when SmugMug is not processing, at least 30
+//! minutes have passed, AND SmugMug still holds the exact backed-up MD5.
+use contract::{FoundImage, Ledger, SendKind, Sending, SmugError, SmugMug};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// How long an unconfirmed send waits before it may be abandoned when absent.
+/// How long an unconfirmed replacement waits before matching-backup-MD5 auto-abandon.
 pub(crate) const WAIT_SECS: i64 = 30 * 60;
 
 /// Clock returning Unix timestamp in seconds.
@@ -20,15 +24,15 @@ pub(crate) fn system_clock() -> i64 {
 pub(crate) enum SettleOutcome {
     /// Confirmed on SmugMug and marked finished in the ledger.
     Finished,
-    /// Confirmed absent (or timed out after 30 minutes) and abandoned.
+    /// Proven untouched (replacement holding backup MD5 after 30 min) and abandoned.
     Abandoned,
-    /// Still within the 30-minute window or still processing on SmugMug.
+    /// Still within the 30-minute window, still processing, or unconfirmed upload.
     Waiting { message: String },
-    /// Multiple matching images found in the gallery; left unsettled.
+    /// Multiple unowned matches in the gallery; left unsettled for the person.
     Ambiguous { message: String },
-    /// SmugMug returned an error; send left unsettled.
+    /// SmugMug returned an error; send left unsettled (caller warns it is unconfirmed).
     SmugError(SmugError),
-    /// Ledger write failed; send left unsettled.
+    /// Ledger read/write failed; send left unsettled.
     LedgerError(String),
 }
 
@@ -49,7 +53,7 @@ fn waiting_message(now_secs: i64, retry_at: i64, processing: bool) -> String {
             format_hhmm(retry_at)
         )
     } else if processing {
-        "an earlier send isn't confirmed yet, SmugMug is still processing it".into()
+        "unconfirmed earlier send, SmugMug is still processing it".into()
     } else {
         format!(
             "an earlier send isn't confirmed yet, try again after {}",
@@ -58,8 +62,8 @@ fn waiting_message(now_secs: i64, retry_at: i64, processing: bool) -> String {
     }
 }
 
-/// Checks one unsettled send against SmugMug and finishes or abandons it when
-/// safe, leaving it unsettled otherwise.
+/// Checks one unsettled send against SmugMug and settles it only on positive
+/// evidence, leaving it unsettled otherwise.
 pub(crate) fn settle_one(
     sending: &Sending,
     client: &dyn SmugMug,
@@ -72,7 +76,7 @@ pub(crate) fn settle_one(
     let old_enough = now_secs >= retry_at;
 
     match &sending.what {
-        SendKind::Replace { image, .. } => match client.held(image, stop) {
+        SendKind::Replace { image, backup } => match client.held(image, stop) {
             Ok(held) if held.processing => SettleOutcome::Waiting {
                 message: waiting_message(now_secs, retry_at, true),
             },
@@ -80,16 +84,16 @@ pub(crate) fn settle_one(
                 match ledger.finish_replacement(sending.id) {
                     Ok(()) => SettleOutcome::Finished,
                     Err(e) => SettleOutcome::LedgerError(format!(
-                        "couldn't record confirmed replacement: {e}"
+                        "unconfirmed, replaced but failed to record in ledger: {e}"
                     )),
                 }
             }
-            Ok(_) => {
+            Ok(held) if held.md5.eq_ignore_ascii_case(&backup.md5) => {
                 if old_enough {
                     match ledger.abandon(sending.id) {
                         Ok(()) => SettleOutcome::Abandoned,
                         Err(e) => SettleOutcome::LedgerError(format!(
-                            "couldn't abandon unconfirmed replacement: {e}"
+                            "unconfirmed earlier replacement, couldn't abandon in ledger: {e}"
                         )),
                     }
                 } else {
@@ -98,44 +102,77 @@ pub(crate) fn settle_one(
                     }
                 }
             }
-            Err(SmugError::NotFound(_)) => match ledger.abandon(sending.id) {
-                Ok(()) => SettleOutcome::Abandoned,
-                Err(e) => SettleOutcome::LedgerError(format!(
-                    "couldn't abandon replacement for missing image: {e}"
-                )),
+            Ok(_) => SettleOutcome::Waiting {
+                message: "unconfirmed earlier replacement, SmugMug holds a different version — check the gallery before sending again".into(),
+            },
+            Err(SmugError::NotFound(_)) => SettleOutcome::Waiting {
+                message: "unconfirmed earlier replacement, photo not found on SmugMug — check the gallery before sending again".into(),
             },
             Err(err) => SettleOutcome::SmugError(err),
         },
         SendKind::Upload { album } => match client.find(album, &sending.file_md5, stop) {
-            Ok(images) if images.len() == 1 => match ledger.finish_upload(sending.id, &images[0]) {
-                Ok(()) => SettleOutcome::Finished,
-                Err(e) => {
-                    SettleOutcome::LedgerError(format!("couldn't record confirmed upload: {e}"))
-                }
-            },
-            Ok(images) if images.is_empty() => {
-                if old_enough {
-                    match ledger.abandon(sending.id) {
-                        Ok(()) => SettleOutcome::Abandoned,
-                        Err(e) => SettleOutcome::LedgerError(format!(
-                            "couldn't abandon unconfirmed upload: {e}"
-                        )),
-                    }
-                } else {
-                    SettleOutcome::Waiting {
-                        message: waiting_message(now_secs, retry_at, false),
-                    }
-                }
-            }
-            Ok(_) => {
-                let gallery = gallery_name.unwrap_or(album);
-                SettleOutcome::Ambiguous {
-                    message: format!(
-                        "more than one matching photo in {gallery}, check the gallery"
-                    ),
-                }
-            }
+            Ok(found) => settle_upload_matches(sending, album, found, ledger, gallery_name),
             Err(err) => SettleOutcome::SmugError(err),
         },
+    }
+}
+
+fn settle_upload_matches(
+    sending: &Sending,
+    album: &str,
+    found: Vec<FoundImage>,
+    ledger: &dyn Ledger,
+    gallery_name: Option<&str>,
+) -> SettleOutcome {
+    let gallery = gallery_name.unwrap_or(album);
+
+    // Filter out images already recorded for another photo or another album;
+    // such matches prove nothing about this upload.
+    let mut unowned: Vec<FoundImage> = Vec::new();
+    for entry in found {
+        match ledger.copy_of_image(&entry.image.uri) {
+            Ok(Some(copy)) if copy.photo_uuid != sending.photo_uuid || copy.album != album => {
+                continue;
+            }
+            Ok(_) => unowned.push(entry),
+            Err(e) => {
+                return SettleOutcome::LedgerError(format!(
+                    "unconfirmed earlier upload, couldn't check ledger: {e}"
+                ));
+            }
+        }
+    }
+
+    // A match that is still processing proves nothing.
+    if unowned.iter().any(|c| c.processing) {
+        return SettleOutcome::Waiting {
+            message: format!(
+                "unconfirmed earlier upload, SmugMug is still processing a match in {gallery}"
+            ),
+        };
+    }
+
+    if unowned.len() == 1 {
+        return match ledger.finish_upload(sending.id, &unowned[0].image) {
+            Ok(()) => SettleOutcome::Finished,
+            Err(e) => SettleOutcome::LedgerError(format!(
+                "unconfirmed, uploaded but failed to record in ledger — check the gallery ({gallery}): {e}"
+            )),
+        };
+    }
+
+    if unowned.is_empty() {
+        // Never abandon an upload automatically, however old.
+        return SettleOutcome::Waiting {
+            message: format!(
+                "unconfirmed earlier upload, not found in {gallery} — check the gallery and clear it in Preferences if it didn't arrive"
+            ),
+        };
+    }
+
+    SettleOutcome::Ambiguous {
+        message: format!(
+            "unconfirmed earlier upload, more than one matching photo — check the gallery ({gallery})"
+        ),
     }
 }

@@ -33,6 +33,16 @@ pub struct RemoteImage {
     pub url: Option<String>,
 }
 
+/// A photo listed in an album, with its MD5 and processing state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundImage {
+    pub image: RemoteImage,
+    /// Lowercase hex MD5 when known; empty while SmugMug is still processing.
+    pub md5: String,
+    /// SmugMug is still processing this image; a processing match proves nothing.
+    pub processing: bool,
+}
+
 /// An error says whether trying again is safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SmugError {
@@ -101,14 +111,14 @@ pub trait SmugMug: Send + Sync {
     ) -> Result<Saved, SmugError>;
     /// What SmugMug holds for this image now.
     fn held(&self, image: &str, stop: &AtomicBool) -> Result<Held, SmugError>;
-    /// The album's images whose original has this MD5, to find an upload whose
-    /// answer was lost.
-    fn find(
-        &self,
-        album: &str,
-        md5: &str,
-        stop: &AtomicBool,
-    ) -> Result<Vec<RemoteImage>, SmugError>;
+    /// Lists the non-video photos in `album` whose album-image URI names
+    /// `album` and the same image key, with their MD5 and processing state.
+    fn album_images(&self, album: &str, stop: &AtomicBool) -> Result<Vec<FoundImage>, SmugError>;
+    /// The album's non-video photos whose album-image URI names `album` and
+    /// the same image key and whose original has this MD5, with processing
+    /// state exposed so recovery only trusts finished, unowned matches.
+    fn find(&self, album: &str, md5: &str, stop: &AtomicBool)
+    -> Result<Vec<FoundImage>, SmugError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,9 +148,10 @@ pub struct PublishedCopy {
     pub url: Option<String>,
 }
 
-/// A send, written down before it goes out. Until it is finished or abandoned
-/// it is unsettled: nobody knows whether SmugMug took it, so nothing else may
-/// be sent to the same image, or for the same photo to the same album.
+/// A send, written down before it goes out. Until it is settled by positive
+/// evidence or the person's explicit choice, nothing else may be sent to the
+/// same image, for the same photo to the same album, or for an upload with the
+/// same gallery and file MD5.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sending {
     pub id: i64,
@@ -165,7 +176,8 @@ pub enum SendKind {
 pub enum Claim {
     /// It is written down and may go out.
     Go(Sending),
-    /// An earlier send has to be settled first.
+    /// An earlier send (for this image, photo+album, or gallery+file MD5)
+    /// has to be settled first.
     Unsettled(Sending),
     /// The record changed since it was read: the image is another photo's now,
     /// or the photo is already in the album.
@@ -188,7 +200,7 @@ pub struct MatchReport {
     pub missing: usize,
     /// Why copies weren't matched, one line each.
     pub problems: Vec<String>,
-    /// Identifies exactly which copy goes to which photo.
+    /// Digest of the exact inserts and per-image remaps that apply will run.
     pub plan: String,
 }
 
@@ -197,9 +209,13 @@ pub type LedgerError = Box<dyn std::error::Error + Send + Sync>;
 /// The plugin's own record, which RAWmakase doesn't keep.
 pub trait Ledger: Send + Sync {
     fn copies_of(&self, photo_uuid: &str) -> Result<Vec<PublishedCopy>, LedgerError>;
+    /// The recorded copy for canonical image URI `image`, if any.
+    fn copy_of_image(&self, image: &str) -> Result<Option<PublishedCopy>, LedgerError>;
     /// How many photos have at least one published copy.
     fn published_photos(&self) -> Result<usize, LedgerError>;
     /// Claims a new image for the photo in this album, in one transaction.
+    /// Returns `Claim::Unsettled` if an unsettled upload already exists for
+    /// this photo+album OR for the same album+file MD5 under another photo.
     fn begin_upload(
         &self,
         photo_uuid: &str,
@@ -218,13 +234,17 @@ pub trait Ledger: Send + Sync {
     /// image already recorded for another photo or album is an error.
     fn finish_upload(&self, id: i64, image: &RemoteImage) -> Result<(), LedgerError>;
     fn finish_replacement(&self, id: i64) -> Result<(), LedgerError>;
-    /// It is certain SmugMug didn't take it.
+    /// Abandons an unsettled send when it is proven not to have taken effect
+    /// (pre-send refusal, untouched backup after 30 minutes, or the person's
+    /// explicit confirmation). Never called automatically for uploads.
     fn abandon(&self, id: i64) -> Result<(), LedgerError>;
     /// Oldest first.
     fn unsettled(&self) -> Result<Vec<Sending>, LedgerError>;
     /// Matches a Lightroom catalog's SmugMug copies to a RAWmakase catalog's
     /// photos. Writes to neither. Records nothing unless `approved` is the
     /// `plan` of an earlier report, still the same, and no send is unsettled.
+    /// UUID remapping applies per image from the approved plan; any conflict
+    /// on an old UUID prevents moving any of its copies.
     fn import(
         &self,
         lightroom: &Path,

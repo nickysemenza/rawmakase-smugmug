@@ -2,11 +2,13 @@
 //! photos already published there.
 pub mod account;
 mod delivery;
+mod locks;
 mod panel;
 mod settle;
 #[cfg(test)]
 mod tests;
 
+use crate::locks::{KeyedLocks, ProcessLock};
 use crate::settle::{Clock, system_clock};
 use contract::{ApiKey, Ledger, LedgerError, SmugError, SmugMug};
 use md5::{Digest, Md5};
@@ -142,11 +144,13 @@ pub(crate) fn extension_with_hooks(
     clock: Clock,
 ) -> Extension {
     let quitting = Arc::new(AtomicBool::new(false));
-    let image_locks = Arc::new(delivery::ImageLocks::default());
+    let process_lock = Arc::new(ProcessLock::default());
+    let keyed_locks = Arc::new(KeyedLocks::default());
     let destination = delivery::Destination::new(
         smugmug.clone(),
         ledger.clone(),
-        image_locks.clone(),
+        process_lock.clone(),
+        keyed_locks.clone(),
         clock.clone(),
     );
     let account_panel = panel::AccountPanel::new(
@@ -154,7 +158,8 @@ pub(crate) fn extension_with_hooks(
         ledger,
         sign_in,
         opener,
-        image_locks,
+        process_lock,
+        keyed_locks,
         clock,
         quitting.clone(),
     );

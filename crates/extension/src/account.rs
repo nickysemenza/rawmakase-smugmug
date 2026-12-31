@@ -1,7 +1,9 @@
 //! The signed-in SmugMug account, kept in one private file in the plugin's
 //! data folder.
 use crate::{CompletedSignIn, PendingSignIn, SignIn, redact_all};
-use contract::{AccessToken, Album, ApiKey, Held, RemoteImage, Saved, SmugError, SmugMug};
+use contract::{
+    AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -138,12 +140,16 @@ impl SmugMug for RedactingClient {
         self.map(self.inner.held(image, stop))
     }
 
+    fn album_images(&self, album: &str, stop: &AtomicBool) -> Result<Vec<FoundImage>, SmugError> {
+        self.map(self.inner.album_images(album, stop))
+    }
+
     fn find(
         &self,
         album: &str,
         md5: &str,
         stop: &AtomicBool,
-    ) -> Result<Vec<RemoteImage>, SmugError> {
+    ) -> Result<Vec<FoundImage>, SmugError> {
         self.map(self.inner.find(album, md5, stop))
     }
 }

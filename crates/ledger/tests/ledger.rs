@@ -1713,3 +1713,218 @@ fn problems_are_capped_with_count_of_rest() {
         report.problems.last()
     );
 }
+
+#[test]
+fn point6_begin_upload_blocks_same_album_and_md5_under_another_photo_uuid() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+
+    let Claim::Go(first) = store
+        .begin_upload(
+            "uuid-old",
+            "/api/v2/album/ALB1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap()
+    else {
+        panic!("expected Claim::Go for first upload");
+    };
+
+    // Another photo UUID uploading the same file MD5 to the same gallery MUST be blocked!
+    let second = store
+        .begin_upload(
+            "uuid-new",
+            "/api/v2/album/ALB1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+    assert_eq!(
+        second,
+        Claim::Unsettled(first),
+        "same album + file_md5 under another photo_uuid must return Claim::Unsettled"
+    );
+
+    // Different album with same MD5 is allowed.
+    assert!(matches!(
+        store
+            .begin_upload(
+                "uuid-new",
+                "/api/v2/album/ALB2",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap(),
+        Claim::Go(_)
+    ));
+}
+
+#[test]
+fn point7_import_moves_none_when_any_copy_of_old_uuid_conflicts_and_applies_per_image() {
+    let dir = TempDir::new().unwrap();
+    let lr_path = dir.path().join("lr.lrcat");
+    let rmk_v2 = dir.path().join("v2.rawmakase");
+
+    // Photo 1 has two Lightroom copies: IMG1 in ALB1 and IMG2 in ALBLR.
+    create_lightroom_catalog(
+        &lr_path,
+        false,
+        &[LrPhoto::simple(1, "/p/", "", "ONE.CR3")],
+        &[
+            LrCollection {
+                id: 1,
+                remote_id: Some("/album/ALB1".into()),
+            },
+            LrCollection {
+                id: 2,
+                remote_id: Some("/album/ALBLR".into()),
+            },
+        ],
+        &[
+            LrRemote {
+                id: 1,
+                photo_id: 1,
+                collection_id: 1,
+                remote_id: Some("/image/IMG1".into()),
+                url: None,
+            },
+            LrRemote {
+                id: 2,
+                photo_id: 1,
+                collection_id: 2,
+                remote_id: Some("/image/IMG2".into()),
+                url: None,
+            },
+        ],
+    );
+    create_rawmakase_catalog(
+        &rmk_v2,
+        true,
+        &[RmkPhoto::simple(1, "/p/", "", "ONE.CR3", "new-1")],
+    );
+
+    let store = Store::open(dir.path().join("ledger.sqlite")).unwrap();
+    // Ledger has IMG1 in ALB1 (matches Lightroom) AND IMG2 in ALBOTHER (album conflict!),
+    // plus a plugin-added copy LOC1 — all under old-1!
+    record_via_upload(
+        &store,
+        "old-1",
+        "/api/v2/album/ALB1",
+        "/api/v2/image/IMG1",
+        None,
+    );
+    record_via_upload(
+        &store,
+        "old-1",
+        "/api/v2/album/ALBOTHER",
+        "/api/v2/image/IMG2",
+        None,
+    );
+    record_via_upload(
+        &store,
+        "old-1",
+        "/api/v2/album/LOCAL",
+        "/api/v2/image/LOC1",
+        None,
+    );
+
+    let preview = store.import(&lr_path, &rmk_v2, None).unwrap();
+    assert!(
+        !preview.problems.is_empty(),
+        "must report conflict on old-1"
+    );
+
+    store
+        .import(&lr_path, &rmk_v2, Some(&preview.plan))
+        .unwrap();
+
+    // Because IMG2 of old-1 is in conflict, NONE of old-1's copies may move!
+    assert_eq!(
+        store.copies_of("old-1").unwrap().len(),
+        3,
+        "none of old-1's copies may move when any copy is in conflict"
+    );
+    assert!(
+        store.copies_of("new-1").unwrap().is_empty(),
+        "new-1 must receive no copies when old-1 has a conflict"
+    );
+
+    // Plan digest covers the exact per-image remaps applied: adding a new copy under
+    // an old UUID between preview and apply changes the plan digest and is refused.
+    let dir2 = TempDir::new().unwrap();
+    let lr2 = dir2.path().join("lr2.lrcat");
+    let rmk2 = dir2.path().join("rmk2.rawmakase");
+    create_lightroom_catalog(
+        &lr2,
+        false,
+        &[LrPhoto::simple(1, "/p/", "", "CLEAN.CR3")],
+        &[LrCollection {
+            id: 1,
+            remote_id: Some("/album/ALB1".into()),
+        }],
+        &[LrRemote {
+            id: 1,
+            photo_id: 1,
+            collection_id: 1,
+            remote_id: Some("/image/IMG10".into()),
+            url: None,
+        }],
+    );
+    create_rawmakase_catalog(
+        &rmk2,
+        true,
+        &[RmkPhoto::simple(1, "/p/", "", "CLEAN.CR3", "new-2")],
+    );
+    let store2 = Store::open(dir2.path().join("ledger.sqlite")).unwrap();
+    record_via_upload(
+        &store2,
+        "old-2",
+        "/api/v2/album/ALB1",
+        "/api/v2/image/IMG10",
+        None,
+    );
+
+    let clean_preview = store2.import(&lr2, &rmk2, None).unwrap();
+    // Add another copy under old-2 after preview — must change plan digest!
+    record_via_upload(
+        &store2,
+        "old-2",
+        "/api/v2/album/ALB2",
+        "/api/v2/image/IMG11",
+        None,
+    );
+    let err = store2
+        .import(&lr2, &rmk2, Some(&clean_preview.plan))
+        .expect_err("adding an image under old-2 must invalidate the approved plan digest");
+    assert!(
+        err.to_string().to_lowercase().contains("plan changed"),
+        "{err}"
+    );
+    // Neither copy moved.
+    assert_eq!(store2.copies_of("old-2").unwrap().len(), 2);
+    assert!(store2.copies_of("new-2").unwrap().is_empty());
+}
+
+#[test]
+fn point8_old_schema_version_is_refused_without_migrating() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("old.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 1u32).unwrap();
+    }
+
+    let err = Store::open(&path)
+        .err()
+        .expect("old schema v1 must be refused");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("1") && (msg.contains("old") || msg.contains("version")),
+        "{err}"
+    );
+
+    // Confirm user_version was not mutated.
+    let conn = Connection::open(&path).unwrap();
+    let ver: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 1);
+}

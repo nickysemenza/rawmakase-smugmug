@@ -1,5 +1,7 @@
 use crate::{USER_AGENT, build_runtime, map_error, run_cancellable};
-use contract::{AccessToken, Album, ApiKey, Held, RemoteImage, Saved, SmugError, SmugMug};
+use contract::{
+    AccessToken, Album, ApiKey, FoundImage, Held, RemoteImage, Saved, SmugError, SmugMug,
+};
 use futures::{StreamExt, pin_mut};
 use smugmug_api::v2::{
     API_ORIGIN, Album as ApiAlbum, Client as ApiClient, ClientOrigins, CreateAlbumProps, Creds,
@@ -307,6 +309,71 @@ fn verify_image_identity(
         )));
     }
     Ok(())
+}
+
+impl Client {
+    /// Lists non-video photos in `album` whose album-image URI names `album`
+    /// and the same image key, optionally filtered by `md5_filter`.
+    fn list_album_images(
+        &self,
+        album: &str,
+        md5_filter: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<FoundImage>, SmugError> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(SmugError::Cancelled);
+        }
+        let Some(expected_album_key) = parse_album_uri(album) else {
+            return Err(SmugError::Refused(format!("invalid album URI: {album}")));
+        };
+        if let Some(md5) = md5_filter
+            && !is_valid_md5_hex(md5)
+        {
+            return Err(SmugError::Refused(format!(
+                "invalid 32-hex MD5 for find: {md5}"
+            )));
+        }
+
+        self.runtime.block_on(async {
+            self.read(stop, || async {
+                let stream = ApiAlbum::images_from_uri(self.api.clone(), album)?;
+                pin_mut!(stream);
+                let mut found = Vec::new();
+                while let Some(item) = stream.next().await {
+                    let img = item?;
+                    if img.is_video {
+                        continue;
+                    }
+                    if !is_valid_key(&img.image_key)
+                        || !album_image_uri_matches(&img.uri, expected_album_key, &img.image_key)
+                    {
+                        continue;
+                    }
+                    let md5 = img
+                        .archived_md5
+                        .as_deref()
+                        .filter(|m| is_valid_md5_hex(m))
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    if let Some(want) = md5_filter
+                        && !md5.eq_ignore_ascii_case(want)
+                    {
+                        continue;
+                    }
+                    found.push(FoundImage {
+                        image: RemoteImage {
+                            uri: img.canonical_image_uri(),
+                            url: img.web_uri,
+                        },
+                        md5,
+                        processing: img.is_processing,
+                    });
+                }
+                Ok(found)
+            })
+            .await
+        })
+    }
 }
 
 impl SmugMug for Client {
@@ -652,52 +719,17 @@ impl SmugMug for Client {
         })
     }
 
+    fn album_images(&self, album: &str, stop: &AtomicBool) -> Result<Vec<FoundImage>, SmugError> {
+        self.list_album_images(album, None, stop)
+    }
+
     fn find(
         &self,
         album: &str,
         md5: &str,
         stop: &AtomicBool,
-    ) -> Result<Vec<RemoteImage>, SmugError> {
-        if stop.load(Ordering::Relaxed) {
-            return Err(SmugError::Cancelled);
-        }
-        if parse_album_uri(album).is_none() {
-            return Err(SmugError::Refused(format!("invalid album URI: {album}")));
-        }
-        if !is_valid_md5_hex(md5) {
-            return Err(SmugError::Refused(format!(
-                "invalid 32-hex MD5 for find: {md5}"
-            )));
-        }
-
-        self.runtime.block_on(async {
-            self.read(stop, || async {
-                let stream = ApiAlbum::images_from_uri(self.api.clone(), album)?;
-                pin_mut!(stream);
-                let mut found = Vec::new();
-                while let Some(item) = stream.next().await {
-                    let img = item?;
-                    if img
-                        .archived_md5
-                        .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case(md5))
-                    {
-                        if !is_valid_key(&img.image_key) {
-                            return Err(SmugMugError::Uncertain(format!(
-                                "album image returned invalid ImageKey: {}",
-                                img.image_key
-                            )));
-                        }
-                        found.push(RemoteImage {
-                            uri: img.canonical_image_uri(),
-                            url: img.web_uri,
-                        });
-                    }
-                }
-                Ok(found)
-            })
-            .await
-        })
+    ) -> Result<Vec<FoundImage>, SmugError> {
+        self.list_album_images(album, Some(md5), stop)
     }
 }
 

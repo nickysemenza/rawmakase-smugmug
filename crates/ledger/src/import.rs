@@ -79,9 +79,16 @@ struct LedgerCopy {
     album: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ImageRemap {
+    image: String,
+    old_uuid: String,
+    new_uuid: String,
+}
+
 struct ImportPlan {
     report: MatchReport,
-    remaps: BTreeMap<String, String>,
+    image_remaps: Vec<ImageRemap>,
     inserts: Vec<PublishedCopy>,
 }
 
@@ -126,14 +133,21 @@ pub(crate) fn run(
 }
 
 fn apply_plan(tx: &Transaction<'_>, plan: &ImportPlan) -> Result<(), LedgerError> {
-    if !plan.remaps.is_empty() {
+    if !plan.image_remaps.is_empty() {
         let mut remap_stmt = tx.prepare(
             "UPDATE published_copies
              SET photo_uuid = ?1
-             WHERE photo_uuid = ?2",
+             WHERE image = ?2 AND photo_uuid = ?3",
         )?;
-        for (old_uuid, new_uuid) in &plan.remaps {
-            remap_stmt.execute(params![new_uuid, old_uuid])?;
+        for remap in &plan.image_remaps {
+            let changed =
+                remap_stmt.execute(params![remap.new_uuid, remap.image, remap.old_uuid])?;
+            if changed != 1 {
+                return Err(err(format!(
+                    "expected to remap image {} from {}, updated {changed} rows",
+                    remap.image, remap.old_uuid
+                )));
+            }
         }
     }
 
@@ -207,6 +221,7 @@ fn compute_plan(
 
     let mut rmk_cache: HashMap<i64, Option<RmkPhoto>> = HashMap::new();
     let mut candidates: Vec<PublishedCopy> = Vec::new();
+    let mut conflicted_images: BTreeSet<String> = BTreeSet::new();
     let mut id_found: usize = 0;
     let mut missing_in_rmk: usize = 0;
     let mut path_or_name_mismatched: usize = 0;
@@ -228,6 +243,7 @@ fn compute_plan(
             r.photo_id != first_photo || album != first_album
         });
         if conflicts {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri}: claimed by multiple Lightroom rows for different photos or albums; skipped"
             ));
@@ -235,6 +251,7 @@ fn compute_plan(
         }
 
         let Some(album_uri) = first_album else {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}): missing or malformed SmugMug album URI"
             ));
@@ -248,12 +265,14 @@ fn compute_plan(
         let row = &group[0];
 
         let Some(lr_filename) = lightroom_filename(row) else {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}): missing file name in Lightroom catalog"
             ));
             continue;
         };
         let Some(lr_original_path) = lightroom_original_path(row, &lr_filename) else {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}, {lr_filename}): missing folder path in Lightroom catalog"
             ));
@@ -280,6 +299,7 @@ fn compute_plan(
 
         let Some(rmk_photo) = rmk_entry.as_ref() else {
             missing_in_rmk += 1;
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}, {lr_filename}): photo not found in RAWmakase catalog"
             ));
@@ -290,6 +310,7 @@ fn compute_plan(
 
         if lr_filename != rmk_photo.filename {
             path_or_name_mismatched += 1;
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}): file name mismatch (Lightroom {:?}, RAWmakase {:?})",
                 lr_filename, rmk_photo.filename
@@ -299,6 +320,7 @@ fn compute_plan(
 
         if lr_original_path != rmk_photo.original_path {
             path_or_name_mismatched += 1;
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}): original path mismatch (Lightroom {:?}, RAWmakase {:?})",
                 lr_original_path, rmk_photo.original_path
@@ -307,6 +329,7 @@ fn compute_plan(
         }
 
         if row.master_image != rmk_photo.master_id {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}, {lr_filename}): master/virtual-copy mismatch (Lightroom {:?}, RAWmakase {:?})",
                 row.master_image, rmk_photo.master_id
@@ -320,6 +343,7 @@ fn compute_plan(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
+            conflicted_images.insert(image_uri.clone());
             problems.push(format!(
                 "image {image_uri} (photo {first_photo}, {lr_filename}): missing UUID in RAWmakase photo_uuids"
             ));
@@ -392,45 +416,74 @@ fn compute_plan(
         Ok(present)
     };
 
-    // Pass 1: gather UUID remapping evidence from existing Lightroom copies
-    // whose album matches and whose old UUID is no longer in this RAWmakase catalog.
+    // Pass 1: gather UUID remapping evidence. Any conflict on ANY copy of an
+    // old UUID disqualifies the entire old UUID so none of its copies move.
     let mut old_to_new: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut new_to_old: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut conflicted_old_uuids: BTreeSet<String> = BTreeSet::new();
+
+    for image in &conflicted_images {
+        if let Some(prev) = existing.get(image) {
+            conflicted_old_uuids.insert(prev.photo_uuid.clone());
+        }
+    }
 
     for copy in &candidates {
         let Some(prev) = existing.get(&copy.image) else {
             continue;
         };
         if prev.album != copy.album {
+            conflicted_old_uuids.insert(prev.photo_uuid.clone());
             continue;
         }
-        if prev.photo_uuid == copy.photo_uuid || !uuid_in_rmk(&prev.photo_uuid)? {
-            old_to_new
-                .entry(prev.photo_uuid.clone())
-                .or_default()
-                .insert(copy.photo_uuid.clone());
-            new_to_old
-                .entry(copy.photo_uuid.clone())
-                .or_default()
-                .insert(prev.photo_uuid.clone());
+        if prev.photo_uuid != copy.photo_uuid && uuid_in_rmk(&prev.photo_uuid)? {
+            conflicted_old_uuids.insert(prev.photo_uuid.clone());
+            continue;
         }
+        old_to_new
+            .entry(prev.photo_uuid.clone())
+            .or_default()
+            .insert(copy.photo_uuid.clone());
+        new_to_old
+            .entry(copy.photo_uuid.clone())
+            .or_default()
+            .insert(prev.photo_uuid.clone());
     }
 
-    let mut remaps: BTreeMap<String, String> = BTreeMap::new();
+    let mut clean_remaps: BTreeMap<String, String> = BTreeMap::new();
     for (old_uuid, targets) in &old_to_new {
+        if conflicted_old_uuids.contains(old_uuid) {
+            continue;
+        }
         if targets.len() == 1 {
             let new_uuid = targets.iter().next().expect("non-empty set");
             if old_uuid != new_uuid && new_to_old.get(new_uuid).is_some_and(|srcs| srcs.len() == 1)
             {
-                remaps.insert(old_uuid.clone(), new_uuid.clone());
+                clean_remaps.insert(old_uuid.clone(), new_uuid.clone());
             }
         }
     }
 
-    // Pass 2: reconcile each candidate against the ledger and remapping table.
-    let mut matched_copies: Vec<PublishedCopy> = Vec::new();
+    // Enumerate exact per-image remaps from clean old->new pairs so apply_plan
+    // updates only the approved image rows, never "every copy of old_uuid".
+    let mut image_remaps: Vec<ImageRemap> = Vec::new();
+    let mut remapped_images: BTreeMap<String, String> = BTreeMap::new();
+    for (old_uuid, new_uuid) in &clean_remaps {
+        if let Some(images) = existing_by_uuid.get(old_uuid) {
+            for image in images {
+                image_remaps.push(ImageRemap {
+                    image: image.clone(),
+                    old_uuid: old_uuid.clone(),
+                    new_uuid: new_uuid.clone(),
+                });
+                remapped_images.insert(image.clone(), new_uuid.clone());
+            }
+        }
+    }
+    image_remaps.sort();
+
+    // Pass 2: reconcile each candidate against the ledger and per-image remaps.
     let mut inserts: Vec<PublishedCopy> = Vec::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
     let mut matched_photos: HashSet<String> = HashSet::new();
     let mut matched_galleries: HashSet<String> = HashSet::new();
 
@@ -438,7 +491,6 @@ fn compute_plan(
         match existing.get(&copy.image) {
             Some(prev) if prev.album != copy.album => {
                 report.already_known += 1;
-                skipped.push((copy.image.clone(), format!("album-conflict:{}", prev.album)));
                 problems.push(format!(
                     "image {}: already recorded in album {}, Lightroom has {}; left unchanged",
                     copy.image, prev.album, copy.album
@@ -449,32 +501,28 @@ fn compute_plan(
                 report.matched += 1;
                 matched_photos.insert(copy.photo_uuid.clone());
                 matched_galleries.insert(copy.album.clone());
-                matched_copies.push(copy);
             }
             Some(prev) => {
-                if remaps.get(&prev.photo_uuid).map(String::as_str)
+                if remapped_images.get(&copy.image).map(String::as_str)
                     == Some(copy.photo_uuid.as_str())
                 {
                     report.matched += 1;
                     matched_photos.insert(copy.photo_uuid.clone());
                     matched_galleries.insert(copy.album.clone());
-                    matched_copies.push(copy);
                 } else if uuid_in_rmk(&prev.photo_uuid)? {
                     report.already_known += 1;
-                    skipped.push((
-                        copy.image.clone(),
-                        format!("live-uuid-conflict:{}", prev.photo_uuid),
-                    ));
                     problems.push(format!(
                         "image {}: already recorded for another photo ({}) present in this RAWmakase catalog; left unchanged",
                         copy.image, prev.photo_uuid
                     ));
+                } else if conflicted_old_uuids.contains(&prev.photo_uuid) {
+                    report.already_known += 1;
+                    problems.push(format!(
+                        "image {}: cannot remap {} -> {} because another copy of {} is in conflict; left unchanged",
+                        copy.image, prev.photo_uuid, copy.photo_uuid, prev.photo_uuid
+                    ));
                 } else {
                     report.already_known += 1;
-                    skipped.push((
-                        copy.image.clone(),
-                        format!("ambiguous-remap:{}=>{}", prev.photo_uuid, copy.photo_uuid),
-                    ));
                     problems.push(format!(
                         "image {}: ambiguous UUID remapping ({} -> {}); left unchanged",
                         copy.image, prev.photo_uuid, copy.photo_uuid
@@ -485,7 +533,6 @@ fn compute_plan(
                 report.matched += 1;
                 matched_photos.insert(copy.photo_uuid.clone());
                 matched_galleries.insert(copy.album.clone());
-                matched_copies.push(copy.clone());
                 inserts.push(copy);
             }
         }
@@ -493,11 +540,11 @@ fn compute_plan(
 
     // Compute recorded photos after the import whose UUID is not in this RAWmakase catalog.
     let mut post_import_uuids: BTreeSet<String> = BTreeSet::new();
-    for old_uuid in existing_by_uuid.keys() {
-        if let Some(new_uuid) = remaps.get(old_uuid) {
+    for (image, prev) in &existing {
+        if let Some(new_uuid) = remapped_images.get(image) {
             post_import_uuids.insert(new_uuid.clone());
         } else {
-            post_import_uuids.insert(old_uuid.clone());
+            post_import_uuids.insert(prev.photo_uuid.clone());
         }
     }
     for copy in &inserts {
@@ -521,40 +568,17 @@ fn compute_plan(
     report.photos = matched_photos.len();
     report.galleries = matched_galleries.len();
     report.problems = problems.finish();
-    report.plan = compute_plan_hash(
-        &matched_copies,
-        &inserts,
-        &remaps,
-        &existing_by_uuid,
-        &skipped,
-        &missing_uuids,
-    );
+    report.plan = compute_plan_hash(&inserts, &image_remaps);
 
     Ok(ImportPlan {
         report,
-        remaps,
+        image_remaps,
         inserts,
     })
 }
 
-fn compute_plan_hash(
-    matched_copies: &[PublishedCopy],
-    inserts: &[PublishedCopy],
-    remaps: &BTreeMap<String, String>,
-    existing_by_uuid: &BTreeMap<String, Vec<String>>,
-    skipped: &[(String, String)],
-    missing_uuids: &[String],
-) -> String {
-    let mut matched: Vec<&PublishedCopy> = matched_copies.iter().collect();
-    matched.sort_by(|a, b| {
-        (&a.image, &a.photo_uuid, &a.album, &a.url).cmp(&(
-            &b.image,
-            &b.photo_uuid,
-            &b.album,
-            &b.url,
-        ))
-    });
-
+/// Digests the exact mutations `apply_plan` will execute: inserts and per-image remaps.
+fn compute_plan_hash(inserts: &[PublishedCopy], image_remaps: &[ImageRemap]) -> String {
     let mut sorted_inserts: Vec<&PublishedCopy> = inserts.iter().collect();
     sorted_inserts.sort_by(|a, b| {
         (&a.image, &a.photo_uuid, &a.album, &a.url).cmp(&(
@@ -565,23 +589,11 @@ fn compute_plan_hash(
         ))
     });
 
-    let mut sorted_skipped: Vec<(&str, &str)> = skipped
-        .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
-        .collect();
-    sorted_skipped.sort();
+    let mut sorted_remaps: Vec<&ImageRemap> = image_remaps.iter().collect();
+    sorted_remaps.sort();
 
     let mut hasher = PlanHash::new();
-    hasher.update_str("rawmakase-smugmug-ledger-plan-v1");
-
-    hasher.update_str("mapping");
-    hasher.update(&(matched.len() as u64).to_be_bytes());
-    for c in matched {
-        hasher.update_str(&c.image);
-        hasher.update_str(&c.photo_uuid);
-        hasher.update_str(&c.album);
-        hasher.update_opt_str(c.url.as_deref());
-    }
+    hasher.update_str("rawmakase-smugmug-ledger-plan-v2");
 
     hasher.update_str("inserts");
     hasher.update(&(sorted_inserts.len() as u64).to_be_bytes());
@@ -592,32 +604,12 @@ fn compute_plan_hash(
         hasher.update_opt_str(c.url.as_deref());
     }
 
-    hasher.update_str("remaps");
-    hasher.update(&(remaps.len() as u64).to_be_bytes());
-    for (old_uuid, new_uuid) in remaps {
-        hasher.update_str(old_uuid);
-        hasher.update_str(new_uuid);
-        if let Some(moved) = existing_by_uuid.get(old_uuid) {
-            hasher.update(&(moved.len() as u64).to_be_bytes());
-            for image in moved {
-                hasher.update_str(image);
-            }
-        } else {
-            hasher.update(&0u64.to_be_bytes());
-        }
-    }
-
-    hasher.update_str("skipped");
-    hasher.update(&(sorted_skipped.len() as u64).to_be_bytes());
-    for (image, reason) in sorted_skipped {
-        hasher.update_str(image);
-        hasher.update_str(reason);
-    }
-
-    hasher.update_str("missing");
-    hasher.update(&(missing_uuids.len() as u64).to_be_bytes());
-    for uuid in missing_uuids {
-        hasher.update_str(uuid);
+    hasher.update_str("image_remaps");
+    hasher.update(&(sorted_remaps.len() as u64).to_be_bytes());
+    for r in sorted_remaps {
+        hasher.update_str(&r.image);
+        hasher.update_str(&r.old_uuid);
+        hasher.update_str(&r.new_uuid);
     }
 
     hasher.finish_hex()

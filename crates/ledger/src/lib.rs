@@ -14,7 +14,7 @@ use contract::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SCHEMA_SQL: &str = "
@@ -49,6 +49,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_image
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_photo_album
     ON sends (photo_uuid, album)
     WHERE state = 'unsettled';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sends_unsettled_upload_album_md5
+    ON sends (album, file_md5)
+    WHERE state = 'unsettled' AND kind = 'upload';
 ";
 
 #[derive(Debug)]
@@ -64,6 +67,20 @@ impl std::error::Error for MessageError {}
 
 pub(crate) fn err(msg: impl Into<String>) -> LedgerError {
     Box::new(MessageError(msg.into()))
+}
+
+fn check_schema_version(version: u32) -> Result<(), LedgerError> {
+    if version > SCHEMA_VERSION {
+        return Err(err(format!(
+            "ledger schema version {version} is newer than supported version {SCHEMA_VERSION}"
+        )));
+    }
+    if version > 0 && version < SCHEMA_VERSION {
+        return Err(err(format!(
+            "ledger schema version {version} is older than required version {SCHEMA_VERSION}; remove the old ledger file and re-import"
+        )));
+    }
+    Ok(())
 }
 
 fn unix_now() -> i64 {
@@ -132,13 +149,9 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
 
         // Check user_version before mutating journal_mode or schema so we never
-        // modify a file created by a newer schema version.
+        // modify a file from an older or newer schema version.
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err(err(format!(
-                "ledger schema version {version} is newer than supported version {SCHEMA_VERSION}"
-            )));
-        }
+        check_schema_version(version)?;
 
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -152,11 +165,7 @@ impl Store {
         if version == 0 {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version > SCHEMA_VERSION {
-                return Err(err(format!(
-                    "ledger schema version {version} is newer than supported version {SCHEMA_VERSION}"
-                )));
-            }
+            check_schema_version(version)?;
             if version == 0 {
                 tx.execute_batch(SCHEMA_SQL)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -201,6 +210,28 @@ impl Ledger for Store {
         Ok(copies)
     }
 
+    fn copy_of_image(&self, image: &str) -> Result<Option<PublishedCopy>, LedgerError> {
+        let image = uri::canonical_api_image(image)?;
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT photo_uuid, album, image, url
+                 FROM published_copies
+                 WHERE image = ?1",
+                [&image],
+                |row| {
+                    Ok(PublishedCopy {
+                        photo_uuid: row.get(0)?,
+                        album: row.get(1)?,
+                        image: row.get(2)?,
+                        url: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn published_photos(&self) -> Result<usize, LedgerError> {
         let conn = self.lock_conn()?;
         let count: i64 = conn.query_row(
@@ -218,6 +249,7 @@ impl Ledger for Store {
         file_md5: &str,
     ) -> Result<Claim, LedgerError> {
         let album = uri::canonical_api_album(album)?;
+        let file_md5 = file_md5.to_ascii_lowercase();
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -225,10 +257,12 @@ impl Ledger for Store {
             .query_row(
                 "SELECT id, photo_uuid, kind, album, image, backup_path, backup_md5, file_md5, started
                  FROM sends
-                 WHERE state = 'unsettled' AND photo_uuid = ?1 AND album = ?2
+                 WHERE state = 'unsettled'
+                   AND ((photo_uuid = ?1 AND album = ?2)
+                        OR (kind = 'upload' AND album = ?2 AND file_md5 = ?3))
                  ORDER BY id ASC
                  LIMIT 1",
-                params![photo_uuid, album],
+                params![photo_uuid, album, file_md5],
                 sending_from_row,
             )
             .optional()?
@@ -261,7 +295,7 @@ impl Ledger for Store {
             id,
             photo_uuid: photo_uuid.to_owned(),
             what: SendKind::Upload { album },
-            file_md5: file_md5.to_owned(),
+            file_md5,
             started,
         }))
     }

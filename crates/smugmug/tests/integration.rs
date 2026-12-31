@@ -1271,13 +1271,82 @@ fn held_and_find_work_as_documented() {
         )
         .unwrap();
     assert_eq!(found.len(), 2);
-    assert_eq!(found[0].uri, "/api/v2/image/KeyB");
+    assert_eq!(found[0].image.uri, "/api/v2/image/KeyB");
     assert_eq!(
-        found[0].url.as_deref(),
+        found[0].image.url.as_deref(),
         Some("https://nick.smugmug.com/Alb1/i-KeyB")
     );
-    assert_eq!(found[1].uri, "/api/v2/image/KeyC");
-    assert_eq!(found[1].url, None);
+    assert!(!found[0].processing);
+    assert_eq!(found[1].image.uri, "/api/v2/image/KeyC");
+    assert_eq!(found[1].image.url, None);
+    assert!(!found[1].processing);
+}
+
+#[test]
+fn point11_find_checks_album_image_uri_skips_videos_and_exposes_processing() {
+    let target_md5 = "0123456789abcdef0123456789abcdef";
+
+    let server = FakeServer::start(move |req| {
+        if req.target.starts_with("/api/v2/album/Alb1!images") {
+            // 1. Wrong album in Uri -> must be rejected/skipped.
+            let mut wrong_album =
+                image_json("https://photos.smugmug.com/1.jpg", 12, target_md5, "1.jpg");
+            wrong_album["Uri"] = json!("/api/v2/album/OtherAlb/image/KeyWrongAlb-0");
+            wrong_album["ImageKey"] = json!("KeyWrongAlb");
+
+            // 2. Uri image key disagrees with ImageKey -> must be rejected/skipped.
+            let mut wrong_key =
+                image_json("https://photos.smugmug.com/2.jpg", 12, target_md5, "2.jpg");
+            wrong_key["Uri"] = json!("/api/v2/album/Alb1/image/KeyA-0");
+            wrong_key["ImageKey"] = json!("KeyB");
+
+            // 3. Video with matching MD5 -> must be skipped.
+            let mut video = image_json("https://photos.smugmug.com/3.mp4", 12, target_md5, "3.mp4");
+            video["Uri"] = json!("/api/v2/album/Alb1/image/KeyVid-0");
+            video["ImageKey"] = json!("KeyVid");
+            video["IsVideo"] = json!(true);
+
+            // 4. Valid photo still processing -> accepted with processing: true!
+            let mut proc_img =
+                image_json("https://photos.smugmug.com/4.jpg", 12, target_md5, "4.jpg");
+            proc_img["Uri"] = json!("/api/v2/album/Alb1/image/KeyProc-0");
+            proc_img["ImageKey"] = json!("KeyProc");
+            proc_img["Processing"] = json!(true);
+
+            // 5. Valid finished photo -> accepted with processing: false!
+            let mut ok_img =
+                image_json("https://photos.smugmug.com/5.jpg", 12, target_md5, "5.jpg");
+            ok_img["Uri"] = json!("/api/v2/album/Alb1/image/KeyOk-2");
+            ok_img["ImageKey"] = json!("KeyOk");
+
+            Reply::json(json!({
+                "Code": 200,
+                "Message": "Ok",
+                "Response": {
+                    "AlbumImage": [wrong_album, wrong_key, video, proc_img, ok_img],
+                    "Pages": {}
+                }
+            }))
+        } else {
+            Reply::text("404 Not Found", "nope")
+        }
+    });
+
+    let client = test_client(server.endpoints());
+    let stop = AtomicBool::new(false);
+
+    let found = client
+        .find("/api/v2/album/Alb1", target_md5, &stop)
+        .unwrap();
+    assert_eq!(
+        found.len(),
+        2,
+        "only valid non-video album entries accepted: {found:?}"
+    );
+    assert_eq!(found[0].image.uri, "/api/v2/image/KeyProc");
+    assert!(found[0].processing, "must expose processing=true");
+    assert_eq!(found[1].image.uri, "/api/v2/image/KeyOk");
+    assert!(!found[1].processing);
 }
 
 #[test]

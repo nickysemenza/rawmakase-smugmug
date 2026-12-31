@@ -1,10 +1,14 @@
 //! Export destination implementation: queues exported files immediately and
 //! uploads or replaces them on background worker threads.
+use crate::locks::{KeyedLocks, LockKey, ProcessLock};
 use crate::settle::{Clock, SettleOutcome, settle_one};
 use crate::{
     LedgerFactory, SmugFactory, collect_secrets, file_md5, one_line, read_api_key, redact_all,
 };
-use contract::{Album, Claim, Ledger, PublishedCopy, RemoteImage, SendKind, SmugError, SmugMug};
+use contract::{
+    Album, Claim, FoundImage, Ledger, LedgerError, PublishedCopy, RemoteImage, SendKind, Sending,
+    SmugError, SmugMug,
+};
 use rawmakase_extension::protocol::MAX_LINE;
 use rawmakase_extension::protocol::method::{
     ExportBegin, ExportEnd, ExportEnded, ExportFile, FileResult, MAX_DELIVERY_TEXT, MAX_FILE_TEXT,
@@ -37,12 +41,15 @@ const RESULTS_BUDGET: usize = MAX_LINE - 4096;
 /// Mandatory short warning preserved for every unconfirmed file under compaction.
 const SHORT_UNCONFIRMED: &str = "unconfirmed, check the gallery";
 const CLAIM_CHANGED_MSG: &str = "the record changed, export again";
+/// Brief retry delays when SmugMug accepted a send but ledger finish fails transiently.
+const FINISH_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(25), Duration::from_millis(75)];
 
 /// Export destination serving `dev.nickysemenza.smugmug/smugmug`.
 pub(crate) struct Destination {
     smugmug: SmugFactory,
     ledger: LedgerFactory,
-    image_locks: Arc<ImageLocks>,
+    process_lock: Arc<ProcessLock>,
+    keyed_locks: Arc<KeyedLocks>,
     clock: Clock,
     open: BTreeMap<String, Delivery>,
 }
@@ -51,13 +58,15 @@ impl Destination {
     pub(crate) fn new(
         smugmug: SmugFactory,
         ledger: LedgerFactory,
-        image_locks: Arc<ImageLocks>,
+        process_lock: Arc<ProcessLock>,
+        keyed_locks: Arc<KeyedLocks>,
         clock: Clock,
     ) -> Self {
         Self {
             smugmug,
             ledger,
-            image_locks,
+            process_lock,
+            keyed_locks,
             clock,
             open: BTreeMap::new(),
         }
@@ -83,14 +92,102 @@ impl Drop for Delivery {
     }
 }
 
+/// Per-delivery gallery image listing, fetched at most once and kept current
+/// with this delivery's own uploads.
+#[derive(Default)]
+struct GalleryCache {
+    state: Mutex<GalleryCacheState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+enum GalleryCacheState {
+    #[default]
+    Empty,
+    Loading,
+    Loaded(Vec<FoundImage>),
+}
+
+impl GalleryCache {
+    fn snapshot(
+        &self,
+        album_uri: &str,
+        client: &dyn SmugMug,
+        stop: &AtomicBool,
+    ) -> Result<Vec<FoundImage>, SmugError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*state {
+                GalleryCacheState::Loaded(images) => return Ok(images.clone()),
+                GalleryCacheState::Loading => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(SmugError::Cancelled);
+                    }
+                    state = self
+                        .ready
+                        .wait_timeout(state, Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                GalleryCacheState::Empty => {
+                    *state = GalleryCacheState::Loading;
+                    drop(state);
+                    struct ResetOnPanic<'a>(&'a GalleryCache, bool);
+                    impl Drop for ResetOnPanic<'_> {
+                        fn drop(&mut self) {
+                            if self.1 {
+                                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if matches!(*s, GalleryCacheState::Loading) {
+                                    *s = GalleryCacheState::Empty;
+                                    self.0.ready.notify_all();
+                                }
+                            }
+                        }
+                    }
+                    let mut guard = ResetOnPanic(self, true);
+                    let fetched = client.album_images(album_uri, stop);
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.1 = false;
+                    match fetched {
+                        Ok(images) => {
+                            *state = GalleryCacheState::Loaded(images.clone());
+                            self.ready.notify_all();
+                            return Ok(images);
+                        }
+                        Err(err) => {
+                            *state = GalleryCacheState::Empty;
+                            self.ready.notify_all();
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_uploaded(&self, image: RemoteImage, md5: String) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let GalleryCacheState::Loaded(images) = &mut *state {
+            images.push(FoundImage {
+                image,
+                md5,
+                processing: false,
+            });
+        }
+    }
+}
+
 struct Shared {
     action: Action,
     client: Arc<dyn SmugMug>,
     ledger: Arc<dyn Ledger>,
-    image_locks: Arc<ImageLocks>,
+    process_lock: Arc<ProcessLock>,
+    keyed_locks: Arc<KeyedLocks>,
     clock: Clock,
+    data_dir: PathBuf,
     originals_dir: PathBuf,
     secrets: Vec<String>,
+    gallery_cache: GalleryCache,
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
@@ -134,55 +231,10 @@ struct State {
     halted: Option<String>,
 }
 
-/// Ensures work targeting the same remote SmugMug image URI never overlaps.
-#[derive(Default)]
-pub(crate) struct ImageLocks {
-    in_use: Mutex<BTreeSet<String>>,
-    changed: Condvar,
-}
-
-pub(crate) struct ImageLockGuard {
-    locks: Arc<ImageLocks>,
-    image: String,
-}
-
-impl Drop for ImageLockGuard {
-    fn drop(&mut self) {
-        let mut in_use = self.locks.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        in_use.remove(&self.image);
-        self.locks.changed.notify_all();
-    }
-}
-
-impl ImageLocks {
-    pub(crate) fn acquire(
-        self: &Arc<Self>,
-        image: &str,
-        stop: &AtomicBool,
-    ) -> Option<ImageLockGuard> {
-        let mut in_use = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
-        while in_use.contains(image) {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            in_use = self
-                .changed
-                .wait_timeout(in_use, Duration::from_millis(25))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        in_use.insert(image.to_string());
-        Some(ImageLockGuard {
-            locks: self.clone(),
-            image: image.to_string(),
-        })
-    }
-}
-
 enum FileOutcome {
     Done(RecordedResult),
-    Auth(String),
-    Unreachable(String),
+    Auth { msg: String, unconfirmed: bool },
+    Unreachable { msg: String, unconfirmed: bool },
     Cancelled,
 }
 
@@ -193,7 +245,7 @@ enum ReplaceDone {
 
 enum ReplaceErr {
     Cancelled,
-    Smug(SmugError),
+    Smug { err: SmugError, unconfirmed: bool },
     Unconfirmed(String),
     Ordinary(String),
 }
@@ -207,6 +259,21 @@ fn should_abandon(err: &SmugError) -> bool {
             | SmugError::Unreachable(_)
             | SmugError::Cancelled
     )
+}
+
+fn retry_finish(mut op: impl FnMut() -> Result<(), LedgerError>) -> Result<(), LedgerError> {
+    let mut last_err = match op() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for delay in FINISH_RETRY_DELAYS {
+        std::thread::sleep(delay);
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 impl Shared {
@@ -286,7 +353,8 @@ impl Shared {
                         FileOutcome::Done(RecordedResult {
                             result: Sent::Failed,
                             message: Some(
-                                "the upload stopped unexpectedly, check the gallery".into(),
+                                "unconfirmed, the upload stopped unexpectedly — check the gallery"
+                                    .into(),
                             ),
                             remote_id: None,
                             url: None,
@@ -303,32 +371,32 @@ impl Shared {
                 FileOutcome::Done(recorded) => {
                     state.results.insert(file.index, recorded);
                 }
-                FileOutcome::Auth(why) => {
-                    state.halted.get_or_insert_with(|| why.clone());
+                FileOutcome::Auth { msg, unconfirmed } => {
+                    state.halted.get_or_insert_with(|| msg.clone());
                     state.results.insert(
                         file.index,
                         RecordedResult {
                             result: Sent::Failed,
-                            message: Some(why),
+                            message: Some(msg),
                             remote_id: None,
                             url: None,
-                            unconfirmed: false,
+                            unconfirmed,
                         },
                     );
                 }
-                FileOutcome::Unreachable(why) => {
+                FileOutcome::Unreachable { msg, unconfirmed } => {
                     state.unreachable_streak += 1;
                     if state.unreachable_streak >= UNREACHABLE_LIMIT {
-                        state.halted.get_or_insert_with(|| why.clone());
+                        state.halted.get_or_insert_with(|| msg.clone());
                     }
                     state.results.insert(
                         file.index,
                         RecordedResult {
                             result: Sent::Failed,
-                            message: Some(why),
+                            message: Some(msg),
                             remote_id: None,
                             url: None,
-                            unconfirmed: false,
+                            unconfirmed,
                         },
                     );
                 }
@@ -350,6 +418,18 @@ impl Shared {
     }
 
     fn process_file(&self, file: &ExportFile) -> FileOutcome {
+        let _proc_lock = match self.process_lock.acquire(&self.data_dir) {
+            Ok(guard) => guard,
+            Err(why) => {
+                return FileOutcome::Done(RecordedResult {
+                    result: Sent::Failed,
+                    message: Some(self.clean(&why)),
+                    remote_id: None,
+                    url: None,
+                    unconfirmed: false,
+                });
+            }
+        };
         match &self.action {
             Action::UpdatePublished => self.update_published(file),
             Action::AddToGallery(album) => self.add_to_gallery(album, file),
@@ -366,6 +446,15 @@ impl Shared {
                 unconfirmed: false,
             });
         };
+
+        // Check for any unsettled upload of this photo in ANY gallery: settle
+        // what can be confirmed; any that remain unsettled make this file's
+        // result unconfirmed even if other published copies update cleanly.
+        let (extra_unconfirmed, extra_msg) = match self.settle_photo_uploads(uuid) {
+            Ok(res) => res,
+            Err(outcome) => return outcome,
+        };
+
         let copies = match self.ledger.copies_of(uuid) {
             Ok(copies) => copies,
             Err(e) => {
@@ -374,11 +463,20 @@ impl Shared {
                     message: Some(self.clean(&format!("couldn't read ledger: {e}"))),
                     remote_id: None,
                     url: None,
-                    unconfirmed: false,
+                    unconfirmed: extra_unconfirmed > 0,
                 });
             }
         };
         if copies.is_empty() {
+            if extra_unconfirmed > 0 {
+                return FileOutcome::Done(RecordedResult {
+                    result: Sent::Failed,
+                    message: Some(extra_msg.unwrap_or_else(|| SHORT_UNCONFIRMED.into())),
+                    remote_id: None,
+                    url: None,
+                    unconfirmed: true,
+                });
+            }
             return FileOutcome::Done(RecordedResult {
                 result: Sent::Skipped,
                 message: Some("not published yet".into()),
@@ -387,7 +485,60 @@ impl Shared {
                 unconfirmed: false,
             });
         }
-        self.replace_copies(&copies, &file.path, None)
+        self.replace_copies(&copies, &file.path, None, extra_unconfirmed, extra_msg)
+    }
+
+    fn settle_photo_uploads(
+        &self,
+        photo_uuid: &str,
+    ) -> Result<(usize, Option<String>), FileOutcome> {
+        let unsettled = self.ledger.unsettled().map_err(|e| {
+            FileOutcome::Done(RecordedResult {
+                result: Sent::Failed,
+                message: Some(self.clean(&format!(
+                    "unconfirmed, couldn't read unconfirmed sends from ledger: {e}"
+                ))),
+                remote_id: None,
+                url: None,
+                unconfirmed: true,
+            })
+        })?;
+        let mut unconfirmed_count = 0usize;
+        let mut first_msg: Option<String> = None;
+        for sending in unsettled {
+            if sending.photo_uuid != photo_uuid {
+                continue;
+            }
+            let SendKind::Upload { album } = &sending.what else {
+                continue;
+            };
+            let Some(_key_guard) = self.keyed_locks.acquire(
+                LockKey::PhotoAlbum(photo_uuid.to_string(), album.clone()),
+                &self.stop,
+            ) else {
+                return Err(FileOutcome::Cancelled);
+            };
+            match self.run_settle_upload(&sending, None) {
+                Ok(()) => {}
+                Err(SettleFileErr::Cancelled) => return Err(FileOutcome::Cancelled),
+                Err(SettleFileErr::Auth(msg)) => {
+                    return Err(FileOutcome::Auth {
+                        msg,
+                        unconfirmed: true,
+                    });
+                }
+                Err(SettleFileErr::Unreachable(msg)) => {
+                    self.note_error_streak(&SmugError::Unreachable(String::new()));
+                    unconfirmed_count += 1;
+                    first_msg.get_or_insert(msg);
+                }
+                Err(SettleFileErr::Unconfirmed(msg)) => {
+                    unconfirmed_count += 1;
+                    first_msg.get_or_insert(msg);
+                }
+            }
+        }
+        Ok((unconfirmed_count, first_msg))
     }
 
     fn add_to_gallery(&self, album: &Album, file: &ExportFile) -> FileOutcome {
@@ -404,9 +555,15 @@ impl Shared {
             });
         };
 
-        // 1. Settle any unsettled upload for this photo and gallery first so a
-        // previously lost upload that arrived on SmugMug becomes a known copy
-        // before we decide whether to upload or replace.
+        // Hold the in-process photo+album lock through settle + pre-check + claim + upload + finish.
+        let Some(pa_guard) = self.keyed_locks.acquire(
+            LockKey::PhotoAlbum(uuid.to_string(), album.uri.clone()),
+            &self.stop,
+        ) else {
+            return FileOutcome::Cancelled;
+        };
+
+        // 1. Settle any unsettled upload for this photo and gallery first.
         if let Err(outcome) = self.settle_for_upload(uuid, album) {
             return outcome;
         }
@@ -428,14 +585,16 @@ impl Shared {
             .filter(|c| c.album == album.uri)
             .collect();
         if !existing.is_empty() {
-            return self.replace_copies(&existing, &file.path, Some(&album.name));
+            // Release photo+album lock before taking per-image locks in replace_copies.
+            drop(pa_guard);
+            return self.replace_copies(&existing, &file.path, Some(&album.name), 0, None);
         }
 
         if self.stopped() {
             return FileOutcome::Cancelled;
         }
 
-        // 2. Stream export file MD5, then claim the upload in the ledger.
+        // 2. Stream export file MD5.
         let md5 = match file_md5(&file.path) {
             Ok(md5) => md5,
             Err(e) => {
@@ -449,12 +608,24 @@ impl Shared {
             }
         };
 
+        // 3. Refuse if an unsettled upload with the same gallery + MD5 exists under another photo UUID.
+        if let Err(outcome) = self.check_cross_uuid_unsettled(uuid, album, &md5) {
+            return outcome;
+        }
+
+        // 4. List the gallery once per delivery (kept current with this delivery's uploads);
+        // refuse if an unrecorded image with these exact bytes is already there.
+        if let Err(outcome) = self.check_gallery_for_unrecorded_md5(album, &md5) {
+            return outcome;
+        }
+
+        // 5. Claim the upload in the ledger.
         let sending = match self.claim_upload(uuid, album, &md5) {
             Ok(sending) => sending,
             Err(outcome) => return outcome,
         };
 
-        // 3. Send, then finish or abandon (leaving unsettled on Uncertain/panic/finish error).
+        // 6. Send; abandon only on definite pre-effect failure. Never abandon after Ok(remote).
         let remote = match self.client.upload(&album.uri, &file.path, &self.stop) {
             Ok(remote) => {
                 self.reset_unreachable();
@@ -466,10 +637,14 @@ impl Shared {
                 }
                 return match err {
                     SmugError::Cancelled => FileOutcome::Cancelled,
-                    SmugError::Auth(_) => FileOutcome::Auth(self.clean(&err.to_string())),
-                    SmugError::Unreachable(_) => {
-                        FileOutcome::Unreachable(self.clean(&err.to_string()))
-                    }
+                    SmugError::Auth(_) => FileOutcome::Auth {
+                        msg: self.clean(&err.to_string()),
+                        unconfirmed: false,
+                    },
+                    SmugError::Unreachable(_) => FileOutcome::Unreachable {
+                        msg: self.clean(&err.to_string()),
+                        unconfirmed: false,
+                    },
                     SmugError::Uncertain(_) => {
                         self.reset_unreachable();
                         FileOutcome::Done(RecordedResult {
@@ -494,10 +669,15 @@ impl Shared {
             }
         };
 
-        if let Err(e) = self.ledger.finish_upload(sending.id, &remote) {
+        // Keep the delivery's gallery cache current with this upload immediately.
+        self.gallery_cache.note_uploaded(remote.clone(), md5);
+
+        // Retry recording briefly; if it still fails, leave unsettled (never auto-abandonable)
+        // and put the warning BEFORE the URL and error text.
+        if let Err(e) = retry_finish(|| self.ledger.finish_upload(sending.id, &remote)) {
             let where_url = remote.url.as_deref().unwrap_or(&remote.uri);
             let msg = self.clean(&format!(
-                "uploaded ({where_url}) but failed to record in ledger: {e}"
+                "unconfirmed, uploaded but failed to record in ledger — check the gallery ({where_url}): {e}"
             ));
             return FileOutcome::Done(RecordedResult {
                 result: Sent::Failed,
@@ -517,14 +697,124 @@ impl Shared {
         })
     }
 
+    fn check_cross_uuid_unsettled(
+        &self,
+        photo_uuid: &str,
+        album: &Album,
+        md5: &str,
+    ) -> Result<(), FileOutcome> {
+        let unsettled = self.ledger.unsettled().map_err(|e| {
+            FileOutcome::Done(RecordedResult {
+                result: Sent::Failed,
+                message: Some(self.clean(&format!(
+                    "unconfirmed, couldn't read unconfirmed sends from ledger: {e}"
+                ))),
+                remote_id: None,
+                url: None,
+                unconfirmed: true,
+            })
+        })?;
+        for sending in unsettled {
+            if sending.photo_uuid != photo_uuid
+                && sending.file_md5.eq_ignore_ascii_case(md5)
+                && matches!(&sending.what, SendKind::Upload { album: a } if a == &album.uri)
+            {
+                return Err(FileOutcome::Done(RecordedResult {
+                    result: Sent::Failed,
+                    message: Some(self.clean(&format!(
+                        "unconfirmed earlier upload of these bytes in {} under another photo ID; resolve it in Preferences > Extensions > SmugMug",
+                        album.name
+                    ))),
+                    remote_id: None,
+                    url: None,
+                    unconfirmed: true,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_gallery_for_unrecorded_md5(
+        &self,
+        album: &Album,
+        md5: &str,
+    ) -> Result<(), FileOutcome> {
+        let images = match self
+            .gallery_cache
+            .snapshot(&album.uri, &*self.client, &self.stop)
+        {
+            Ok(images) => images,
+            Err(SmugError::Cancelled) => return Err(FileOutcome::Cancelled),
+            Err(e @ SmugError::Auth(_)) => {
+                return Err(FileOutcome::Auth {
+                    msg: self.clean(&e.to_string()),
+                    unconfirmed: false,
+                });
+            }
+            Err(e @ SmugError::Unreachable(_)) => {
+                return Err(FileOutcome::Unreachable {
+                    msg: self.clean(&e.to_string()),
+                    unconfirmed: false,
+                });
+            }
+            Err(e) => {
+                self.reset_unreachable();
+                return Err(FileOutcome::Done(RecordedResult {
+                    result: Sent::Failed,
+                    message: Some(self.clean(&format!(
+                        "couldn't list gallery {} before upload: {e}",
+                        album.name
+                    ))),
+                    remote_id: None,
+                    url: None,
+                    unconfirmed: false,
+                }));
+            }
+        };
+
+        for found in &images {
+            if !found.md5.eq_ignore_ascii_case(md5) {
+                continue;
+            }
+            match self.ledger.copy_of_image(&found.image.uri) {
+                Ok(None) => {
+                    return Err(FileOutcome::Done(RecordedResult {
+                        result: Sent::Failed,
+                        message: Some(self.clean(&format!(
+                            "not uploaded, an unrecorded photo with these bytes is already in {} ({})",
+                            album.name,
+                            found.image.url.as_deref().unwrap_or(&found.image.uri)
+                        ))),
+                        remote_id: None,
+                        url: None,
+                        unconfirmed: false,
+                    }));
+                }
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    return Err(FileOutcome::Done(RecordedResult {
+                        result: Sent::Failed,
+                        message: Some(self.clean(&format!("couldn't read ledger: {e}"))),
+                        remote_id: None,
+                        url: None,
+                        unconfirmed: false,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn settle_for_upload(&self, photo_uuid: &str, album: &Album) -> Result<(), FileOutcome> {
         let unsettled = self.ledger.unsettled().map_err(|e| {
             FileOutcome::Done(RecordedResult {
                 result: Sent::Failed,
-                message: Some(self.clean(&format!("couldn't read ledger: {e}"))),
+                message: Some(self.clean(&format!(
+                    "unconfirmed, couldn't read unconfirmed sends from ledger: {e}"
+                ))),
                 remote_id: None,
                 url: None,
-                unconfirmed: false,
+                unconfirmed: true,
             })
         })?;
         for sending in unsettled {
@@ -534,18 +824,36 @@ impl Shared {
             if !matches!(&sending.what, SendKind::Upload { album: a } if a == &album.uri) {
                 continue;
             }
-            self.run_settle_for_file(&sending, Some(&album.name))?;
+            self.run_settle_upload(&sending, Some(&album.name))
+                .map_err(|err| match err {
+                    SettleFileErr::Cancelled => FileOutcome::Cancelled,
+                    SettleFileErr::Auth(msg) => FileOutcome::Auth {
+                        msg,
+                        unconfirmed: true,
+                    },
+                    SettleFileErr::Unreachable(msg) => FileOutcome::Unreachable {
+                        msg,
+                        unconfirmed: true,
+                    },
+                    SettleFileErr::Unconfirmed(msg) => FileOutcome::Done(RecordedResult {
+                        result: Sent::Failed,
+                        message: Some(msg),
+                        remote_id: None,
+                        url: None,
+                        unconfirmed: true,
+                    }),
+                })?;
         }
         Ok(())
     }
 
-    fn run_settle_for_file(
+    fn run_settle_upload(
         &self,
-        sending: &contract::Sending,
+        sending: &Sending,
         gallery_name: Option<&str>,
-    ) -> Result<(), FileOutcome> {
+    ) -> Result<(), SettleFileErr> {
         if self.stopped() {
-            return Err(FileOutcome::Cancelled);
+            return Err(SettleFileErr::Cancelled);
         }
         match settle_one(
             sending,
@@ -563,31 +871,24 @@ impl Shared {
             | SettleOutcome::Ambiguous { message }
             | SettleOutcome::LedgerError(message) => {
                 self.reset_unreachable();
-                Err(FileOutcome::Done(RecordedResult {
-                    result: Sent::Failed,
-                    message: Some(self.clean(&message)),
-                    remote_id: None,
-                    url: None,
-                    unconfirmed: true,
-                }))
+                Err(SettleFileErr::Unconfirmed(self.clean(&message)))
             }
-            SettleOutcome::SmugError(SmugError::Cancelled) => Err(FileOutcome::Cancelled),
+            SettleOutcome::SmugError(SmugError::Cancelled) => Err(SettleFileErr::Cancelled),
             SettleOutcome::SmugError(e @ SmugError::Auth(_)) => {
-                Err(FileOutcome::Auth(self.clean(&e.to_string())))
+                Err(SettleFileErr::Auth(self.clean(&format!(
+                    "unconfirmed earlier send, couldn't check SmugMug: {e}"
+                ))))
             }
             SettleOutcome::SmugError(e @ SmugError::Unreachable(_)) => {
-                Err(FileOutcome::Unreachable(self.clean(&e.to_string())))
+                Err(SettleFileErr::Unreachable(self.clean(&format!(
+                    "unconfirmed earlier send, couldn't check SmugMug: {e}"
+                ))))
             }
             SettleOutcome::SmugError(e) => {
-                let unconfirmed = matches!(e, SmugError::Uncertain(_));
                 self.reset_unreachable();
-                Err(FileOutcome::Done(RecordedResult {
-                    result: Sent::Failed,
-                    message: Some(self.clean(&e.to_string())),
-                    remote_id: None,
-                    url: None,
-                    unconfirmed,
-                }))
+                Err(SettleFileErr::Unconfirmed(self.clean(&format!(
+                    "unconfirmed earlier send, couldn't check SmugMug: {e}"
+                ))))
             }
         }
     }
@@ -597,7 +898,7 @@ impl Shared {
         photo_uuid: &str,
         album: &Album,
         file_md5: &str,
-    ) -> Result<contract::Sending, FileOutcome> {
+    ) -> Result<Sending, FileOutcome> {
         for attempt in 0..2 {
             match self.ledger.begin_upload(photo_uuid, &album.uri, file_md5) {
                 Ok(Claim::Go(sending)) => return Ok(sending),
@@ -610,8 +911,38 @@ impl Shared {
                         unconfirmed: false,
                     }));
                 }
+                Ok(Claim::Unsettled(existing)) if existing.photo_uuid != photo_uuid => {
+                    return Err(FileOutcome::Done(RecordedResult {
+                        result: Sent::Failed,
+                        message: Some(self.clean(&format!(
+                            "unconfirmed earlier upload of these bytes in {} under another photo ID; resolve it in Preferences > Extensions > SmugMug",
+                            album.name
+                        ))),
+                        remote_id: None,
+                        url: None,
+                        unconfirmed: true,
+                    }));
+                }
                 Ok(Claim::Unsettled(existing)) if attempt == 0 => {
-                    self.run_settle_for_file(&existing, Some(&album.name))?;
+                    self.run_settle_upload(&existing, Some(&album.name))
+                        .map_err(|err| match err {
+                            SettleFileErr::Cancelled => FileOutcome::Cancelled,
+                            SettleFileErr::Auth(msg) => FileOutcome::Auth {
+                                msg,
+                                unconfirmed: true,
+                            },
+                            SettleFileErr::Unreachable(msg) => FileOutcome::Unreachable {
+                                msg,
+                                unconfirmed: true,
+                            },
+                            SettleFileErr::Unconfirmed(msg) => FileOutcome::Done(RecordedResult {
+                                result: Sent::Failed,
+                                message: Some(msg),
+                                remote_id: None,
+                                url: None,
+                                unconfirmed: true,
+                            }),
+                        })?;
                 }
                 Ok(Claim::Unsettled(_)) => {
                     return Err(FileOutcome::Done(RecordedResult {
@@ -643,13 +974,15 @@ impl Shared {
         copies: &[PublishedCopy],
         file_path: &Path,
         gallery_name: Option<&str>,
+        extra_unconfirmed: usize,
+        extra_unconfirmed_msg: Option<String>,
     ) -> FileOutcome {
         let total = copies.len();
         let mut updated = 0usize;
         let mut up_to_date = 0usize;
         let mut last_remote: Option<RemoteImage> = None;
-        let mut unconfirmed_count = 0usize;
-        let mut first_unconfirmed: Option<String> = None;
+        let mut unconfirmed_count = extra_unconfirmed;
+        let mut first_unconfirmed = extra_unconfirmed_msg;
         let mut first_ordinary: Option<String> = None;
         let mut fatal_auth: Option<String> = None;
 
@@ -689,13 +1022,19 @@ impl Shared {
                     unconfirmed_count += 1;
                     first_unconfirmed.get_or_insert(msg);
                 }
-                Err(ReplaceErr::Smug(err)) => {
-                    let msg = self.clean(&err.to_string());
+                Err(ReplaceErr::Smug { err, unconfirmed }) => {
+                    let msg = if unconfirmed && !matches!(err, SmugError::Uncertain(_)) {
+                        self.clean(&format!(
+                            "unconfirmed earlier send, couldn't check SmugMug: {err}"
+                        ))
+                    } else {
+                        self.clean(&err.to_string())
+                    };
                     self.note_error_streak(&err);
                     if matches!(err, SmugError::Auth(_)) {
                         fatal_auth = Some(msg.clone());
                     }
-                    if matches!(err, SmugError::Uncertain(_)) {
+                    if unconfirmed || matches!(err, SmugError::Uncertain(_)) {
                         unconfirmed_count += 1;
                         first_unconfirmed.get_or_insert(msg);
                     } else {
@@ -712,7 +1051,7 @@ impl Shared {
             }
         }
 
-        if updated == total {
+        if updated == total && unconfirmed_count == 0 {
             if up_to_date == total {
                 return FileOutcome::Done(RecordedResult {
                     result: Sent::Sent,
@@ -734,9 +1073,10 @@ impl Shared {
 
         if unconfirmed_count > 0 {
             let why = first_unconfirmed.unwrap_or_else(|| SHORT_UNCONFIRMED.into());
-            let message = if total > 1 {
+            // Put warning + counts FIRST so truncation cannot hide them.
+            let message = if total > 1 || extra_unconfirmed > 0 {
                 format!(
-                    "updated {updated} of {total} galleries ({unconfirmed_count} unconfirmed); {why}"
+                    "unconfirmed ({unconfirmed_count} unconfirmed, updated {updated} of {total} galleries): {why}"
                 )
             } else {
                 why
@@ -767,36 +1107,39 @@ impl Shared {
         })
     }
 
-    /// Order: settle unsettled -> save_original -> stream MD5 (short-circuit if
-    /// already up to date) -> begin_replacement -> replace -> finish_replacement.
+    /// Order: lock -> settle unsettled -> save_original (client creates backup
+    /// dir durably) -> stream MD5 (short-circuit if already up to date) ->
+    /// begin_replacement -> verify held() still matches backup MD5 -> replace ->
+    /// finish_replacement (briefly retried).
     fn replace_one(
         &self,
         copy: &PublishedCopy,
         file_path: &Path,
         gallery_name: Option<&str>,
     ) -> Result<ReplaceDone, ReplaceErr> {
-        let Some(_guard) = self.image_locks.acquire(&copy.image, &self.stop) else {
+        let Some(_guard) = self
+            .keyed_locks
+            .acquire(LockKey::Image(copy.image.clone()), &self.stop)
+        else {
             return Err(ReplaceErr::Cancelled);
         };
         if self.stopped() {
             return Err(ReplaceErr::Cancelled);
         }
 
-        // 1. Settle anything unsettled for this image (or photo+album).
+        // 1. Settle anything unsettled for this image (or photo+album) BEFORE downloading backup.
         self.settle_for_replace(copy, gallery_name)?;
 
-        // 2. Back up the current original from SmugMug.
-        if let Err(e) = std::fs::create_dir_all(&self.originals_dir) {
-            return Err(ReplaceErr::Ordinary(
-                self.clean(&format!("couldn't create originals backup folder: {e}")),
-            ));
-        }
+        // 2. Back up the current original from SmugMug (client creates folder durably).
         let backup = self
             .client
             .save_original(&copy.image, &self.originals_dir, &self.stop)
             .map_err(|e| match e {
                 SmugError::Cancelled => ReplaceErr::Cancelled,
-                other => ReplaceErr::Smug(other),
+                other => ReplaceErr::Smug {
+                    err: other,
+                    unconfirmed: false,
+                },
             })?;
 
         // 3. Stream export file MD5; skip sending when SmugMug already holds it.
@@ -810,7 +1153,35 @@ impl Shared {
         // 4. Claim the replacement in the ledger.
         let sending = self.claim_replacement(copy, &backup, &md5, gallery_name)?;
 
-        // 5. Send replacement; abandon on definite failure, leave unsettled on Uncertain/finish failure.
+        // 5. Right before replace, confirm with held() that SmugMug still holds
+        // the exact backed-up MD5; otherwise abandon the claim (nothing was sent).
+        match self.client.held(&copy.image, &self.stop) {
+            Ok(held) if !held.processing && held.md5.eq_ignore_ascii_case(&backup.md5) => {}
+            Ok(held) if held.processing => {
+                let _ = self.ledger.abandon(sending.id);
+                return Err(ReplaceErr::Ordinary(
+                    "SmugMug is processing this photo; nothing was sent, try again later".into(),
+                ));
+            }
+            Ok(_) => {
+                let _ = self.ledger.abandon(sending.id);
+                return Err(ReplaceErr::Ordinary(
+                    "photo changed on SmugMug since backup; nothing was sent, export again".into(),
+                ));
+            }
+            Err(err) => {
+                let _ = self.ledger.abandon(sending.id);
+                return Err(match err {
+                    SmugError::Cancelled => ReplaceErr::Cancelled,
+                    other => ReplaceErr::Smug {
+                        err: other,
+                        unconfirmed: false,
+                    },
+                });
+            }
+        }
+
+        // 6. Send replacement; abandon on definite failure, leave unsettled on Uncertain/finish failure.
         let remote = match self.client.replace(&copy.image, file_path, &self.stop) {
             Ok(remote) => remote,
             Err(err) => {
@@ -822,26 +1193,29 @@ impl Shared {
                     SmugError::Uncertain(_) => {
                         ReplaceErr::Unconfirmed(self.clean(&err.to_string()))
                     }
-                    other => ReplaceErr::Smug(other),
+                    other => ReplaceErr::Smug {
+                        err: other,
+                        unconfirmed: false,
+                    },
                 });
             }
         };
 
         if remote.uri != copy.image {
             return Err(ReplaceErr::Unconfirmed(self.clean(&format!(
-                "SmugMug answered with a different image ({}) than the one replaced ({}), check the gallery",
+                "unconfirmed, SmugMug returned a different image — check the gallery (got {}, expected {})",
                 remote.uri, copy.image
             ))));
         }
 
-        self.ledger.finish_replacement(sending.id).map_err(|e| {
+        retry_finish(|| self.ledger.finish_replacement(sending.id)).map_err(|e| {
             let where_url = remote
                 .url
                 .as_deref()
                 .or(copy.url.as_deref())
                 .unwrap_or(&remote.uri);
             ReplaceErr::Unconfirmed(self.clean(&format!(
-                "replaced on SmugMug ({where_url}) but failed to record in ledger: {e}"
+                "unconfirmed, replaced but failed to record in ledger — check the gallery ({where_url}): {e}"
             )))
         })?;
 
@@ -853,10 +1227,11 @@ impl Shared {
         copy: &PublishedCopy,
         gallery_name: Option<&str>,
     ) -> Result<(), ReplaceErr> {
-        let unsettled = self
-            .ledger
-            .unsettled()
-            .map_err(|e| ReplaceErr::Ordinary(self.clean(&format!("couldn't read ledger: {e}"))))?;
+        let unsettled = self.ledger.unsettled().map_err(|e| {
+            ReplaceErr::Unconfirmed(self.clean(&format!(
+                "unconfirmed, couldn't read unconfirmed sends from ledger: {e}"
+            )))
+        })?;
         for sending in unsettled {
             let matches_image =
                 matches!(&sending.what, SendKind::Replace { image, .. } if image == &copy.image);
@@ -872,9 +1247,20 @@ impl Shared {
 
     fn run_settle_for_replace(
         &self,
-        sending: &contract::Sending,
+        sending: &Sending,
         gallery_name: Option<&str>,
     ) -> Result<(), ReplaceErr> {
+        let _upload_guard = match &sending.what {
+            SendKind::Upload { album } => Some(
+                self.keyed_locks
+                    .acquire(
+                        LockKey::PhotoAlbum(sending.photo_uuid.clone(), album.clone()),
+                        &self.stop,
+                    )
+                    .ok_or(ReplaceErr::Cancelled)?,
+            ),
+            SendKind::Replace { .. } => None,
+        };
         if self.stopped() {
             return Err(ReplaceErr::Cancelled);
         }
@@ -893,7 +1279,10 @@ impl Shared {
                 Err(ReplaceErr::Unconfirmed(self.clean(&message)))
             }
             SettleOutcome::SmugError(SmugError::Cancelled) => Err(ReplaceErr::Cancelled),
-            SettleOutcome::SmugError(other) => Err(ReplaceErr::Smug(other)),
+            SettleOutcome::SmugError(other) => Err(ReplaceErr::Smug {
+                err: other,
+                unconfirmed: true,
+            }),
         }
     }
 
@@ -903,7 +1292,7 @@ impl Shared {
         backup: &contract::Saved,
         file_md5: &str,
         gallery_name: Option<&str>,
-    ) -> Result<contract::Sending, ReplaceErr> {
+    ) -> Result<Sending, ReplaceErr> {
         for attempt in 0..2 {
             match self
                 .ledger
@@ -928,6 +1317,13 @@ impl Shared {
     }
 }
 
+enum SettleFileErr {
+    Cancelled,
+    Auth(String),
+    Unreachable(String),
+    Unconfirmed(String),
+}
+
 impl ExportDestination for Destination {
     fn begin(&mut self, cx: &Context, begin: ExportBegin) -> Result<(), RemoteError> {
         if cx.is_cancelled() {
@@ -949,10 +1345,13 @@ impl ExportDestination for Destination {
             action,
             client,
             ledger,
-            image_locks: self.image_locks.clone(),
+            process_lock: self.process_lock.clone(),
+            keyed_locks: self.keyed_locks.clone(),
             clock: self.clock.clone(),
+            data_dir: cx.data_dir().to_path_buf(),
             originals_dir: cx.data_dir().join("originals"),
             secrets,
+            gallery_cache: GalleryCache::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1126,7 +1525,7 @@ impl ExportDestination for Destination {
                 .unwrap_or("");
             let msg = if unconfirmed_total > 0 {
                 format!(
-                    "{unsent} of {total} files weren't sent ({unconfirmed_total} unconfirmed, check the gallery): {first}"
+                    "unconfirmed ({unconfirmed_total} unconfirmed, {unsent} of {total} files weren't sent) — check the gallery: {first}"
                 )
             } else {
                 format!("{unsent} of {total} files weren't sent: {first}")
