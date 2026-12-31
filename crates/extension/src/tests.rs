@@ -3,6 +3,7 @@ mod collections;
 mod decisions;
 mod guards;
 mod holds;
+mod identity;
 mod model;
 mod rechecks;
 mod redesign;
